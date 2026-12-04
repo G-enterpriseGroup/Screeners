@@ -54,7 +54,8 @@ DEFAULT_STATE = copy.deepcopy(_legacy.DEFAULT_STATE)
 DEFAULT_STATE["iv_history"] = {}
 DEFAULT_STATE["iv_history_method"] = IV_RANK_HISTORY_METHOD
 DEFAULT_STATE["auto_refresh_on_login"] = True
-DEFAULT_STATE["master_a6_source"] = "CBOE"
+DEFAULT_STATE["master_a6_source"] = "ETRADE"
+DEFAULT_STATE["master_a6_source_version"] = 2
 GEX_TICKER_LIMIT = 200
 
 
@@ -146,8 +147,13 @@ def _clean_state(raw: Any) -> dict[str, Any]:
         else ""
     )
     state["master_a6_source"] = (
-        raw_master_source if raw_master_source in {"CBOE", "ETRADE"} else "CBOE"
+        raw_master_source
+        if isinstance(raw, dict)
+        and raw.get("master_a6_source_version") == 2
+        and raw_master_source in {"CBOE", "ETRADE"}
+        else "ETRADE"
     )
+    state["master_a6_source_version"] = 2
     return state
 
 

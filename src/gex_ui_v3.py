@@ -46,7 +46,7 @@ from src import gex_ui as _core
 from src import gex_ui_v3_proven as _proven
 from src.gex_cboe import build_cboe_gex, cboe_results, cboe_snapshot, save_cboe_refresh
 from src.gex_github_bridge import publish_latest_gex, publish_latest_gex_cboe
-from src.gex_snapshot_cache import hydrate_gex_snapshots, persist_gex_snapshots, _save_server_snapshot
+from src.gex_snapshot_cache import hydrate_gex_snapshots, persist_gex_snapshots, _save_server_snapshot, etrade_publication
 
 
 # ==============================
@@ -92,7 +92,7 @@ def _save_ticker_dte(client: Any, key: str, ticker: str, requested: int, touch: 
         raise ValueError("Connect E*TRADE to load available expirations. Existing DTE was kept.")
     if not 0 <= requested <= 3650:
         raise ValueError("Enter a DTE between 0 and 3650.")
-    if (_proven._background_job(key) or {}).get("status") in {"QUEUED", "RUNNING"}:
+    if _etrade_export_busy(key):
         raise ValueError("Wait for the current GEX refresh to finish before changing DTE.")
     # Drain any finished work before replacing this ticker, so it cannot later
     # overwrite the newly calculated DTE with the previous refresh snapshot.
@@ -170,6 +170,14 @@ def _gex_github_token() -> str:
     return secret or str(os.environ.get("GEX_GITHUB_TOKEN", "")).strip()
 
 
+def _etrade_export_busy(vault_key: str) -> bool:
+    job = _proven._background_job(vault_key)
+    return bool(job and (
+        job.get("status") in {"QUEUED", "RUNNING"}
+        or etrade_publication(vault_key).get("status") in {"REFRESHING", "PENDING"}
+    ))
+
+
 def _write_master_a6_static(
     result_map: dict[str, Any],
     tickers: list[str],
@@ -201,38 +209,118 @@ def _publish_current_etrade_master_a6(
     failures: dict[str, str] | None = None,
 ) -> bool:
     """Republish the E*TRADE raw TXT from the current saved GEX result map."""
+    key = str(vault_key or "default")
+    _save_server_snapshot(key)
+    return _publish_etrade_master_a6(key, state, _core._results(key), failures)
+
+
+def _publish_etrade_master_a6(
+    vault_key: str,
+    state: dict[str, Any],
+    result_map: dict[str, Any],
+    failures: dict[str, str] | None = None,
+) -> bool:
+    """Stamp each completed refresh once and publish identical local/remote TXT."""
     tickers = [
         ticker
         for ticker in (_core._normalize_ticker(value) for value in state.get("tickers", []))
         if ticker
     ]
-    result_map = _core._results(str(vault_key or "default"))
-    if not tickers or not result_map:
+    failed = {_core._normalize_ticker(ticker) for ticker in (failures or {})}
+    publication = etrade_publication(vault_key)
+    if not any(result_map.get(ticker) and ticker not in failed for ticker in tickers):
+        publication.clear()
+        publication.update(
+            status="ERROR", payload="",
+            error="No E*TRADE ticker refreshed. The last published TXT was retained.",
+            completed_at=datetime.now().astimezone().isoformat(timespec="microseconds"),
+        )
+        _save_server_snapshot(vault_key)
         return False
-    _save_server_snapshot(str(vault_key or "default"))
-
-    try:
-        _write_master_a6_static(result_map, tickers, failures)
-    except Exception:
-        pass
 
     parser_text = _proven._google_sheets_master_text(
         result_map,
         tickers,
         failures,
     ).strip()
-    if not parser_text or not _gex_github_token():
-        return False
-
+    exported = datetime.now().astimezone().isoformat(timespec="microseconds")
+    parser_text = parser_text.replace("\n", f"\nE*TRADE Exported: {exported}\n", 1)
+    quoted = f'"{parser_text}"'
+    publication.clear()
+    publication.update(payload=quoted, exported_at=exported, failures=dict(failures or {}))
     try:
-        return bool(
-            publish_latest_gex(
-                _gex_github_token(),
-                f'"{parser_text}"',
-            )
-        )
-    except Exception:
+        path = _MASTER_A6_STATIC_PATH
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(path.name + ".tmp")
+        temporary.write_text(quoted, encoding="utf-8")
+        temporary.replace(path)
+    except OSError:
+        pass  # GitHub publication remains available when local storage fails.
+    return _publish_cached_etrade_payload(vault_key)
+
+
+def _publish_cached_etrade_payload(vault_key: str) -> bool:
+    """Verify or retry the exact saved export without another option-chain scan."""
+    publication = etrade_publication(vault_key)
+    quoted = str(publication.get("payload") or "")
+    if not quoted:
         return False
+    publication.update(status="PENDING", attempted_at=datetime.now().astimezone().isoformat())
+    publication.pop("completed_at", None)
+    _save_server_snapshot(vault_key)
+    try:
+        if not publish_latest_gex(_gex_github_token(), quoted):
+            raise RuntimeError("GitHub did not confirm publication")
+    except Exception as exc:
+        publication.update(status="ERROR", error=" ".join(str(exc).split())[:320])
+    else:
+        publication.update(status="OK", error="")
+    publication["completed_at"] = datetime.now().astimezone().isoformat()
+    _save_server_snapshot(vault_key)
+    return publication["status"] == "OK"
+
+
+def _render_etrade_publication_status(vault_key: str) -> None:
+    publication = copy.deepcopy(etrade_publication(vault_key))
+    st.caption(
+        "TRADINGVIEW DEFAULT // E*TRADE // "
+        f"[RAW TXT ↗]({_cache_busted_txt_url(_ETRADE_BRIDGE_URL)})"
+    )
+    status = publication.get("status")
+    if status == "OK":
+        failures = publication.get("failures") or {}
+        st.caption(
+            f"E*TRADE TXT // GITHUB VERIFIED // EXPORTED {publication.get('exported_at', '')}"
+            + (f" // {len(failures)} FAILED TICKER(S) — SEE REFRESH ERRORS" if failures else "")
+        )
+    elif status == "REFRESHING":
+        st.caption("E*TRADE TXT // WAITING FOR GEX REFRESH TO FINISH")
+    elif status in {"ERROR", "PENDING"}:
+        st.error(
+            "E*TRADE GitHub TXT is not verified: "
+            + str(publication.get("error") or "publication is pending or was interrupted")
+        )
+        if publication.get("payload"):
+            retry_col, download_col = st.columns(2)
+            with retry_col:
+                if st.button("RETRY E*TRADE TXT", key="gexv3_etrade_retry_publish"):
+                    _publish_cached_etrade_payload(vault_key)
+                    st.rerun()
+            with download_col:
+                st.download_button(
+                    "DOWNLOAD CACHED E*TRADE TXT", publication["payload"],
+                    file_name="latest_gex.txt", mime="text/plain",
+                    key="gexv3_etrade_cached_txt",
+                )
+
+
+def _render_master_publication_status(vault_key: str) -> None:
+    state = _core._clean_state(st.session_state.get("_gex_state") or {})
+    if state["master_a6_source"] == "CBOE":
+        st.caption("TRADINGVIEW DEFAULT // CBOE")
+        _render_cboe_publication_status(vault_key)
+    else:
+        _render_etrade_publication_status(vault_key)
 
 
 def _run_background_refresh_with_master_export(
@@ -242,6 +330,9 @@ def _run_background_refresh_with_master_export(
     client_factory: Callable[[], Any],
 ) -> None:
     """Run the proven refresh unchanged, then publish its completed MASTER A6."""
+    publication = etrade_publication(vault_key)
+    publication.update(status="REFRESHING", attempted_at=datetime.now().astimezone().isoformat())
+    publication.pop("completed_at", None)
     _ORIGINAL_RUN_BACKGROUND_REFRESH(
         vault_key,
         state_snapshot,
@@ -259,32 +350,15 @@ def _run_background_refresh_with_master_export(
         failures = dict(job.get("failures") or {})
 
     if status not in {"DONE", "DONE_WITH_ERRORS"}:
+        if status == "FAILED":
+            _publish_etrade_master_a6(key, state_snapshot, {}, failures)
         return
 
     # Save completed background calculations even when the browser switched tabs.
     _save_server_snapshot(key, etrade_results=results)
 
-    try:
-        _write_master_a6_static(results, tickers, failures)
-    except Exception:
-        # Local static export is best-effort only.
-        pass
-
-    try:
-        parser_text = _proven._google_sheets_master_text(
-            results,
-            tickers,
-            failures,
-        ).strip()
-        if parser_text and _gex_github_token():
-            publish_latest_gex(
-                _gex_github_token(),
-                f'"{parser_text}"',
-            )
-    except Exception:
-        # GitHub transport is additive only. A bridge publish problem must
-        # never change or fail the existing GEX refresh/calculation path.
-        pass
+    export_state = dict(state_snapshot, tickers=list(tickers))
+    _publish_etrade_master_a6(key, export_state, results, failures)
 
 
 _proven._run_background_refresh = _run_background_refresh_with_master_export
@@ -1255,6 +1329,32 @@ _TRADINGVIEW_COPY_BUTTON_CSS = """
 """
 
 
+def _render_master_source_setting(vault_key: str, state: dict[str, Any]) -> dict[str, Any]:
+    """Expose the saved TradingView source in the reachable GEX Settings tab."""
+    state = _core._clean_state(state)
+    saved_source = state["master_a6_source"]
+    widget_key = "gexv3_master_a6_source_v2"
+    revision_key = "_gexv3_master_a6_source_revision_v2"
+    revision = int(state.get("revision", 0) or 0)
+    if st.session_state.get(revision_key) != revision:
+        st.session_state[widget_key] = "CBOE" if saved_source == "CBOE" else "E*TRADE"
+        st.session_state[revision_key] = revision
+    source_label = st.selectbox(
+        "MASTER A6 SOURCE",
+        ["E*TRADE", "CBOE"],
+        index=0 if saved_source == "ETRADE" else 1,
+        key=widget_key,
+        help="TradingView defaults to E*TRADE. Your later source choices are saved.",
+    )
+    source_key = "CBOE" if source_label == "CBOE" else "ETRADE"
+    if source_key != saved_source:
+        state["master_a6_source"] = source_key
+        state = _core._save_state(vault_key, state)
+        st.session_state[revision_key] = state["revision"]
+        st.rerun()
+    return state
+
+
 def _render_tradingview_pine_compatible(
     vault_key: str,
     state: dict[str, Any],
@@ -1271,25 +1371,8 @@ def _render_tradingview_pine_compatible(
         st.info("Add GEX tickers first.")
         return
 
-    saved_source = str(state.get("master_a6_source") or "CBOE").upper()
-    if saved_source not in {"CBOE", "ETRADE"}:
-        saved_source = "CBOE"
-    source_label = st.selectbox(
-        "MASTER A6 SOURCE",
-        ["CBOE", "E*TRADE"],
-        index=0 if saved_source == "CBOE" else 1,
-        key="gexv3_master_a6_source_v1",
-        help=(
-            "CBOE uses the separate delayed CBOE GEX results. E*TRADE uses the "
-            "existing authenticated E*TRADE GEX results. Your last choice is saved."
-        ),
-    )
-    source_key = "CBOE" if source_label == "CBOE" else "ETRADE"
-    if source_key != saved_source:
-        state["master_a6_source"] = source_key
-        saved_state = _core._save_state(vault_key, state)
-        state.clear()
-        state.update(saved_state)
+    state = _render_master_source_setting(vault_key, state)
+    source_key = state["master_a6_source"]
 
     if source_key == "CBOE":
         snapshot = cboe_snapshot(vault_key)
@@ -1556,6 +1639,7 @@ def _render_live_background_status_fragment(vault_key: str) -> None:
     if snapshot is None:
         st.session_state.pop(_GEX_LIVE_STATUS_SESSION_KEY, None)
         return
+    snapshot = (*snapshot, etrade_publication(vault_key).get("status"))
 
     total = max(0, int(job.get("total", 0) or 0))
     completed = max(0, int(job.get("completed", 0) or 0))
@@ -1590,7 +1674,7 @@ def _render_live_background_status_fragment(vault_key: str) -> None:
     terminal_status_changed = (
         snapshot[0] != previous[0]
         and status not in {"QUEUED", "RUNNING"}
-    )
+    ) or snapshot[-1] != previous[-1]
 
     if progress_changed or terminal_status_changed:
         # Default st.rerun() scope is the full app. That is intentional here:
@@ -1603,7 +1687,9 @@ def _render_background_status_live(vault_key: str) -> None:
     """Use 1-second native polling only for an active background GEX job."""
     job = _proven._background_job(vault_key)
     status = str((job or {}).get("status") or "")
-    if status in {"QUEUED", "RUNNING"}:
+    if status in {"QUEUED", "RUNNING"} or (
+        job and etrade_publication(vault_key).get("status") in {"REFRESHING", "PENDING"}
+    ):
         _render_live_background_status_fragment(vault_key)
         return
 
@@ -1832,6 +1918,8 @@ def render_gex(
         refresh_touch: Any,
     ):
         """Foreground E*TRADE refreshes immediately republish latest_gex.txt."""
+        if _etrade_export_busy(key):
+            raise ValueError("Wait for the current E*TRADE refresh and TXT publication to finish.")
         result = original_refresh_symbol(
             refresh_client,
             key,
@@ -1847,7 +1935,7 @@ def render_gex(
         state: dict[str, Any],
         added: list[str],
     ) -> str:
-        """Immediately add newly saved tickers to the CBOE snapshot and TXT bridge."""
+        """Refresh newly saved tickers using the selected TradingView source."""
         added_tickers = [
             ticker
             for ticker in (_core._normalize_ticker(value) for value in added)
@@ -1861,6 +1949,30 @@ def render_gex(
             ticker = _core._normalize_ticker(value)
             if ticker and ticker not in saved_tickers:
                 saved_tickers.append(ticker)
+
+        if _core._clean_state(state)["master_a6_source"] == "ETRADE":
+            if _etrade_export_busy(key):
+                return "E*TRADE TXT UPDATE PENDING // WAIT FOR REFRESH, THEN REFRESH NEW TICKERS"
+            if client is None:
+                return "E*TRADE TXT UPDATE FAILED // CONNECT E*TRADE AND REFRESH"
+            current = _core._results(key)
+            refresh_tickers = [
+                ticker for ticker in saved_tickers
+                if ticker in added_tickers or ticker not in current
+            ]
+            failures: dict[str, str] = {}
+            for ticker in refresh_tickers:
+                try:
+                    original_refresh_symbol(client, key, state, ticker, touch_session)
+                except Exception as exc:
+                    failures[ticker] = " ".join(str(exc).split())[:180]
+            published = _publish_current_etrade_master_a6(key, state, failures)
+            updated = len(refresh_tickers) - len(failures)
+            return (
+                f"E*TRADE TXT {updated}/{len(refresh_tickers)} UPDATED"
+                + (f" // {len(failures)} ERROR" if failures else "")
+                + (" // GITHUB VERIFIED" if published else " // TXT NOT VERIFIED")
+            )
 
         current_results = cboe_results(key)
         existing_tickers = [
@@ -1893,6 +2005,7 @@ def render_gex(
         result_map: dict[str, Any],
     ) -> dict[str, Any]:
         state = _render_auto_refresh_setting(key, state)
+        state = _render_master_source_setting(key, state)
         return original_render_settings(key, state, result_map)
 
     def render_cboe_overview_production(
@@ -1915,6 +2028,9 @@ def render_gex(
 
     def refresh_all_connect_button(label: Any, *args: Any, **kwargs: Any):
         """Route disconnected Refresh All clicks into the existing OAuth start flow."""
+        if kwargs.get("key") == "gexv3_refresh_all" and _etrade_export_busy(vault_key):
+            kwargs["disabled"] = True
+            return original_button(label, *args, **kwargs)
         if kwargs.get("key") != "gexv3_refresh_all" or client is not None:
             return original_button(label, *args, **kwargs)
 
@@ -1979,7 +2095,7 @@ def render_gex(
     _proven._base._run_cboe_refresh_all = _run_cboe_refresh_all
     _proven._base._render_cboe_overview = render_cboe_overview_production
     _proven._base._render_morningstar_gex = lambda key, value: _render_morningstar_gex(key, value, original_overview)
-    _proven._base._render_cboe_publication_status = lambda: _render_cboe_publication_status(vault_key)
+    _proven._base._render_cboe_publication_status = lambda: _render_master_publication_status(vault_key)
     _proven._base._render_settings = render_settings_with_auto_refresh
     _proven._decorate_overview = decorate_without_iv_rank
     _proven._render_tradingview_pine = render_tradingview_with_sources
