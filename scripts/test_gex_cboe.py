@@ -893,8 +893,8 @@ ui._render_gex_exports(
         )
         self.assertIn('key=f"{key_prefix}_visual_export"', ui)
         self.assertIn('key=f"{key_prefix}_strikes_export"', ui)
-        # Hidden broker UI must stay hidden; do not alter quote/refresh logic.
-        self.assertIn('show_etrade_overview = False', base)
+        # Both source overviews and their independent refresh paths remain available.
+        self.assertIn('show_etrade_overview = True', base)
         self.assertIn('with cboe_refresh_col:', base)
 
     def test_cboe_publication_receipt_is_directly_above_add_tickers(self):
@@ -995,7 +995,7 @@ ui._render_gex_exports(
                     and target.id == "show_etrade_overview"
                     for target in node.targets)
         )
-        self.assertIs(ast.literal_eval(toggle.value), False)
+        self.assertIs(ast.literal_eval(toggle.value), True)
         self.assertIn('if show_etrade_overview:', source)
         self.assertIn('with tabs["E*TRADE OVERVIEW"]:', source)
         self.assertIn('add_col, cboe_refresh_col = st.columns(', source)
@@ -1018,6 +1018,321 @@ ui._render_gex_exports(
         }.isdisjoint(render_calls))
         self.assertIn('st.session_state.pop("gexv3_active_subtab", None)', source)
         self.assertIn('on_change=_remember_gex_subtab', source)
+
+
+class EtradeGexParityTests(unittest.TestCase):
+    class Client:
+        is_yfinance_options_fallback = False
+
+        def __init__(self, expirations, chains):
+            self.expirations = expirations
+            self.chains = chains
+            self.calls = []
+
+        def get_quote(self, symbol, **kwargs):
+            return {"QuoteResponse": {"QuoteData": [{"symbol": symbol, "All": {"lastTrade": 100.0}}]}}
+
+        def get_option_expirations(self, symbol, **kwargs):
+            return {"OptionExpireDateResponse": {"ExpirationDate": [
+                {"year": expiry.year, "month": expiry.month, "day": expiry.day}
+                for expiry in self.expirations
+            ]}}
+
+        def get_option_chain(self, symbol, year, month, day, **kwargs):
+            self.calls.append(((year, month, day), kwargs))
+            response = self.chains[(year, month, day)]
+            if isinstance(response, Exception):
+                raise response
+            return copy.deepcopy(response)
+
+    def setUp(self):
+        self.today = datetime.now(ZoneInfo("America/New_York")).date()
+        # Every read below uses fixtures; even optional IV/HV must remain offline.
+        hv = patch.object(core, "load_30d_historical_volatility", return_value={"status": "UNAVAILABLE"})
+        hv.start()
+        self.addCleanup(hv.stop)
+
+    def _fixture(self, dtes, strikes):
+        expirations = [self.today + timedelta(days=dte) for dte in dtes]
+        chains, cboe_rows = {}, []
+        for expiry in expirations:
+            pairs = []
+            for index, strike in enumerate(strikes):
+                pair = {}
+                for cp, side in (("C", "Call"), ("P", "Put")):
+                    oi = (index + 2) * (3 if cp == "C" else 2)
+                    iv = None if index % 4 == 0 else (30.0 if index % 4 == 1 else 0.22)
+                    gamma = None if index % 3 == 0 else (0.01 if cp == "C" else 0.014)
+                    row = {"option": occ("SPY", expiry, cp, strike),
+                           "open_interest": oi, "iv": iv, "gamma": gamma}
+                    cboe_rows.append(row)
+                    pair[side] = {"osiKey": row["option"], "strikePrice": strike,
+                                  "openInterest": oi, "OptionGreeks": {"iv": iv, "gamma": gamma}}
+                pairs.append(pair)
+            chains[(expiry.year, expiry.month, expiry.day)] = {
+                "OptionChainResponse": {"OptionPair": pairs},
+            }
+        return self.Client(expirations, chains), {"data": {"current_price": 100.0, "options": cboe_rows}}
+
+    def _build(self, client, max_dte=45, mode="NET_GEX"):
+        return core._build_gex(client, "SPY", max_dte, "America/New_York", mode, force_refresh=True)
+
+    def test_full_strike_requests_keep_every_eligible_expiration_and_0dte(self):
+        client, _ = self._fixture([-1, 0, 7, 30, 46], range(50, 175))
+        result = self._build(client)
+        expected_expiries = [(self.today + timedelta(days=dte)).isoformat() for dte in (0, 7, 30)]
+        self.assertEqual(result["expiriesUsed"], expected_expiries)
+        self.assertEqual(len(client.calls), 3)
+        self.assertTrue(all(call[1]["no_of_strikes"] is None for call in client.calls))
+        self.assertTrue(all(call[1]["chain_type"] == "CALLPUT" for call in client.calls))
+        self.assertEqual(result["contractsUsed"], 750)
+        self.assertEqual(len(result["rawRows"]), 125)
+        self.assertEqual(result["rawRows"][-1]["strike"], 174.0)
+        self.assertEqual(result["optionRowsReceived"], 750)
+        self.assertEqual(result["callOpenInterest"], sum((index + 2) * 3 for index in range(125)) * 3)
+        self.assertEqual(result["putOpenInterest"], sum((index + 2) * 2 for index in range(125)) * 3)
+        self.assertEqual(result["gexMethod"], "CBOE_CODE_GS_V1")
+        self.assertEqual([row["expiration"] for row in result["chainCoverage"]], expected_expiries)
+        self.assertEqual([row["dte"] for row in result["chainCoverage"]], [0, 7, 30])
+        for row in result["chainCoverage"]:
+            self.assertEqual(row["optionRows"], 250)
+            self.assertEqual(row["contractsUsed"], 250)
+            self.assertEqual(row["strikeMin"], 50.0)
+            self.assertEqual(row["strikeMax"], 174.0)
+
+    def test_identical_source_inputs_match_cboe_walls_flip_and_packed_rows(self):
+        for mode in ("NET_GEX", "COMPONENT_GEX"):
+            with self.subTest(mode=mode):
+                client, payload = self._fixture([-1, 0, 7, 30, 46], [70, 85, 95, 100, 110, 130, 160])
+                with patch.object(gex_cboe, "_fetch_cboe_chain", return_value=(payload, "fixture://cboe")):
+                    cboe = gex_cboe.build_cboe_gex("SPY", 45, "America/New_York", mode)
+                etrade = self._build(client, mode=mode)
+                for field in ("contractsUsed", "expiriesUsed", "rawRows", "netCurrent", "gammaFlip",
+                              "callWall", "putWall", "maxCallOi", "maxPutOi", "topGex", "packed"):
+                    self.assertEqual(etrade[field], cboe[field], field)
+                self.assertIn("E*TRADE", etrade["sourceUrl"])
+                self.assertEqual(cboe["sourceUrl"], "fixture://cboe")
+
+    def test_overview_displays_selected_coverage_and_accepts_legacy_snapshots(self):
+        from streamlit.testing.v1 import AppTest
+
+        source = '''
+import streamlit as st
+from src import gex_ui_v3_base as base
+state = {"tickers": ["SPY"], "dte_overrides": {}, "global_dte": 45}
+result = {"spot": 100.0, "maxDte": 45, "gammaFlip": 99.0,
+          "putWall": {"strike": 90.0}, "callWall": {"strike": 110.0},
+          "updated": "2026-12-04T00:00:00-05:00", "contractsUsed": 750,
+          "gexMethod": "CBOE_CODE_GS_V1", "chainCoverage": [{}, {}, {}],
+          "callOpenInterest": 12345, "putOpenInterest": 6789}
+if st.session_state.get("legacy_snapshot"):
+    for field in ("gexMethod", "chainCoverage", "callOpenInterest", "putOpenInterest"):
+        result.pop(field)
+base._render_overview(None, "overview-fixture", None, state, {"SPY": result})
+'''
+        app = AppTest.from_string(source).run()
+        self.assertFalse(app.exception)
+        expected = ("SPY // CBOE-PARITY MATH // 750 CONTRACTS // 3 EXPIRATIONS // "
+                    "CALL OI 12,345 // PUT OI 6,789")
+        self.assertIn(expected, [caption.value for caption in app.caption])
+        self.assertTrue(app.button[0].disabled)
+        app.session_state["legacy_snapshot"] = True
+        app.run()
+        self.assertFalse(app.exception)
+        self.assertNotIn(expected, [caption.value for caption in app.caption])
+        self.assertEqual(app.selectbox[0].value, "SPY")
+
+    def test_partial_or_empty_expiry_fails_without_replacing_previous_result(self):
+        for failure in (RuntimeError("chain unavailable"), {"OptionChainResponse": {"OptionPair": []}}):
+            with self.subTest(failure=type(failure).__name__):
+                client, _ = self._fixture([0, 7, 30], [95, 100, 105])
+                expiry = self.today + timedelta(days=7)
+                client.chains[(expiry.year, expiry.month, expiry.day)] = failure
+                old = {"spot": 98.0, "updated": "previous-success", "contractsUsed": 200}
+                cached = {"SPY": old}
+                state = {"global_dte": 45, "dte_overrides": {}, "timezone": "America/New_York",
+                         "wall_value_mode": "NET_GEX"}
+                with patch.object(core, "_results", return_value=cached):
+                    with self.assertRaises(core._legacy.ETradeError):
+                        core._refresh_one(client, "parity-failure", state, "SPY", None)
+                self.assertIs(cached["SPY"], old)
+                self.assertEqual(cached["SPY"]["updated"], "previous-success")
+
+    def test_background_prefetch_uses_all_strikes_and_only_nonexpired_eligible_dates(self):
+        client, _ = self._fixture([-1, 0, 7, 30, 46], [95, 100, 105])
+        adapter = workspace._GEXBackgroundCachedClient(
+            client, "parity-background", lambda: client, {"SPY": 45}, "America/New_York",
+        )
+        scheduled = []
+
+        def schedule(namespace, resource, key, loader):
+            scheduled.append((namespace, resource, key))
+            return loader()
+
+        with patch.object(workspace, "_schedule_gex_prefetch", side_effect=schedule):
+            adapter._prefetch_eligible_chains("SPY", client.get_option_expirations("SPY"))
+        self.assertEqual(len(scheduled), 3)
+        expected_dates = [(self.today + timedelta(days=dte)).isoformat() for dte in (0, 7, 30)]
+        self.assertEqual([item[2] for item in scheduled],
+                         [f"SPY:{expiry}:CALLPUT:ALL" for expiry in expected_dates])
+        self.assertTrue(all(item[1] == "option_chain" for item in scheduled))
+        self.assertTrue(all(call[1]["no_of_strikes"] is None for call in client.calls))
+
+    def test_background_cache_reuses_fresh_data_but_never_makes_stale_failure_fresh(self):
+        key = ("parity-cache", "option_chain", "SPY:fixture:CALLPUT:ALL")
+        old = {"OptionChainResponse": {"OptionPair": [{"Call": {"openInterest": 100}}]}}
+        entry = {"loaded_at": 1000.0, "value": old}
+        cache = {key: entry}
+        with (patch.object(workspace, "_GEX_BACKGROUND_CACHE", cache),
+              patch.object(workspace.time, "time", return_value=1001.0),
+              patch.object(workspace, "_gex_market_rate_gate") as gate):
+            def unexpected_load():
+                raise AssertionError("Fresh TTL data should not refetch")
+            self.assertIs(workspace._gex_cached_market_read(*key, unexpected_load), old)
+            gate.assert_not_called()
+
+        def failed_load():
+            raise RuntimeError("live chain denied")
+
+        stale_time = entry["loaded_at"] + workspace._GEX_BACKGROUND_TTLS["option_chain"] + 1
+        with (patch.object(workspace, "_GEX_BACKGROUND_CACHE", cache),
+              patch.object(workspace.time, "time", return_value=stale_time),
+              patch.object(workspace, "_gex_market_rate_gate")):
+            with self.assertRaisesRegex(RuntimeError, "live chain denied"):
+                workspace._gex_cached_market_read(*key, failed_load)
+        self.assertIs(cache[key], entry)
+        self.assertIs(entry["value"], old)
+        self.assertEqual(entry["loaded_at"], 1000.0)
+
+    def test_foreground_context_unwraps_only_shared_cache_and_preserves_background_context(self):
+        from types import SimpleNamespace
+
+        raw, _ = self._fixture([0, 30], [95, 100, 105])
+        token = {"oauth_token": "fixture-token", "oauth_token_secret": "fixture-secret",
+                 "issued_at": "fixture-issued"}
+        shared = workspace.CachedETradeClient(raw, token)
+        independent = workspace._GEXBackgroundCachedClient(
+            raw, "independent", lambda: raw, {"SPY": 45}, "America/New_York",
+        )
+        transport = workspace.ETradeClient("fixture-key", "fixture-secret", "fixture-token", "fixture-token-secret")
+        touch = lambda: None
+        for supplied, expected in ((shared, raw), (transport, transport), (independent, independent)):
+            with self.subTest(client=type(supplied).__name__):
+                scope = SimpleNamespace(
+                    _live_etrade_client=lambda: supplied,
+                    _trade_access_code_hash=lambda: "fixture-vault",
+                    _touch_etrade_session=touch,
+                    _etrade_credentials=lambda: ("fixture-key", "fixture-consumer-secret", "live"),
+                )
+                state = {"etrade_access_token": token,
+                         "_gex_state": {"tickers": ["SPY"], "global_dte": 45}}
+                with (patch.dict(workspace.sys.modules, {"__main__": scope}),
+                      patch.object(workspace.inspect, "stack", return_value=[]),
+                      patch.object(workspace.st, "session_state", state),
+                      patch.object(workspace, "options_market_client", side_effect=lambda client: client) as source):
+                    client, vault, callback, background, marker, connect = workspace._discover_terminal_context()
+                if supplied is independent:
+                    self.assertIs(client, independent)
+                else:
+                    self.assertIsInstance(client, workspace._GEXForegroundMarketClient)
+                    self.assertIs(client._client, expected)
+                source.assert_called_once_with(client)
+                self.assertEqual(vault, "fixture-vault")
+                self.assertIs(callback, touch)
+                self.assertTrue(marker)
+                self.assertIsNone(connect)
+                adapter = background()
+                self.assertIsInstance(adapter, workspace._GEXBackgroundCachedClient)
+                self.assertEqual(adapter._dte_by_symbol, {"SPY": 45})
+                self.assertEqual(adapter._namespace, workspace._gex_cache_namespace("fixture-token"))
+
+    def test_foreground_live_failure_cannot_retimestamp_shared_cached_chain(self):
+        from types import SimpleNamespace
+        from src import etrade_data_cache as market_cache
+
+        raw, _ = self._fixture([30], [95, 100, 105])
+        expiry = self.today + timedelta(days=30)
+        date_key = (expiry.year, expiry.month, expiry.day)
+        saved_chain = copy.deepcopy(raw.chains[date_key])
+        raw.chains[date_key] = RuntimeError("foreground live chain unavailable")
+        shared = workspace.CachedETradeClient(raw, {"oauth_token": "foreground-fixture-token"})
+        loaded_at = datetime.now(ZoneInfo("America/New_York")).timestamp() - market_cache.CACHE_TTLS["option_chain"] - 1
+        resource = f"SPY:{expiry.isoformat()}:CALLPUT:ALL"
+        cache = {"entries": {(shared._namespace, "option_chain", resource):
+                             {"loaded_at": loaded_at, "value": saved_chain}},
+                 "stats": {}, "lock": threading.RLock()}
+        scope = SimpleNamespace(_live_etrade_client=lambda: shared,
+                                _trade_access_code_hash=lambda: "foreground-vault")
+        state = {"global_dte": 45, "dte_overrides": {}, "timezone": "America/New_York",
+                 "wall_value_mode": "NET_GEX"}
+        old = {"updated": "previous-success", "spot": 98.0}
+        results = {"SPY": old}
+        with (patch.object(market_cache, "_cache_vault", return_value=cache),
+              patch.object(workspace.st, "session_state", {}),
+              patch.dict(workspace.sys.modules, {"__main__": scope}),
+              patch.object(workspace.inspect, "stack", return_value=[]),
+              patch.object(workspace, "options_market_client", side_effect=lambda client: client),
+              patch.object(workspace, "_gex_market_rate_gate"),
+              patch.object(core, "_results", return_value=results)):
+            # The shared wrapper deliberately preserves stale data for other tabs.
+            self.assertEqual(shared.get_option_chain("SPY", *date_key, no_of_strikes=None,
+                                                     force_refresh=True), saved_chain)
+            self.assertTrue(workspace.st.session_state["_etrade_cache_last_event"]["stale"])
+            client, vault, *_ = workspace._discover_terminal_context()
+            self.assertIsInstance(client, workspace._GEXForegroundMarketClient)
+            self.assertIs(client._client, raw)
+            with self.assertRaisesRegex(core._legacy.ETradeError, "foreground live chain unavailable"):
+                core._refresh_one(client, vault, state, "SPY", None)
+        self.assertIs(results["SPY"], old)
+        self.assertEqual(results["SPY"]["updated"], "previous-success")
+
+    def test_foreground_proxy_gates_each_market_read_and_strips_force_refresh(self):
+        events = []
+
+        class StrictRaw:
+            label = object()
+
+            def get_quote(self, symbol):
+                events.append(("quote", symbol))
+                return {"quote": symbol}
+
+            def get_option_expirations(self, symbol):
+                events.append(("expirations", symbol))
+                return {"expirations": symbol}
+
+            def get_option_chain(self, symbol, year, month, day, no_of_strikes, chain_type):
+                events.append(("chain", symbol, year, month, day, no_of_strikes, chain_type))
+                return {"chain": symbol}
+
+            def non_market_read(self):
+                return "unchanged"
+
+        raw = StrictRaw()
+        client = workspace._GEXForegroundMarketClient(raw)
+        with patch.object(workspace, "_gex_market_rate_gate", side_effect=lambda: events.append("gate")) as gate:
+            self.assertEqual(core._legacy._call_api(client, "get_quote", "SPY", force_refresh=True),
+                             {"quote": "SPY"})
+            self.assertEqual(core._legacy._call_api(client, "get_option_expirations", "SPY", force_refresh=True),
+                             {"expirations": "SPY"})
+            self.assertEqual(core._legacy._call_api(client, "get_option_chain", "SPY", 2027, 1, 15,
+                                                   no_of_strikes=None, chain_type="CALLPUT", force_refresh=True),
+                             {"chain": "SPY"})
+            self.assertIs(client.label, raw.label)
+            self.assertEqual(client.non_market_read(), "unchanged")
+        self.assertEqual(gate.call_count, 3)
+        self.assertEqual(events, ["gate", ("quote", "SPY"), "gate", ("expirations", "SPY"),
+                                  "gate", ("chain", "SPY", 2027, 1, 15, None, "CALLPUT")])
+
+    def test_full_chain_transport_omits_strike_limit_and_keeps_standard_weekly_both_sides(self):
+        client = workspace.ETradeClient("fixture-key", "fixture-secret", "fixture-token", "fixture-token-secret")
+        with patch.object(client, "_get", return_value={"fixture": True}) as get:
+            self.assertEqual(client.get_option_chain("spy", 2027, 1, 15, no_of_strikes=None),
+                             {"fixture": True})
+        get.assert_called_once_with("/v1/market/optionchains", {
+            "symbol": "SPY", "expiryYear": 2027, "expiryMonth": 1, "expiryDay": 15,
+            "chainType": "CALLPUT", "includeWeekly": "true", "skipAdjusted": "true",
+            "optionCategory": "STANDARD", "priceType": "ALL",
+        })
 
 
 def live_source_smoke() -> None:
