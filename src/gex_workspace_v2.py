@@ -43,6 +43,7 @@ from zoneinfo import ZoneInfo
 import streamlit as st
 
 from src.etrade_client import ETradeClient, option_expiration_dates, quote_summary, walk_dicts
+from src.etrade_data_cache import CachedETradeClient
 from src.yfinance_options import YFinanceOptionsClient, options_market_client
 from src.gex_realized_vol import configure_tiingo_token
 from src.gex_ui_v3 import (
@@ -57,8 +58,8 @@ from src.gex_ui_v3 import (
 # ==============================
 # Increment this on every production GEX code push so the live Streamlit page
 # makes it obvious which build is actually deployed.
-GEX_BUILD_VERSION = "v2026.11.07.1"
-GEX_ENGINE_LABEL = "E*TRADE // IVX30 + IV/HV // 20 CALC // 20 FETCH // 3.7 RPS"
+GEX_BUILD_VERSION = "v2026.12.04.1"
+GEX_ENGINE_LABEL = "E*TRADE // ALL RETURNED STRIKES // CBOE-PARITY MATH // 20 CALC // 20 FETCH // 3.7 RPS"
 
 
 def _gex_build_badge() -> str:
@@ -434,9 +435,8 @@ def _gex_cached_market_read(
     """Return fresh cached market data or load it once from E*TRADE.
 
     Cache hits return immediately. Only true live requests pass through the
-    shared MARKET rate gate. If a live request fails after a prior successful
-    load, keep the last-known payload available to the calculation instead of
-    losing the whole ticker.
+    shared MARKET rate gate. Failed reads preserve the cached payload but raise
+    so an old chain cannot produce a newly timestamped GEX calculation.
     """
     ttl = int(_GEX_BACKGROUND_TTLS[resource_type])
     now = time.time()
@@ -452,13 +452,8 @@ def _gex_cached_market_read(
             if age < ttl:
                 return stale_value
 
-    try:
-        _gex_market_rate_gate()
-        value = loader()
-    except Exception:
-        if stale_value is not None:
-            return stale_value
-        raise
+    _gex_market_rate_gate()
+    value = loader()
 
     with _GEX_BACKGROUND_CACHE_LOCK:
         _GEX_BACKGROUND_CACHE[key] = {
@@ -609,6 +604,24 @@ def _schedule_gex_batch_quotes(
         return future
 
 
+class _GEXForegroundMarketClient:
+    """Use live reads and the shared MARKET gate for manual GEX refreshes."""
+
+    def __init__(self, client: ETradeClient) -> None:
+        self._client = client
+
+    def __getattr__(self, name: str) -> Any:
+        target = getattr(self._client, name)
+        if name not in {"get_quote", "get_option_expirations", "get_option_chain"}:
+            return target
+
+        def read(*args: Any, force_refresh: bool = False, **kwargs: Any) -> Any:
+            _gex_market_rate_gate()
+            return target(*args, **kwargs)
+
+        return read
+
+
 class _GEXBackgroundCachedClient:
     """Cache-aware market client used only by GEX Refresh All.
 
@@ -665,7 +678,7 @@ class _GEXBackgroundCachedClient:
 
         for year, month, day in option_expiration_dates(payload):
             expiry = datetime(year, month, day, tzinfo=tz).date()
-            dte = max((expiry - today).days, 0)
+            dte = (expiry - today).days
             if not (0 <= dte <= max_dte):
                 continue
 
@@ -674,7 +687,7 @@ class _GEXBackgroundCachedClient:
                 year,
                 month,
                 day,
-                100,
+                None,
                 "CALLPUT",
             )
 
@@ -690,7 +703,7 @@ class _GEXBackgroundCachedClient:
                     int(_year),
                     int(_month),
                     int(_day),
-                    no_of_strikes=100,
+                    no_of_strikes=None,
                     chain_type="CALLPUT",
                 )
 
@@ -770,7 +783,7 @@ class _GEXBackgroundCachedClient:
             try:
                 return prefetched.result()
             except Exception:
-                # Fall through to the normal stale-safe cache path. If the
+                # Fall through to the normal fresh-cache path. If the
                 # prefetch failed transiently, this gives the request one normal
                 # retry without changing calculation semantics.
                 pass
@@ -945,6 +958,12 @@ def _discover_terminal_context() -> tuple[
             client = factory()
         except Exception:
             client = None
+        # GEX refresh must surface live errors instead of recalculating from
+        # the shared cache's silent stale fallback with a new result timestamp.
+        if isinstance(client, CachedETradeClient):
+            client = _GEXForegroundMarketClient(client._client)
+        elif isinstance(client, ETradeClient):
+            client = _GEXForegroundMarketClient(client)
         client = options_market_client(client)
         try:
             vault_key = str(hash_fn()) if callable(hash_fn) else "default"

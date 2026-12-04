@@ -610,6 +610,16 @@ def _render_overview(
             except Exception as exc:
                 st.error(f"{selected} REFRESH FAILED // {exc}")
 
+        coverage = result_map.get(selected) or {}
+        if coverage.get("gexMethod") == "CBOE_CODE_GS_V1":
+            st.caption(
+                f"{selected} // CBOE-PARITY MATH // "
+                f"{int(coverage['contractsUsed']):,} CONTRACTS // "
+                f"{len(coverage['chainCoverage'])} EXPIRATIONS // "
+                f"CALL OI {coverage['callOpenInterest']:,.0f} // "
+                f"PUT OI {coverage['putOpenInterest']:,.0f}"
+            )
+
     refreshed = [ticker for ticker in state["tickers"] if ticker in result_map]
     if refreshed:
         st.caption(
@@ -1047,8 +1057,8 @@ def render_gex(client: Any, vault_key: str, touch_session: Any) -> None:
     # No state iframe or style-only markdown should separate this receipt from ADD TICKERS.
     _render_cboe_publication_status()
 
-    # Keep E*TRADE refresh aligned with its temporarily hidden Overview tab.
-    show_etrade_overview = False
+    # Restore the upgraded E*TRADE Overview and its matching refresh control.
+    show_etrade_overview = True
     if show_etrade_overview:
         add_col, etrade_refresh_col, cboe_refresh_col = st.columns(
             [3.7, 1.15, 1.15], gap="small", vertical_alignment="bottom",

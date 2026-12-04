@@ -28,7 +28,6 @@ from datetime import date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-import numpy as np
 import streamlit as st
 
 from src import gex_ui_legacy as _legacy
@@ -40,11 +39,9 @@ from src.gex_realized_vol import load_30d_historical_volatility
 # ==============================
 CONTRACT_SIZE = float(_legacy.CONTRACT_SIZE)
 RISK_FREE_RATE = float(_legacy.RISK_FREE_RATE)
-DEFAULT_IV = 0.35
+DEFAULT_IV = 0.30
 TOP_N = int(_legacy.TOP_N)
 DTE_CHOICES = list(_legacy.DTE_CHOICES)
-GAMMA_FLIP_RANGE_PCT = 0.20
-GAMMA_FLIP_STEPS = 160
 IV_RANK_LOOKBACK_DAYS = 365
 IV_RANK_MIN_OBSERVATIONS = 10
 IV_RANK_FULL_SPAN_DAYS = 365
@@ -515,6 +512,8 @@ def _atm_iv_from_chain(chain: dict[str, Any], spot: float) -> float | None:
 
 
 def _parse_contracts(chain: dict[str, Any], dte: int, spot: float) -> list[dict[str, Any]]:
+    from src.gex_cboe import _normalize_iv as normalize_gex_iv
+
     contracts: list[dict[str, Any]] = []
     pairs = _legacy._as_list(_legacy._find_key(chain, "OptionPair"))
     for pair in pairs:
@@ -551,7 +550,7 @@ def _parse_contracts(chain: dict[str, Any], dte: int, spot: float) -> list[dict[
                 )
 
             feed_iv = _normalize_observed_iv(iv_raw)
-            iv = feed_iv if feed_iv is not None else DEFAULT_IV
+            iv = normalize_gex_iv(iv_raw)
             gamma_now = (
                 float(gamma_feed)
                 if gamma_feed is not None and gamma_feed > 0
@@ -607,58 +606,13 @@ def _estimate_gamma_flip(
     spot: float,
     strikes: list[float] | None = None,
 ) -> float | None:
-    """Match Raj's supplied script: 160 samples across spot +/-20%.
+    """Use the same pure 1,000-step gamma-flip calculation as the CBOE source."""
+    # Import at calculation time because the CBOE adapter imports this module
+    # for constants. Reusing its pure math does not fetch or mix source data.
+    from src.gex_cboe import _estimate_apps_script_gamma_flip
 
-    The whole scan is evaluated in one NumPy matrix instead of running 1,000
-    separate Python/NumPy passes. The first sign crossing is linearly
-    interpolated; if no crossing exists, return the sampled price with minimum
-    absolute net gamma, matching the supplied Apps Script fallback.
-    """
     del strikes
-    valid = [contract for contract in contracts if int(contract.get("dte", 0) or 0) > 0]
-    if not valid or spot <= 0:
-        return None
-
-    c_strikes = np.asarray([contract["strike"] for contract in valid], dtype=float)[None, :]
-    c_iv = np.maximum(np.asarray([contract["iv"] for contract in valid], dtype=float), 0.05)[None, :]
-    c_t = np.maximum(
-        np.asarray([contract["dte"] for contract in valid], dtype=float) / 365.0,
-        1.0 / 365.0,
-    )[None, :]
-    c_sqrt_t = np.sqrt(c_t)
-    c_oi = np.asarray([contract["oi"] for contract in valid], dtype=float)[None, :]
-    c_sign = np.asarray(
-        [1.0 if contract["cp"] == "C" else -1.0 for contract in valid],
-        dtype=float,
-    )[None, :]
-
-    scan_low = max(0.01, spot * (1.0 - GAMMA_FLIP_RANGE_PCT))
-    scan_high = spot * (1.0 + GAMMA_FLIP_RANGE_PCT)
-    scan = np.linspace(scan_low, scan_high, GAMMA_FLIP_STEPS + 1, dtype=float)
-    test_spots = scan[:, None]
-
-    d1 = (np.log(test_spots / c_strikes) + (0.5 * c_iv * c_iv) * c_t) / (c_iv * c_sqrt_t)
-    gamma = (
-        np.exp(-0.5 * d1 * d1)
-        / math.sqrt(2.0 * math.pi)
-        / (test_spots * c_iv * c_sqrt_t)
-    )
-    exposure = gamma * c_oi * CONTRACT_SIZE * test_spots * test_spots * 0.01
-    totals = np.sum(c_sign * exposure, axis=1)
-
-    for index in range(1, len(scan)):
-        previous = float(totals[index - 1])
-        current = float(totals[index])
-        crossed = (previous <= 0.0 <= current) or (previous >= 0.0 >= current)
-        if not crossed:
-            continue
-        denominator = abs(previous) + abs(current)
-        if denominator <= 0:
-            return float(scan[index])
-        fraction = abs(previous) / denominator
-        return float(scan[index - 1] + (scan[index] - scan[index - 1]) * fraction)
-
-    return float(scan[int(np.argmin(np.abs(totals)))])
+    return _estimate_apps_script_gamma_flip(contracts, spot)
 
 
 def _build_gex(
@@ -670,7 +624,7 @@ def _build_gex(
     *,
     force_refresh: bool = False,
 ) -> dict[str, Any]:
-    """Build one ticker using the supplied-script wall/flip definitions."""
+    """Build all returned standard strikes using CBOE-parity GEX definitions."""
     symbol = _normalize_ticker(symbol)
     if not symbol:
         raise _legacy.ETradeError("Enter a ticker first.")
@@ -702,7 +656,7 @@ def _build_gex(
     eligible: list[tuple[int, int, int, int]] = []
     for year, month, day in expirations:
         expiry = datetime(year, month, day, tzinfo=tz).date()
-        dte = max((expiry - today).days, 0)
+        dte = (expiry - today).days
         if 0 <= dte <= int(max_dte):
             eligible.append((year, month, day, dte))
     if not eligible:
@@ -713,6 +667,7 @@ def _build_gex(
     contracts: list[dict[str, Any]] = []
     expiries_used: list[str] = []
     chain_errors: list[str] = []
+    chain_coverage: list[dict[str, Any]] = []
     representative_iv: float | None = None
     iv_expiry = ""
     iv_dte: int | None = IV_RANK_TARGET_DTE
@@ -735,10 +690,19 @@ def _build_gex(
                 year,
                 month,
                 day,
-                no_of_strikes=100,
+                no_of_strikes=None,
                 chain_type="CALLPUT",
                 force_refresh=force_refresh,
             )
+            option_rows = [
+                option
+                for pair in _legacy._as_list(_legacy._find_key(chain, "OptionPair"))
+                if isinstance(pair, dict)
+                for side in ("Call", "Put")
+                if isinstance(option := pair.get(side) or pair.get(side.lower()), dict)
+            ]
+            if not option_rows:
+                raise _legacy.ETradeError("Option chain contained no option rows")
             target_meta = iv_target_map.get((year, month, day))
             if target_meta is not None:
                 iv_target_attempted.add((year, month, day))
@@ -756,11 +720,28 @@ def _build_gex(
                     )
 
             parsed = _parse_contracts(chain, dte, spot)
+            chain_coverage.append({
+                "expiration": f"{year:04d}-{month:02d}-{day:02d}",
+                "dte": dte,
+                "optionRows": len(option_rows),
+                "contractsUsed": len(parsed),
+                "callOpenInterest": sum(row["oi"] for row in parsed if row["cp"] == "C"),
+                "putOpenInterest": sum(row["oi"] for row in parsed if row["cp"] == "P"),
+                "strikeMin": min((row["strike"] for row in parsed), default=None),
+                "strikeMax": max((row["strike"] for row in parsed), default=None),
+            })
             if parsed:
                 contracts.extend(parsed)
                 expiries_used.append(f"{year:04d}-{month:02d}-{day:02d}")
         except Exception as exc:
             chain_errors.append(f"{year:04d}-{month:02d}-{day:02d}: {exc}")
+
+    if chain_errors:
+        raise _legacy.ETradeError(
+            f"Incomplete {option_source_name} GEX refresh for {symbol}: "
+            f"{len(chain_coverage)}/{len(eligible)} requested expirations loaded. "
+            + " | ".join(chain_errors)
+        )
 
     if not contracts:
         detail = f" Last chain error: {chain_errors[-1]}" if chain_errors else ""
@@ -904,12 +885,8 @@ def _build_gex(
 
     max_call_oi = max(rows, key=lambda row: row["call_oi"])
     max_put_oi = max(rows, key=lambda row: row["put_oi"])
-    call_wall_raw = max(rows, key=lambda row: row["call_gex"])
-    put_wall_raw = min(rows, key=lambda row: row["put_gex"])
-    if call_wall_raw["call_gex"] <= 0:
-        call_wall_raw = max_call_oi
-    if put_wall_raw["put_gex"] >= 0:
-        put_wall_raw = max_put_oi
+    call_wall_raw = max_call_oi
+    put_wall_raw = min(rows, key=lambda row: row["net_gex"])
 
     gamma_flip = _estimate_gamma_flip(contracts, spot)
     wall_value_mode = str(wall_value_mode or "NET_GEX").upper()
@@ -924,6 +901,9 @@ def _build_gex(
     put_wall = {"strike": put_wall_raw["strike"], "value": put_wall_value}
     top_gex = ranked[:TOP_N]
     net_current = sum(row["net_gex"] for row in rows)
+    call_open_interest = sum(row["call_oi"] for row in rows)
+    put_open_interest = sum(row["put_oi"] for row in rows)
+    option_rows_received = sum(row["optionRows"] for row in chain_coverage)
 
     packed_rows = [f"SPOT,{_legacy._fmt_num(spot)},0"]
     if gamma_flip:
@@ -951,6 +931,13 @@ def _build_gex(
         f"Max DTE Used: {max_dte}\n"
         f"Contracts Used: {len(contracts)}\n"
         f"Net Current GEX: {net_current:,.2f}\n"
+        "Calculation Method: CBOE_CODE_GS_V1\n"
+        "Chain Scope: ALL RETURNED STANDARD STRIKES\n"
+        f"Requested Expirations Loaded: {len(chain_coverage)}/{len(eligible)}\n"
+        f"Option Rows Received: {option_rows_received}\n"
+        f"Call Open Interest Used: {call_open_interest:,.0f}\n"
+        f"Put Open Interest Used: {put_open_interest:,.0f}\n"
+        f"Strike Range Used: {rows[0]['strike']} to {rows[-1]['strike']}\n"
         f"Source URL: {option_source_url}\n\n"
         "PASTE EVERYTHING BELOW INTO PINE INPUT: Packed Gamma Levels\n"
         "------------------------------------------------------------\n"
@@ -965,6 +952,11 @@ def _build_gex(
         "contractsUsed": len(contracts),
         "netCurrent": net_current,
         "sourceUrl": option_source_url,
+        "gexMethod": "CBOE_CODE_GS_V1",
+        "chainCoverage": chain_coverage,
+        "optionRowsReceived": option_rows_received,
+        "callOpenInterest": call_open_interest,
+        "putOpenInterest": put_open_interest,
         "representativeIv": representative_iv,
         "ivSource": (
             "YFINANCE impliedVolatility + calculated Black-Scholes vega"
