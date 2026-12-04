@@ -58,7 +58,7 @@ from src.gex_ui_v3 import (
 # ==============================
 # Increment this on every production GEX code push so the live Streamlit page
 # makes it obvious which build is actually deployed.
-GEX_BUILD_VERSION = "v2026.12.04.1"
+GEX_BUILD_VERSION = "v2026.12.04.2"
 GEX_ENGINE_LABEL = "E*TRADE // ALL RETURNED STRIKES // CBOE-PARITY MATH // 20 CALC // 20 FETCH // 3.7 RPS"
 
 

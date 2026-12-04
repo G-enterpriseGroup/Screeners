@@ -636,13 +636,22 @@ ui._render_cboe_publication_status("retry-control")
         self.assertEqual(issues, [])
         self.assertGreaterEqual(count, 7)
 
-    def test_master_source_defaults_to_cboe_and_round_trips(self):
+    def test_master_source_migrates_to_etrade_then_retains_explicit_choices(self):
         state = copy.deepcopy(core.DEFAULT_STATE)
-        self.assertEqual(core._clean_state(state)["master_a6_source"], "CBOE")
-        state["master_a6_source"] = "ETRADE"
-        self.assertEqual(core._clean_state(state)["master_a6_source"], "ETRADE")
+        self.assertEqual(state["master_a6_source"], "ETRADE")
+        self.assertEqual(state["master_a6_source_version"], 2)
+        for legacy in ({}, {"master_a6_source": "CBOE"}, {"master_a6_source_version": 1,
+                                                           "master_a6_source": "CBOE"}):
+            migrated = core._clean_state(legacy)
+            self.assertEqual(migrated["master_a6_source"], "ETRADE")
+            self.assertEqual(migrated["master_a6_source_version"], 2)
+        for selected in ("CBOE", "ETRADE"):
+            state["master_a6_source"] = selected
+            for _ in range(3):
+                state = core._clean_state(state)
+                self.assertEqual(state["master_a6_source"], selected)
         state["master_a6_source"] = "invalid"
-        self.assertEqual(core._clean_state(state)["master_a6_source"], "CBOE")
+        self.assertEqual(core._clean_state(state)["master_a6_source"], "ETRADE")
 
     def test_morningstar_ticker_import_and_full_strike_csv(self):
         import csv
@@ -926,7 +935,7 @@ ui._render_gex_exports(
         self.assertLess(line_of("_render_cboe_publication_status"), line_of("text_input"))
         self.assertIn(
             "_proven._base._render_cboe_publication_status = lambda: "
-            "_render_cboe_publication_status(vault_key)",
+            "_render_master_publication_status(vault_key)",
             wrapper_source,
         )
         self.assertIn(
@@ -1018,6 +1027,272 @@ ui._render_gex_exports(
         }.isdisjoint(render_calls))
         self.assertIn('st.session_state.pop("gexv3_active_subtab", None)', source)
         self.assertIn('on_change=_remember_gex_subtab', source)
+
+
+class EtradePublicationTests(unittest.TestCase):
+    def setUp(self):
+        from uuid import uuid4
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.key = "etrade-export-" + uuid4().hex
+        self.path = Path(directory.name) / "latest_gex.txt"
+        for target, attribute, value in (
+            (memory, "_SERVER_CACHE_DIR", Path(directory.name) / "cache"),
+            (ui, "_MASTER_A6_STATIC_PATH", self.path),
+        ):
+            replacement = patch.object(target, attribute, value)
+            replacement.start()
+            self.addCleanup(replacement.stop)
+        credentials = patch.object(ui, "_gex_github_token", return_value="fixture-token")
+        self.token = credentials.start()
+        self.addCleanup(credentials.stop)
+        publisher = patch.object(ui, "publish_latest_gex", return_value=True)
+        self.publish = publisher.start()
+        self.addCleanup(publisher.stop)
+        self.result = {
+            "symbol": "SPY", "spot": 100.0, "maxDte": 45, "contractsUsed": 250,
+            "netCurrent": 10.0, "gammaFlip": 99.0,
+            "callWall": {"strike": 110, "value": 10},
+            "putWall": {"strike": 90, "value": -10},
+            "maxCallOi": {"strike": 110, "call_oi": 100},
+            "maxPutOi": {"strike": 90, "put_oi": 200},
+            "topGex": [{"strike": 110, "net_gex": 10}],
+            "sourceUrl": "E*TRADE API /v1/market/optionchains",
+            "updated": "2026-12-04T00:00:00-05:00",
+        }
+        self.state = core._clean_state({**core.DEFAULT_STATE, "tickers": ["SPY"]})
+        core._results(self.key).update(SPY=copy.deepcopy(self.result))
+
+    def test_each_refresh_changes_export_bytes_and_uses_identical_local_remote_payload(self):
+        original = copy.deepcopy(self.result)
+        cboe = {"status": "OK", "payload": "separate-cboe-file"}
+        gex_cboe.cboe_snapshot(self.key)["publication"] = copy.deepcopy(cboe)
+        with patch.object(ui.st, "session_state", {}):
+            self.assertTrue(ui._publish_current_etrade_master_a6(self.key, self.state))
+            first = self.publish.call_args.args[1]
+            self.assertEqual(self.path.read_text(), first)
+            self.assertTrue(ui._publish_current_etrade_master_a6(self.key, self.state))
+            second = self.publish.call_args.args[1]
+        self.assertEqual(self.publish.call_count, 2)
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.path.read_text(), second)
+        for payload in (first, second):
+            self.assertTrue(payload.startswith('"Ticker: SPY\nE*TRADE Exported: '))
+            self.assertTrue(payload.endswith('"'))
+            rows = payload[1:-1].splitlines()
+            self.assertIn("Source URL: E*TRADE API /v1/market/optionchains", rows)
+            self.assertIn("Contracts Used: 250", rows)
+            self.assertIn("SPOT,100,0", rows)
+            self.assertIn("CALLWALL,110,10", rows)
+            self.assertIn("PUTWALL,90,-10", rows)
+        self.assertEqual(core._results(self.key)["SPY"], original)
+        self.assertEqual(gex_cboe.cboe_snapshot(self.key)["publication"], cboe)
+        self.assertEqual(memory.etrade_publication(self.key)["status"], "OK")
+
+    def test_pending_export_survives_failure_restart_and_exact_payload_retry(self):
+        def reject(token, payload):
+            receipt = memory.etrade_publication(self.key)
+            self.assertEqual(receipt["status"], "PENDING")
+            self.assertEqual(receipt["payload"], payload)
+            self.assertTrue(memory._server_snapshot_path(self.key).exists())
+            raise RuntimeError("GitHub HTTP 403")
+
+        self.publish.side_effect = reject
+        with patch.object(ui.st, "session_state", {}):
+            self.assertFalse(ui._publish_current_etrade_master_a6(self.key, self.state))
+        receipt = memory.etrade_publication(self.key)
+        self.assertEqual(receipt["status"], "ERROR")
+        self.assertIn("GitHub HTTP 403", receipt["error"])
+        payload = receipt["payload"]
+        exported = receipt["exported_at"]
+        receipt.clear()
+        memory._read_server_snapshot(self.key)
+        self.assertEqual(receipt["payload"], payload)
+        self.assertEqual(receipt["status"], "ERROR")
+        self.publish.reset_mock()
+        self.publish.side_effect = None
+        self.token.return_value = "renewed-fixture-token"
+        with (patch.object(ui.st, "session_state", {}),
+              patch.object(core, "_build_gex") as fetch):
+            self.assertTrue(ui._publish_cached_etrade_payload(self.key))
+        fetch.assert_not_called()
+        self.publish.assert_called_once_with("renewed-fixture-token", payload)
+        self.assertEqual(receipt["exported_at"], exported)
+        self.assertEqual(receipt["status"], "OK")
+        self.assertEqual(core._results(self.key)["SPY"]["updated"], self.result["updated"])
+
+    def test_unconfirmed_write_and_missing_credentials_never_report_verified(self):
+        for token, outcome in (("fixture-token", False), ("", False)):
+            with self.subTest(credentials=bool(token)):
+                self.token.return_value = token
+                self.publish.return_value = outcome
+                with patch.object(ui.st, "session_state", {}):
+                    self.assertFalse(ui._publish_current_etrade_master_a6(self.key, self.state))
+                self.assertEqual(memory.etrade_publication(self.key)["status"], "ERROR")
+                self.assertTrue(memory.etrade_publication(self.key)["payload"])
+
+    def test_all_failed_refresh_retains_previous_public_file_without_publish(self):
+        for results, failures in (({"SPY": self.result}, {"SPY": "chain unavailable"}),
+                                  ({"SPY": {}}, {})):
+            with self.subTest(results=bool(results.get("SPY"))):
+                self.path.write_text("previous-good-public-file")
+                with patch.object(ui.st, "session_state", {}):
+                    self.assertFalse(ui._publish_etrade_master_a6(self.key, self.state, results, failures))
+                self.assertEqual(self.path.read_text(), "previous-good-public-file")
+        self.publish.assert_not_called()
+        self.assertEqual(memory.etrade_publication(self.key)["status"], "ERROR")
+        self.assertEqual(core._results(self.key)["SPY"]["updated"], self.result["updated"])
+
+    def test_publication_backup_is_source_isolated_and_newest_receipt_wins(self):
+        self.assertNotIn("etrade_publication", memory._snapshot_state(self.key))
+        receipt = memory.etrade_publication(self.key)
+        receipt.update(status="ERROR", payload="pending", attempted_at="2026-12-04T01:00:00+00:00")
+        saved = memory._snapshot_state(self.key)
+        self.assertEqual(saved["etrade_publication"], receipt)
+        self.assertNotIn("etrade_publication", saved["etrade"])
+        self.assertEqual(memory.etrade_publication(self.key + "-other"), {})
+        completed = {"status": "OK", "payload": "pending", "completed_at": "2026-12-04T02:00:00+00:00"}
+        memory._restore(self.key, {"etrade_publication": completed})
+        self.assertEqual(receipt, completed)
+        memory._restore(self.key, saved)
+        self.assertEqual(receipt, completed)
+
+    def test_retry_control_recovers_receipt_without_option_chain_requests(self):
+        from streamlit.testing.v1 import AppTest
+
+        receipt = memory.etrade_publication(self.key)
+        receipt.update(status="ERROR", payload='"cached-etrade-payload"',
+                       error="GitHub HTTP 403", exported_at="fixture-export-time")
+        source = f'''from src import gex_ui_v3 as ui
+ui._render_etrade_publication_status({self.key!r})
+'''
+        with patch.object(core, "_build_gex") as fetch:
+            app = AppTest.from_string(source).run()
+            self.assertFalse(app.exception)
+            self.assertIn("GitHub HTTP 403", app.error[0].value)
+            self.assertEqual(len(app.get("download_button")), 1)
+            app.button(key="gexv3_etrade_retry_publish").click().run()
+            self.assertFalse(app.exception)
+            self.assertFalse(app.error)
+            captions = [caption.value for caption in app.caption]
+            self.assertTrue(any("GITHUB VERIFIED" in value and "fixture-export-time" in value for value in captions))
+        fetch.assert_not_called()
+        self.publish.assert_called_once_with("fixture-token", '"cached-etrade-payload"')
+
+    def test_source_setting_migrates_old_widget_and_retains_new_explicit_choice(self):
+        from streamlit.testing.v1 import AppTest
+
+        source = f'''
+import streamlit as st
+from src import gex_ui as core, gex_ui_v3 as ui
+state = st.session_state.get("_gex_state") or {{"tickers": ["SPY"], "master_a6_source": "CBOE"}}
+state = ui._render_master_source_setting({self.key!r}, state)
+st.session_state["observed_master_source"] = state
+'''
+        app = AppTest.from_string(source)
+        app.session_state["gexv3_master_a6_source_v1"] = "CBOE"
+        app.run()
+        self.assertFalse(app.exception)
+        self.assertEqual(app.selectbox[0].value, "E*TRADE")
+        self.assertEqual(app.session_state["observed_master_source"]["master_a6_source_version"], 2)
+        app.selectbox[0].select("CBOE").run()
+        self.assertFalse(app.exception)
+        self.assertEqual(app.session_state["observed_master_source"]["master_a6_source"], "CBOE")
+        app.run()
+        self.assertEqual(app.selectbox[0].value, "CBOE")
+        # A newer browser/vault revision owns hydration, rather than an older
+        # widget value writing itself back over the restored preference.
+        newer = {**app.session_state["observed_master_source"], "revision": 20,
+                 "master_a6_source": "ETRADE"}
+        app.session_state["_gex_state"] = newer
+        app.run()
+        self.assertFalse(app.exception)
+        self.assertEqual(app.selectbox[0].value, "E*TRADE")
+        self.assertEqual(app.session_state["observed_master_source"]["revision"], 20)
+        app.session_state["_gex_state"] = {**newer, "revision": 21, "master_a6_source": "CBOE"}
+        app.run()
+        self.assertFalse(app.exception)
+        self.assertEqual(app.selectbox[0].value, "CBOE")
+
+    def test_receipt_dispatch_uses_migrated_or_explicit_selected_source(self):
+        for state, expected in (({"master_a6_source": "CBOE"}, "ETRADE"),
+                                ({"master_a6_source": "CBOE", "master_a6_source_version": 2}, "CBOE")):
+            with (self.subTest(source=expected),
+                  patch.object(ui.st, "session_state", {"_gex_state": state}),
+                  patch.object(ui.st, "caption"),
+                  patch.object(ui, "_render_etrade_publication_status") as etrade,
+                  patch.object(ui, "_render_cboe_publication_status") as cboe):
+                ui._render_master_publication_status(self.key)
+            self.assertEqual(etrade.call_count, int(expected == "ETRADE"))
+            self.assertEqual(cboe.call_count, int(expected == "CBOE"))
+
+    def test_background_completion_publishes_actual_job_results_through_canonical_export(self):
+        failures = {"QQQ": "chain unavailable"}
+        state = {**self.state, "tickers": ["SPY", "QQQ"]}
+        job = {"status": "DONE_WITH_ERRORS", "results": {"SPY": self.result}, "failures": failures}
+        with (patch.object(ui, "_ORIGINAL_RUN_BACKGROUND_REFRESH"),
+              patch.dict(ui._proven._BACKGROUND_JOBS, {self.key: job}),
+              patch.object(ui.st, "session_state", {})):
+            ui._run_background_refresh_with_master_export(self.key, state, state["tickers"], lambda: None)
+        self.publish.assert_called_once()
+        payload = self.publish.call_args.args[1]
+        self.assertEqual(self.path.read_text(), payload)
+        self.assertIn("E*TRADE Exported:", payload)
+        self.assertIn("Ticker: QQQ\nERROR: chain unavailable", payload)
+        self.assertEqual(memory.etrade_publication(self.key)["failures"], failures)
+
+    def test_completed_job_keeps_polling_until_publication_finishes_then_rerenders(self):
+        job = {"status": "DONE", "completed": 1, "total": 1, "updated": 1, "failures": {}}
+        receipt = memory.etrade_publication(self.key)
+        fragment = ui._render_live_background_status_fragment.__wrapped__
+        for terminal in ("OK", "ERROR"):
+            with (self.subTest(publication=terminal),
+                  patch.object(ui.st, "session_state", {}),
+                  patch.object(ui._proven, "_background_job", return_value=job),
+                  patch.object(ui, "_ORIGINAL_RENDER_BACKGROUND_STATUS"),
+                  patch.object(ui.st, "progress"),
+                  patch.object(ui.st, "rerun") as rerun):
+                receipt.update(status="PENDING")
+                with patch.object(ui, "_render_live_background_status_fragment") as poll:
+                    ui._render_background_status_live(self.key)
+                    poll.assert_called_once_with(self.key)
+                fragment(self.key)
+                rerun.assert_not_called()
+                receipt.update(status=terminal)
+                fragment(self.key)
+                rerun.assert_called_once_with()
+                with patch.object(ui, "_render_live_background_status_fragment") as poll:
+                    ui._render_background_status_live(self.key)
+                    poll.assert_not_called()
+
+    def test_ticker_add_uses_selected_source_and_rebuilds_missing_saved_tickers_once(self):
+        for existing, expected in (({"SPY": self.result}, ["QQQ"]), ({}, ["SPY", "QQQ"])):
+            current = copy.deepcopy(existing)
+            refreshed = []
+            notices = []
+            state = {**self.state, "tickers": ["SPY", "QQQ"]}
+
+            def refresh(client, key, value, ticker, touch, **kwargs):
+                refreshed.append(ticker)
+                current[ticker] = {**self.result, "symbol": ticker}
+                return current[ticker]
+
+            def renderer(client, key, touch, **kwargs):
+                notices.append(base._after_tickers_added(key, state, ["QQQ"]))
+
+            with (self.subTest(previous=list(existing)),
+                  GexRenderIsolationTests()._render_environment(renderer),
+                  patch.object(core, "_results", return_value=current),
+                  patch.object(core, "_refresh_one", side_effect=refresh),
+                  patch.object(ui, "_publish_current_etrade_master_a6", return_value=True) as publish,
+                  patch.object(ui, "_refresh_cboe_batch") as cboe):
+                ui.render_gex(object(), self.key, None)
+            self.assertEqual(refreshed, expected)
+            self.assertEqual(set(current), {"SPY", "QQQ"})
+            self.assertIn("GITHUB VERIFIED", notices[0])
+            publish.assert_called_once_with(self.key, state, {})
+            cboe.assert_not_called()
 
 
 class EtradeGexParityTests(unittest.TestCase):

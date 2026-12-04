@@ -35,7 +35,13 @@ _SERVER_CACHE_DIR = Path(__file__).resolve().parents[1] / '.gex_snapshot_cache'
 _SERVER_CACHE_LOCK = threading.RLock()
 _SERVER_DIGESTS: dict[str, tuple[str, int, int]] = {}
 _SERVER_LOADED: set[str] = set()
+_ETRADE_PUBLICATIONS: dict[str, dict] = {}
 _MEMORY_CSS = '<style>.st-key-gex_snapshot_reader,.st-key-gex_snapshot_writer{display:none!important}</style>'
+
+
+def etrade_publication(vault_key: str) -> dict:
+    """Keep export receipts outside the E*TRADE ticker result map."""
+    return _ETRADE_PUBLICATIONS.setdefault(str(vault_key or "default"), {})
 
 
 def _unpack(state: dict) -> dict:
@@ -63,6 +69,15 @@ def _stamp(result: dict) -> float:
 
 
 def _restore(vault_key: str, saved: dict) -> None:
+    publication = saved.get("etrade_publication")
+    current = etrade_publication(vault_key)
+    if isinstance(publication, dict) and _stamp(
+        {"updated": publication.get("completed_at") or publication.get("attempted_at")}
+    ) > _stamp(
+        {"updated": current.get("completed_at") or current.get("attempted_at")}
+    ):
+        current.clear()
+        current.update(copy.deepcopy(publication))
     cboe_backup = saved.get("cboe")
     cboe_backup = cboe_backup if isinstance(cboe_backup, dict) else {}
     for current, backup in (
@@ -132,6 +147,9 @@ def _read_server_snapshot(vault_key: str) -> None:
 
 def _snapshot_state(vault_key: str) -> dict:
     state = {"cboe": cboe_snapshot(vault_key), "etrade": gex_ui._results(vault_key)}
+    publication = etrade_publication(vault_key)
+    if publication:
+        state["etrade_publication"] = publication
     basket = cboe_snapshot(vault_key + ":morningstar")
     if basket.get("results") or basket.get("tickers"):
         state["morningstar"] = basket
