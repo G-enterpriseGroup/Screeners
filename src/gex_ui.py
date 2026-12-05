@@ -59,8 +59,9 @@ DEFAULT_STATE["master_a6_source_version"] = 2
 DEFAULT_STATE["gex_dte_mode"] = "CUSTOM"
 GEX_DTE_MODES = {"A_FEW_WEEKS": 90, "SIX_EIGHT_WEEKS": 120}
 GEX_DTE_MODE_LABELS = {
-    "A_FEW_WEEKS": "A few weeks // 0–90 DTE",
-    "SIX_EIGHT_WEEKS": "Roughly 6–8 weeks // 0–120 DTE",
+    "ALL_EXPIRATIONS": "All available expirations",
+    "A_FEW_WEEKS": "Through 90 DTE // cumulative",
+    "SIX_EIGHT_WEEKS": "Through 120 DTE // cumulative",
     "CUSTOM": "Custom // saved DTE settings",
 }
 GEX_TICKER_LIMIT = 200
@@ -73,15 +74,17 @@ def _normalize_ticker(value: Any) -> str:
     return _legacy._normalize_ticker(value)
 
 
-def _effective_gex_dte(state: dict[str, Any], ticker: str) -> int:
+def _effective_gex_dte(state: dict[str, Any], ticker: str) -> int | None:
     """E*TRADE presets take precedence over retained custom/source settings."""
     mode = state.get("gex_dte_mode", "CUSTOM")
+    if mode == "ALL_EXPIRATIONS":
+        return None
     if mode in GEX_DTE_MODES:
         return GEX_DTE_MODES[mode]
     return int(state.get("dte_overrides", {}).get(ticker, state.get("global_dte", 45)))
 
 
-def _gex_dte_scope(state: dict[str, Any]) -> dict[str, int]:
+def _gex_dte_scope(state: dict[str, Any]) -> dict[str, int | None]:
     return {
         ticker: _effective_gex_dte(state, ticker)
         for value in state.get("tickers", [])
@@ -91,9 +94,37 @@ def _gex_dte_scope(state: dict[str, Any]) -> dict[str, int]:
 
 def _result_matches_gex_dte(state: dict[str, Any], ticker: str, result: Any) -> bool:
     try:
-        return bool(result) and int(result["maxDte"]) == _effective_gex_dte(state, ticker)
+        if not isinstance(result, dict) or not result:
+            return False
+        maximum = _effective_gex_dte(state, ticker)
+        if maximum is None:
+            return result.get("allExpirations") is True
+        return not result.get("allExpirations") and int(result["maxDte"]) == maximum
     except (KeyError, TypeError, ValueError, OverflowError):
         return False
+
+
+def _gex_market_now() -> datetime:
+    return datetime.now(ZoneInfo("America/New_York"))
+
+
+def _gex_eligible_expirations(
+    expirations: list[tuple[int, int, int]], max_dte: int | None, *, now: datetime | None = None,
+) -> list[tuple[int, int, int, int]]:
+    """Use the US market date; retain 0DTE through the latest equity/ETF close."""
+    now = now or _gex_market_now()
+    today = now.date()
+    # Conservative regular-day close also preserves contracts on early-close days.
+    # Cboe's designated equity/ETF options (including expiring series) trade to 16:15 ET.
+    same_day_closed = (now.hour, now.minute) >= (16, 15)
+    eligible = []
+    for year, month, day in expirations:
+        dte = (date(year, month, day) - today).days
+        if dte < 0 or (dte == 0 and same_day_closed):
+            continue
+        if max_dte is None or dte <= max_dte:
+            eligible.append((year, month, day, dte))
+    return eligible
 
 
 def _clean_state(raw: Any) -> dict[str, Any]:
@@ -656,7 +687,7 @@ def _estimate_gamma_flip(
 def _build_gex(
     client: Any,
     symbol: str,
-    max_dte: int,
+    max_dte: int | None,
     timezone_name: str,
     wall_value_mode: str,
     *,
@@ -687,19 +718,20 @@ def _build_gex(
     )
     expirations = _legacy.option_expiration_dates(expiration_payload)
     tz = ZoneInfo(timezone_name)
-    today = datetime.now(tz).date()
+    market_now = _gex_market_now()
+    today = market_now.date()
 
     iv_targets = _iv_rank_expirations(expiration_payload, today)
 
-    eligible: list[tuple[int, int, int, int]] = []
-    for year, month, day in expirations:
-        expiry = datetime(year, month, day, tzinfo=tz).date()
-        dte = (expiry - today).days
-        if 0 <= dte <= int(max_dte):
-            eligible.append((year, month, day, dte))
+    eligible = _gex_eligible_expirations(expirations, max_dte, now=market_now)
+    closed_expirations = [
+        today.isoformat() for year, month, day in expirations
+        if date(year, month, day) == today and (market_now.hour, market_now.minute) >= (16, 15)
+    ]
     if not eligible:
         raise _legacy.ETradeError(
-            f"No {option_source_name} option expirations were found at or below {max_dte} DTE for {symbol}."
+            f"No unexpired {option_source_name} option expirations were found "
+            f"{'across all available dates' if max_dte is None else f'at or below {max_dte} DTE'} for {symbol}."
         )
 
     contracts: list[dict[str, Any]] = []
@@ -966,12 +998,14 @@ def _build_gex(
         f"Ticker: {symbol}\n"
         f"Mode: BARCHART_STYLE\n"
         f"Spot: {_legacy._fmt_num(spot)}\n"
-        f"Max DTE Used: {max_dte}\n"
+        f"Max DTE Used: {max(dte for _, _, _, dte in eligible) if max_dte is None else max_dte}\n"
+        + ("Expiration Coverage: ALL AVAILABLE EXPIRATIONS\n" if max_dte is None else "") +
         f"Contracts Used: {len(contracts)}\n"
         f"Net Current GEX: {net_current:,.2f}\n"
         "Calculation Method: CBOE_CODE_GS_V1\n"
         "Chain Scope: ALL RETURNED STANDARD STRIKES\n"
         f"Requested Expirations Loaded: {len(chain_coverage)}/{len(eligible)}\n"
+        f"Closed Same-Day Expirations Excluded: {', '.join(closed_expirations) or 'NONE'}\n"
         f"Option Rows Received: {option_rows_received}\n"
         f"Call Open Interest Used: {call_open_interest:,.0f}\n"
         f"Put Open Interest Used: {put_open_interest:,.0f}\n"
@@ -986,12 +1020,14 @@ def _build_gex(
         "symbol": symbol,
         "mode": "BARCHART_STYLE",
         "spot": spot,
-        "maxDte": int(max_dte),
+        "maxDte": max(dte for _, _, _, dte in eligible) if max_dte is None else int(max_dte),
+        "allExpirations": max_dte is None,
         "contractsUsed": len(contracts),
         "netCurrent": net_current,
         "sourceUrl": option_source_url,
         "gexMethod": "CBOE_CODE_GS_V1",
         "chainCoverage": chain_coverage,
+        "closedExpirationsExcluded": closed_expirations,
         "optionRowsReceived": option_rows_received,
         "callOpenInterest": call_open_interest,
         "putOpenInterest": put_open_interest,
