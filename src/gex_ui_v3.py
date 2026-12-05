@@ -88,6 +88,8 @@ def _save_ticker_dte(client: Any, key: str, ticker: str, requested: int, touch: 
     state = _core._clean_state(st.session_state.get("_gex_state") or {})
     if ticker not in state["tickers"]:
         raise ValueError("This ticker is no longer in GEX.")
+    if state["gex_dte_mode"] in _core.GEX_DTE_MODES:
+        raise ValueError("Select Custom in GEX Settings before editing an individual ticker DTE.")
     if client is None:
         raise ValueError("Connect E*TRADE to load available expirations. Existing DTE was kept.")
     if not 0 <= requested <= 3650:
@@ -132,14 +134,17 @@ def _ticker_dte_dialog(client: Any, key: str, ticker: str, touch: Any):
     if ticker not in state["tickers"]:
         st.warning("This ticker is no longer in GEX.")
         return
+    preset_active = state["gex_dte_mode"] in _core.GEX_DTE_MODES
     st.markdown(f"**{ticker} // MAX DTE**")
     requested = st.number_input("Days to expiration", min_value=0, max_value=3650,
-                               value=int(state["dte_overrides"].get(ticker, state["global_dte"])),
-                               step=1, key=f"gex_dte_input_{ticker}")
+                               value=_core._effective_gex_dte(state, ticker),
+                               step=1, key=f"gex_dte_input_{ticker}", disabled=preset_active)
+    if preset_active:
+        st.info("The selected mode applies to all E*TRADE tickers. Select Custom in Settings to edit individual DTEs.")
     st.caption("Snaps to the nearest E*TRADE expiration (earlier on a tie). Includes all expirations up to that DTE. Saved for future sessions in this browser.")
     if client is None:
         st.info("Connect E*TRADE to validate and save this ticker's DTE.")
-    if st.button("SAVE & REFRESH TICKER", key="gex_dte_save", type="primary", disabled=client is None):
+    if st.button("SAVE & REFRESH TICKER", key="gex_dte_save", type="primary", disabled=client is None or preset_active):
         try:
             with st.spinner(f"Updating {ticker}…"):
                 snapped, expiry = _save_ticker_dte(client, key, ticker, int(requested), touch)
@@ -227,6 +232,15 @@ def _publish_etrade_master_a6(
         if ticker
     ]
     failed = {_core._normalize_ticker(ticker) for ticker in (failures or {})}
+    failures = dict(failures or {})
+    current_results = {}
+    for ticker in tickers:
+        result = result_map.get(ticker)
+        if _core._result_matches_gex_dte(state, ticker, result):
+            current_results[ticker] = result
+        elif result:
+            failures[ticker] = "GEX mode/DTE changed. Refresh this ticker for the selected window."
+    result_map = current_results
     publication = etrade_publication(vault_key)
     if not any(result_map.get(ticker) and ticker not in failed for ticker in tickers):
         publication.clear()
@@ -244,10 +258,13 @@ def _publish_etrade_master_a6(
         failures,
     ).strip()
     exported = datetime.now().astimezone().isoformat(timespec="microseconds")
-    parser_text = parser_text.replace("\n", f"\nE*TRADE Exported: {exported}\n", 1)
+    mode = state.get("gex_dte_mode", "CUSTOM")
+    mode_label = _core.GEX_DTE_MODE_LABELS.get(mode, _core.GEX_DTE_MODE_LABELS["CUSTOM"])
+    parser_text = parser_text.replace("\n", f"\nE*TRADE Exported: {exported}\nGEX Mode: {mode_label}\n", 1)
     quoted = f'"{parser_text}"'
     publication.clear()
-    publication.update(payload=quoted, exported_at=exported, failures=dict(failures or {}))
+    publication.update(payload=quoted, exported_at=exported, failures=failures,
+                       dte_scope=_core._gex_dte_scope(state), dte_mode=mode)
     try:
         path = _MASTER_A6_STATIC_PATH
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -256,14 +273,24 @@ def _publish_etrade_master_a6(
         temporary.replace(path)
     except OSError:
         pass  # GitHub publication remains available when local storage fails.
-    return _publish_cached_etrade_payload(vault_key)
+    return _publish_cached_etrade_payload(vault_key, state)
 
 
-def _publish_cached_etrade_payload(vault_key: str) -> bool:
+def _publish_cached_etrade_payload(vault_key: str, state: dict[str, Any] | None = None) -> bool:
     """Verify or retry the exact saved export without another option-chain scan."""
     publication = etrade_publication(vault_key)
     quoted = str(publication.get("payload") or "")
     if not quoted:
+        return False
+    if state is None:
+        state = st.session_state.get("_gex_state")
+    if isinstance(state, dict) and (
+        publication.get("dte_scope") != _core._gex_dte_scope(state)
+        or publication.get("dte_mode", "CUSTOM") != state.get("gex_dte_mode", "CUSTOM")
+    ):
+        publication.update(status="STALE", error="GEX mode/DTE changed. Refresh E*TRADE GEX to publish the selected window.",
+                           completed_at=datetime.now().astimezone().isoformat())
+        _save_server_snapshot(vault_key)
         return False
     publication.update(status="PENDING", attempted_at=datetime.now().astimezone().isoformat())
     publication.pop("completed_at", None)
@@ -286,6 +313,15 @@ def _render_etrade_publication_status(vault_key: str) -> None:
         "TRADINGVIEW DEFAULT // E*TRADE // "
         f"[RAW TXT ↗]({_cache_busted_txt_url(_ETRADE_BRIDGE_URL)})"
     )
+    state = st.session_state.get("_gex_state")
+    if isinstance(state, dict):
+        mode = state.get("gex_dte_mode", "CUSTOM")
+        st.caption("E*TRADE GEX MODE // " + _core.GEX_DTE_MODE_LABELS.get(mode, _core.GEX_DTE_MODE_LABELS["CUSTOM"]))
+        if publication and publication.get("status") != "REFRESHING" and (
+            publication.get("dte_scope") != _core._gex_dte_scope(state)
+            or publication.get("dte_mode", "CUSTOM") != mode
+        ):
+            publication.update(status="STALE", error="GEX mode/DTE changed. Refresh E*TRADE GEX to publish the selected window.")
     status = publication.get("status")
     if status == "OK":
         failures = publication.get("failures") or {}
@@ -295,7 +331,7 @@ def _render_etrade_publication_status(vault_key: str) -> None:
         )
     elif status == "REFRESHING":
         st.caption("E*TRADE TXT // WAITING FOR GEX REFRESH TO FINISH")
-    elif status in {"ERROR", "PENDING"}:
+    elif status in {"ERROR", "PENDING", "STALE"}:
         st.error(
             "E*TRADE GitHub TXT is not verified: "
             + str(publication.get("error") or "publication is pending or was interrupted")
@@ -303,7 +339,7 @@ def _render_etrade_publication_status(vault_key: str) -> None:
         if publication.get("payload"):
             retry_col, download_col = st.columns(2)
             with retry_col:
-                if st.button("RETRY E*TRADE TXT", key="gexv3_etrade_retry_publish"):
+                if st.button("RETRY E*TRADE TXT", key="gexv3_etrade_retry_publish", disabled=status == "STALE"):
                     _publish_cached_etrade_payload(vault_key)
                     st.rerun()
             with download_col:
@@ -913,12 +949,16 @@ def _render_cboe_overview(
 
     # Sort a presentation-only copy; do not reorder the persisted GEX watchlist.
     display_state = copy.deepcopy(state)
+    display_state["gex_dte_mode"] = "CUSTOM"
     display_state["tickers"] = _gex_overview_sort_controls(
         "gexv3_cboe", tickers, result_map, state,
     )
     # DTE editing and per-ticker refresh still address the original symbol.
     rendered = overview_renderer(display_state, result_map)
-    markup = _inject_dte_editor_links(rendered)
+    markup = (
+        rendered if state.get("gex_dte_mode") in _core.GEX_DTE_MODES
+        else _inject_dte_editor_links(rendered)
+    )
     _render_gex_exports(
         key_prefix="gex_cboe",
         file_prefix="cboe_gex",
@@ -1235,6 +1275,7 @@ def _render_morningstar_gex(
         return
 
     morningstar_state = copy.deepcopy(state)
+    morningstar_state["gex_dte_mode"] = "CUSTOM"
     morningstar_state["tickers"] = tickers
     if run_clicked:
         _, failures = _refresh_cboe_batch(
@@ -2006,6 +2047,8 @@ def render_gex(
     ) -> dict[str, Any]:
         state = _render_auto_refresh_setting(key, state)
         state = _render_master_source_setting(key, state)
+        if _etrade_export_busy(key):
+            return original_render_settings(key, state, result_map, dte_mode_busy=True)
         return original_render_settings(key, state, result_map)
 
     def render_cboe_overview_production(

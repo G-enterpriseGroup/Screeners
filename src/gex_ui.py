@@ -56,6 +56,13 @@ DEFAULT_STATE["iv_history_method"] = IV_RANK_HISTORY_METHOD
 DEFAULT_STATE["auto_refresh_on_login"] = True
 DEFAULT_STATE["master_a6_source"] = "ETRADE"
 DEFAULT_STATE["master_a6_source_version"] = 2
+DEFAULT_STATE["gex_dte_mode"] = "CUSTOM"
+GEX_DTE_MODES = {"A_FEW_WEEKS": 90, "SIX_EIGHT_WEEKS": 120}
+GEX_DTE_MODE_LABELS = {
+    "A_FEW_WEEKS": "A few weeks // 0–90 DTE",
+    "SIX_EIGHT_WEEKS": "Roughly 6–8 weeks // 0–120 DTE",
+    "CUSTOM": "Custom // saved DTE settings",
+}
 GEX_TICKER_LIMIT = 200
 
 
@@ -64,6 +71,29 @@ GEX_TICKER_LIMIT = 200
 # ==============================
 def _normalize_ticker(value: Any) -> str:
     return _legacy._normalize_ticker(value)
+
+
+def _effective_gex_dte(state: dict[str, Any], ticker: str) -> int:
+    """E*TRADE presets take precedence over retained custom/source settings."""
+    mode = state.get("gex_dte_mode", "CUSTOM")
+    if mode in GEX_DTE_MODES:
+        return GEX_DTE_MODES[mode]
+    return int(state.get("dte_overrides", {}).get(ticker, state.get("global_dte", 45)))
+
+
+def _gex_dte_scope(state: dict[str, Any]) -> dict[str, int]:
+    return {
+        ticker: _effective_gex_dte(state, ticker)
+        for value in state.get("tickers", [])
+        if (ticker := _normalize_ticker(value))
+    }
+
+
+def _result_matches_gex_dte(state: dict[str, Any], ticker: str, result: Any) -> bool:
+    try:
+        return bool(result) and int(result["maxDte"]) == _effective_gex_dte(state, ticker)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
 
 
 def _clean_state(raw: Any) -> dict[str, Any]:
@@ -154,6 +184,8 @@ def _clean_state(raw: Any) -> dict[str, Any]:
         else "ETRADE"
     )
     state["master_a6_source_version"] = 2
+    mode = str(raw.get("gex_dte_mode") or "CUSTOM") if isinstance(raw, dict) else "CUSTOM"
+    state["gex_dte_mode"] = mode if mode in GEX_DTE_MODE_LABELS else "CUSTOM"
     return state
 
 
@@ -1020,7 +1052,7 @@ def _refresh_one(
     force_refresh: bool = True,
 ) -> dict[str, Any]:
     symbol = _normalize_ticker(symbol)
-    dte = int(state.get("dte_overrides", {}).get(symbol, state["global_dte"]))
+    dte = _effective_gex_dte(state, symbol)
     result = _build_gex(
         client,
         symbol,
