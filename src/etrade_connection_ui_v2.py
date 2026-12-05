@@ -55,6 +55,8 @@ def render_compact_etrade_connection(
     clear_runtime: Callable[..., None],
     refresh_accounts: Callable[[Any], list[dict[str, Any]]],
 ) -> None:
+    if st.session_state.pop("_etrade_clear_verifier", False):
+        st.session_state.pop("etrade_verifier", None)
     _render_compact_css()
 
     consumer_key, consumer_secret, environment = credentials_factory()
@@ -87,6 +89,7 @@ def render_compact_etrade_connection(
                     "oauth_token_secret": request.oauth_token_secret,
                     "authorization_url": request.authorization_url,
                 }
+                st.session_state.pop("_etrade_auth_recovery_notice", None)
                 st.rerun()
             except etrade_error_type as exc:
                 st.error(str(exc))
@@ -116,6 +119,12 @@ def render_compact_etrade_connection(
             "Add E*TRADE consumer_key and consumer_secret in Streamlit App Settings → Secrets. "
             "Credentials are intentionally excluded from GitHub."
         )
+
+    recovery_notice = st.session_state.get("_etrade_auth_recovery_notice")
+    if recovery_notice:
+        if (st.session_state.get("etrade_request") or {}).get("authorization_url"):
+            recovery_notice = "The previous authorization request was already used. Open CONNECT E*TRADE again and enter the new verification code."
+        st.warning(str(recovery_notice))
 
     request = st.session_state.get("etrade_request")
     if not request or connected:
@@ -184,11 +193,36 @@ def render_compact_etrade_connection(
                 )
                 token["issued_at"] = time.time()
                 st.session_state["etrade_access_token"] = token
+                st.session_state.pop("_etrade_auth_recovery_notice", None)
                 touch_session()
                 st.session_state.pop("etrade_request", None)
                 refresh_accounts(live_client_factory())
                 st.rerun()
             except etrade_error_type as exc:
+                if "oauth_problem=token_used" in str(exc).lower() and not st.session_state.get("etrade_access_token"):
+                    st.session_state.pop("etrade_request", None)
+                    st.session_state.pop("_raj_direct_etrade_auth_ready", None)
+                    st.session_state.pop("_raj_direct_etrade_auth_error", None)
+                    st.session_state["_etrade_clear_verifier"] = True
+                    st.session_state["_etrade_auth_recovery_notice"] = (
+                        "The previous authorization request was already used. "
+                        "Open CONNECT E*TRADE again and enter the new verification code."
+                    )
+                    try:
+                        fresh = begin_authorization(consumer_key, consumer_secret, environment)
+                    except etrade_error_type:
+                        st.session_state["_etrade_auth_recovery_notice"] = (
+                            "The previous authorization request was already used. "
+                            "A fresh request could not be created. Click CONNECT E*TRADE to try again."
+                        )
+                    else:
+                        st.session_state["etrade_request"] = {
+                            "oauth_token": fresh.oauth_token,
+                            "oauth_token_secret": fresh.oauth_token_secret,
+                            "authorization_url": fresh.authorization_url,
+                        }
+                        st.session_state["_raj_direct_etrade_auth_ready"] = True
+                    st.rerun()
                 st.error(str(exc))
 
 

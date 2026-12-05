@@ -33,6 +33,10 @@ def occ(symbol: str, expiry, cp: str, strike: float) -> str:
     return f"{symbol}{expiry.strftime('%y%m%d')}{cp}{int(round(strike * 1000)):08d}"
 
 
+def without_exported_line(payload):
+    return "".join(line for line in payload.splitlines(keepends=True) if not line.startswith("Exported: "))
+
+
 def with_etrade_quality(result, *, greeks_current=True):
     """Bind publication fixtures to explicit broker inputs and source metadata."""
     result = copy.deepcopy(result)
@@ -1117,15 +1121,18 @@ class EtradePublicationTests(unittest.TestCase):
             self.assertTrue(ui._publish_current_etrade_master_a6(self.key, self.state))
             second = self.publish.call_args.args[1]
         self.assertEqual(self.publish.call_count, 2)
-        self.assertEqual(first, second)
+        self.assertEqual(without_exported_line(first), without_exported_line(second))
         self.assertNotEqual(first_exported, memory.etrade_publication(self.key)["exported_at"])
         self.assertEqual(self.path.read_text(), second)
         for payload in (first, second):
-            self.assertTrue(payload.startswith('"Ticker: SPY\nDTE Used: 45\n'))
+            self.assertTrue(payload.startswith('"Ticker: SPY\nExported: '))
             self.assertTrue(payload.endswith('"'))
             rows = payload[1:-1].splitlines()
+            self.assertEqual(payload.count("Exported: "), 1)
+            self.assertRegex(rows[1], r"^Exported: \d{2}/\d{2}/\d{4} \d{2}:\d{2}:\d{2} (AM|PM) ET$")
+            rows = [line for line in rows if not line.startswith("Exported: ")]
             self.assertEqual(rows[:5], ["Ticker: SPY", "DTE Used: 45", "Contracts Used: 250", "Net Current GEX: 10.00", ""])
-            for removed in ("Mode:", "Spot:", "Source URL:", "Data:", "Flip:", "Exported:", "GEX Assumptions:", "GEX Source:", "Data legend:"):
+            for removed in ("Mode:", "Spot:", "Source URL:", "Data:", "Flip:", "GEX Assumptions:", "GEX Source:", "Data legend:"):
                 self.assertNotIn(removed, payload)
             self.assertIn("Contracts Used: 250", rows)
             self.assertIn("SPOT,100,0", rows)
@@ -1148,25 +1155,56 @@ class EtradePublicationTests(unittest.TestCase):
                 f"Ticker: {ticker}", "DTE Used: 45", "Contracts Used: 250",
                 "Net Current GEX: 10.00", "", *base._packed_gamma_lines(result),
             ]))
-        self.assertEqual(payload, '"' + "\n\n\n".join(expected) + '"')
+        self.assertEqual(without_exported_line(payload), '"' + "\n\n\n".join(expected) + '"')
+        self.assertEqual(payload.count("Exported: "), 1)
         self.assertEqual(ui._proven._pine_master_issues(payload[1:-1], state["tickers"])[0], [])
 
+    def test_global_export_time_uses_eastern_am_pm_and_the_same_receipt_instant(self):
+        for instant, expected in (
+            ("2026-01-02T05:00:00.123456+00:00", "01/02/2026 12:00:00 AM ET"),
+            ("2026-01-02T17:00:00.123456+00:00", "01/02/2026 12:00:00 PM ET"),
+            ("2026-07-02T04:01:02.123456+00:00", "07/02/2026 12:01:02 AM ET"),
+            ("2026-01-02T04:59:59.123456+00:00", "01/01/2026 11:59:59 PM ET"),
+        ):
+            fixed = datetime.fromisoformat(instant)
+
+            class FixedDateTime(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return fixed if tz is None else fixed.astimezone(tz)
+
+            with (self.subTest(instant=instant),
+                  patch.object(ui, "datetime", FixedDateTime),
+                  patch.object(gex_quality, "_now", return_value=fixed),
+                  patch.object(ui.st, "session_state", {})):
+                self.assertTrue(ui._publish_current_etrade_master_a6(self.key, self.state))
+                receipt = memory.etrade_publication(self.key)
+                payload = self.publish.call_args.args[1]
+                self.assertEqual(payload.splitlines()[1], "Exported: " + expected)
+                self.assertEqual(payload.count("Exported: "), 1)
+                self.assertEqual(datetime.fromisoformat(receipt["exported_at"]), fixed)
+                self.assertIn(".123456", receipt["exported_at"])
+                self.assertEqual(payload, self.path.read_text())
+
     def test_old_format_cached_receipt_requires_refresh_without_rewriting_or_retrying(self):
-        with patch.object(ui.st, "session_state", {}):
-            self.assertTrue(ui._publish_current_etrade_master_a6(self.key, self.state))
-        receipt = memory.etrade_publication(self.key)
-        receipt.pop("txtFormat")
-        saved_payload = receipt["payload"]
-        self.publish.reset_mock()
-        with (patch.object(ui.st, "session_state", {}),
-              patch.object(core, "_build_gex") as chains):
-            self.assertEqual(ui._etrade_raw_txt_url(self.key), ui._ETRADE_BRIDGE_URL)
-            self.assertFalse(ui._publish_cached_etrade_payload(self.key))
-        self.assertEqual(receipt["payload"], saved_payload)
-        self.assertIn("older export format", receipt["error"])
-        self.assertTrue(receipt["refresh_required"])
-        self.publish.assert_not_called()
-        chains.assert_not_called()
+        for old_format in (None, "ETRADE_COMPACT_V1"):
+            with self.subTest(old_format=old_format), patch.object(ui.st, "session_state", {}):
+                self.assertTrue(ui._publish_current_etrade_master_a6(self.key, self.state))
+                receipt = memory.etrade_publication(self.key)
+                if old_format is None:
+                    receipt.pop("txtFormat")
+                else:
+                    receipt["txtFormat"] = old_format
+                saved_payload = receipt["payload"]
+                self.publish.reset_mock()
+                with patch.object(core, "_build_gex") as chains:
+                    self.assertEqual(ui._etrade_raw_txt_url(self.key), ui._ETRADE_BRIDGE_URL)
+                    self.assertFalse(ui._publish_cached_etrade_payload(self.key))
+                self.assertEqual(receipt["payload"], saved_payload)
+                self.assertIn("older export format", receipt["error"])
+                self.assertTrue(receipt["refresh_required"])
+                self.publish.assert_not_called()
+                chains.assert_not_called()
 
     def test_verified_receipt_binds_commit_to_payload_and_both_actual_raw_links(self):
         with patch.object(ui.st, "session_state", {"_gex_state": self.state}):
@@ -1231,7 +1269,7 @@ class EtradePublicationTests(unittest.TestCase):
 
         def reject(token, payload):
             receipt = memory.etrade_publication(self.key)
-            self.assertEqual(payload, first)
+            self.assertEqual(without_exported_line(payload), without_exported_line(first))
             self.assertNotEqual(receipt["exported_at"], first_exported)
             self.assertEqual(receipt["status"], "PENDING")
             self.assertNotIn("commit", receipt)
@@ -1366,7 +1404,7 @@ class EtradePublicationTests(unittest.TestCase):
         self.assertEqual(payload, self.path.read_text())
         receipt = memory.etrade_publication(self.key)
         self.assertEqual(receipt["qualitySchemaVersion"], 1)
-        self.assertEqual(receipt["txtFormat"], "ETRADE_COMPACT_V1")
+        self.assertEqual(receipt["txtFormat"], "ETRADE_COMPACT_V2")
         self.assertEqual(set(receipt["qualityAttestation"]), set(tickers))
 
     def test_real_profile_crossing_reaches_raw_txt_and_bound_publication_provenance(self):
@@ -2742,7 +2780,7 @@ class EtradeDteModePublicationTests(unittest.TestCase):
         self.assertEqual(receipt["dte_mode"], "A_FEW_WEEKS")
         self.assertEqual(receipt["dte_scope"], old_scope)
         self.assertNotIn("GEX Mode:", receipt["payload"])
-        self.assertEqual(receipt["payload"], old_payload)
+        self.assertEqual(without_exported_line(receipt["payload"]), without_exported_line(old_payload))
         self.assertNotEqual(receipt["exported_at"], old_exported)
         self.publish.assert_called_once()
         app.run()

@@ -187,7 +187,7 @@ _QUALITY_RESULT_FIELDS = (
     "maxDte", "allExpirations", "gammaFlip", "callWall", "putWall", "maxCallOi",
     "maxPutOi", "topGex", "chainCoverage",
 )
-_ETRADE_TXT_FORMAT = "ETRADE_COMPACT_V1"
+_ETRADE_TXT_FORMAT = "ETRADE_COMPACT_V2"
 
 
 def _quality_attestation_digest(attestation: dict[str, Any]) -> str:
@@ -393,7 +393,10 @@ def _publish_etrade_master_a6(
         failures,
         quality_reviews=quality_reviews,
     ).strip()
-    exported = datetime.now().astimezone().isoformat(timespec="microseconds")
+    exported_at = datetime.now().astimezone()
+    exported = exported_at.isoformat(timespec="microseconds")
+    display_exported = exported_at.astimezone(ZoneInfo("America/New_York")).strftime("%m/%d/%Y %I:%M:%S %p ET")
+    parser_text = parser_text.replace("\n", f"\nExported: {display_exported}\n", 1)
     mode = state.get("gex_dte_mode", "CUSTOM")
     quoted = f'"{parser_text}"'
     if len(quoted) > _proven._PINE_TEXT_LIMIT or len(quoted.encode("utf-8")) > _proven._PINE_TEXT_LIMIT:
