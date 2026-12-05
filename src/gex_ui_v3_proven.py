@@ -112,12 +112,7 @@ def _run_background_refresh(
             job.setdefault("active", set()).add(ticker)
 
         try:
-            dte = int(
-                state_snapshot.get("dte_overrides", {}).get(
-                    ticker,
-                    state_snapshot["global_dte"],
-                )
-            )
+            dte = _base.core._effective_gex_dte(state_snapshot, ticker)
             result = _base.core._build_gex(
                 worker_client(),
                 ticker,

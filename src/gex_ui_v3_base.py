@@ -385,7 +385,7 @@ def _overview_html(state: dict[str, Any], result_map: dict[str, Any]) -> str:
     body = []
     for ticker in state["tickers"]:
         result = result_map.get(ticker)
-        dte = state["dte_overrides"].get(ticker, state["global_dte"])
+        dte = core._effective_gex_dte(state, ticker)
         if not result:
             body.append(
                 "<tr>"
@@ -805,16 +805,28 @@ def _render_settings(
     vault_key: str,
     state: dict[str, Any],
     result_map: dict[str, Any],
+    *,
+    dte_mode_busy: bool = False,
 ) -> dict[str, Any]:
     st.markdown("**GLOBAL SETTINGS**")
     with st.form("gexv3_global_settings"):
-        c1, c2, c3 = st.columns([1, 1.2, 1.8], gap="small")
+        c1, c2, c3 = st.columns([2.2, 1.2, 1.8], gap="small")
         with c1:
-            global_dte = st.selectbox(
-                "GLOBAL MAX DTE",
-                core.DTE_CHOICES,
-                index=core.DTE_CHOICES.index(state["global_dte"]),
+            modes = list(core.GEX_DTE_MODE_LABELS)
+            selected_mode = st.selectbox(
+                "E*TRADE GEX MODE", modes,
+                index=modes.index(state.get("gex_dte_mode", "CUSTOM")),
+                format_func=core.GEX_DTE_MODE_LABELS.get,
+                disabled=dte_mode_busy,
+                help="Presets include all expirations from today through the displayed maximum. They are planning presets, not a forecast or a proven win-rate setting. Custom retains your saved DTE overrides.",
             )
+            global_dte = state["global_dte"]
+            if selected_mode == "CUSTOM":
+                global_dte = st.selectbox(
+                    "GLOBAL MAX DTE", core.DTE_CHOICES,
+                    index=core.DTE_CHOICES.index(state["global_dte"]),
+                    disabled=dte_mode_busy,
+                )
         with c2:
             wall_label = st.selectbox(
                 "WALL VALUE",
@@ -823,9 +835,9 @@ def _render_settings(
             )
         with c3:
             timezone_name = st.text_input("TIMEZONE", value=state["timezone"])
-        save_global = st.form_submit_button("SAVE GLOBAL SETTINGS", type="primary", width="stretch")
+        save_global = st.form_submit_button("SAVE GLOBAL SETTINGS", type="primary", width="stretch", disabled=dte_mode_busy)
 
-    if save_global:
+    if save_global and not dte_mode_busy:
         timezone_name = str(timezone_name or "").strip() or "America/New_York"
         try:
             ZoneInfo(timezone_name)
@@ -833,15 +845,17 @@ def _render_settings(
             st.error(f"INVALID TIMEZONE // {timezone_name}")
         else:
             old_global = int(state["global_dte"])
+            old_mode = state.get("gex_dte_mode", "CUSTOM")
             old_wall = state["wall_value_mode"]
             old_tz = state["timezone"]
             new_wall = "NET_GEX" if wall_label == "NET" else "COMPONENT_GEX"
             state["global_dte"] = int(global_dte)
+            state["gex_dte_mode"] = selected_mode
             state["wall_value_mode"] = new_wall
             state["timezone"] = timezone_name
             state = _save_state(vault_key, state)
 
-            if old_wall != new_wall or old_tz != timezone_name:
+            if old_mode != selected_mode or old_wall != new_wall or old_tz != timezone_name:
                 result_map.clear()
             elif old_global != int(global_dte):
                 for ticker in list(result_map):
@@ -850,6 +864,15 @@ def _render_settings(
             st.success("GLOBAL GEX SETTINGS SAVED")
             st.rerun()
 
+    active_mode = state.get("gex_dte_mode", "CUSTOM")
+    preset_active = active_mode in core.GEX_DTE_MODES
+    if preset_active:
+        st.caption(
+            f"E*TRADE MODE // {core.GEX_DTE_MODE_LABELS[active_mode]} // ALL SAVED TICKERS. "
+            "Custom DTE overrides are preserved and inactive."
+        )
+    if dte_mode_busy:
+        st.info("Wait for the current E*TRADE refresh and TXT publication before changing the mode.")
     st.divider()
     st.markdown("**PER-TICKER DTE**")
     if not state["tickers"]:
@@ -869,9 +892,10 @@ def _render_settings(
                 choices,
                 index=choices.index(current) if current in choices else 0,
                 key=f"gexv3_dte_override_{ticker}_{current}",
+                disabled=preset_active or dte_mode_busy,
             )
         d1, d2 = st.columns(2, gap="small")
-        if d1.button("SAVE TICKER DTE", type="primary", width="stretch"):
+        if d1.button("SAVE TICKER DTE", type="primary", width="stretch", disabled=preset_active or dte_mode_busy) and not preset_active and not dte_mode_busy:
             desired = None if selected == "GLOBAL" else int(selected)
             if desired is None:
                 state["dte_overrides"].pop(ticker, None)
@@ -881,14 +905,14 @@ def _render_settings(
             result_map.pop(ticker, None)
             st.success(f"{ticker} DTE UPDATED")
             st.rerun()
-        if d2.button("USE GLOBAL DTE", width="stretch"):
+        if d2.button("USE GLOBAL DTE", width="stretch", disabled=preset_active or dte_mode_busy) and not preset_active and not dte_mode_busy:
             state["dte_overrides"].pop(ticker, None)
             state = _save_state(vault_key, state)
             result_map.pop(ticker, None)
             st.rerun()
 
-        effective = state["dte_overrides"].get(ticker, state["global_dte"])
-        source = "OVERRIDE" if ticker in state["dte_overrides"] else "GLOBAL"
+        effective = core._effective_gex_dte(state, ticker)
+        source = "MODE" if preset_active else ("OVERRIDE" if ticker in state["dte_overrides"] else "GLOBAL")
         st.caption(f"{ticker} // ≤ {effective} DTE // {source}")
 
     st.divider()
@@ -1044,6 +1068,9 @@ def render_gex(client: Any, vault_key: str, touch_session: Any) -> None:
     state = copy.deepcopy(state)
     state = _seed_default_tickers(vault_key, state)
     result_map = core._results(vault_key)
+    for ticker, result in list(result_map.items()):
+        if not core._result_matches_gex_dte(state, ticker, result):
+            result_map.pop(ticker, None)
 
     # Legacy GEX header remains here for standalone use; streamlit_app suppresses
     # it when GEX is rendered inside the terminal's shared page-header system.

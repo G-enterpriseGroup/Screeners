@@ -46,6 +46,7 @@ from src.etrade_client import ETradeClient, option_expiration_dates, quote_summa
 from src.etrade_data_cache import CachedETradeClient
 from src.yfinance_options import YFinanceOptionsClient, options_market_client
 from src.gex_realized_vol import configure_tiingo_token
+from src.gex_ui import _effective_gex_dte
 from src.gex_ui_v3 import (
     background_refresh_status,
     maybe_auto_refresh_on_login as _maybe_auto_refresh_on_login_v3,
@@ -58,7 +59,7 @@ from src.gex_ui_v3 import (
 # ==============================
 # Increment this on every production GEX code push so the live Streamlit page
 # makes it obvious which build is actually deployed.
-GEX_BUILD_VERSION = "v2026.12.04.2"
+GEX_BUILD_VERSION = "v2026.12.04.3"
 GEX_ENGINE_LABEL = "E*TRADE // ALL RETURNED STRIKES // CBOE-PARITY MATH // 20 CALC // 20 FETCH // 3.7 RPS"
 
 
@@ -884,14 +885,13 @@ def _background_client_factory(scope: dict[str, Any]) -> Callable[[], Any] | Non
         global_dte = int(state.get("global_dte", 45) or 45)
     except Exception:
         global_dte = 45
-    overrides = state.get("dte_overrides") or {}
     dte_by_symbol: dict[str, int] = {}
     for raw_symbol in state.get("tickers", []) or []:
         symbol = str(raw_symbol or "").strip().upper()
         if not symbol:
             continue
         try:
-            dte_by_symbol[symbol] = int(overrides.get(symbol, global_dte))
+            dte_by_symbol[symbol] = _effective_gex_dte(state, symbol)
         except Exception:
             dte_by_symbol[symbol] = global_dte
     timezone_name = str(state.get("timezone") or "America/New_York")
