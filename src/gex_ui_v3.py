@@ -47,7 +47,7 @@ import streamlit as st
 from src import gex_ui as _core
 from src import gex_ui_v3_proven as _proven
 from src.gex_cboe import build_cboe_gex, cboe_results, cboe_snapshot, save_cboe_refresh
-from src.gex_github_bridge import publish_latest_gex, publish_latest_gex_cboe
+from src.gex_github_bridge import publish_latest_gex_verified, publish_latest_gex_cboe
 from src.gex_snapshot_cache import hydrate_gex_snapshots, persist_gex_snapshots, _save_server_snapshot, etrade_publication
 from src.gex_quality import ASSUMPTIONS, quality_error, review_quality
 
@@ -455,14 +455,18 @@ def _publish_cached_etrade_payload(vault_key: str, state: dict[str, Any] | None 
         return False
     publication.update(status="PENDING", attempted_at=datetime.now().astimezone().isoformat())
     publication.pop("completed_at", None)
+    publication.pop("commit", None)
+    publication.pop("commitPayloadSha256", None)
     _save_server_snapshot(vault_key)
     try:
-        if not publish_latest_gex(_gex_github_token(), quoted):
-            raise RuntimeError("GitHub did not confirm publication")
+        commit = publish_latest_gex_verified(_gex_github_token(), quoted)
+        if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", commit):
+            raise RuntimeError("GitHub did not return a valid verified publication commit")
     except Exception as exc:
         publication.update(status="ERROR", error=" ".join(str(exc).split())[:320])
     else:
-        publication.update(status="OK", error="")
+        publication.update(status="OK", commit=commit.lower(),
+                           commitPayloadSha256=hashlib.sha256(quoted.encode("utf-8")).hexdigest(), error="")
     publication["completed_at"] = datetime.now().astimezone().isoformat()
     _save_server_snapshot(vault_key)
     return publication["status"] == "OK"
@@ -472,7 +476,7 @@ def _render_etrade_publication_status(vault_key: str) -> None:
     publication = copy.deepcopy(etrade_publication(vault_key))
     st.caption(
         "TRADINGVIEW DEFAULT // E*TRADE // "
-        f"[RAW TXT ↗]({_cache_busted_txt_url(_ETRADE_BRIDGE_URL)})"
+        f"[RAW TXT ↗]({_cache_busted_txt_url(_etrade_raw_txt_url(vault_key))})"
     )
     state = st.session_state.get("_gex_state")
     if isinstance(state, dict):
@@ -613,6 +617,29 @@ _CBOE_BRIDGE_URL = (
 _CBOE_MASTER_A6_STATIC_PATH = (
     Path(__file__).resolve().parents[1] / "static" / "latest_gex_cboe.txt"
 )
+
+
+def _etrade_raw_txt_url(vault_key: str) -> str:
+    """Link exact verified bytes; legacy/pending receipts keep the stable URL."""
+    publication = etrade_publication(vault_key)
+    commit = publication.get("commit")
+    payload = publication.get("payload")
+    if (
+        publication.get("status") != "OK"
+        or not isinstance(commit, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", commit)
+        or not isinstance(payload, str) or not payload
+    ):
+        return _ETRADE_BRIDGE_URL
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    if publication.get("commitPayloadSha256") != digest or publication.get("payloadSha256") != digest:
+        return _ETRADE_BRIDGE_URL
+    state = st.session_state.get("_gex_state")
+    if isinstance(state, dict) and (
+        publication.get("dte_scope") != _core._gex_dte_scope(state)
+        or publication.get("dte_mode", "CUSTOM") != state.get("gex_dte_mode", "CUSTOM")
+    ):
+        return _ETRADE_BRIDGE_URL
+    return _ETRADE_BRIDGE_URL.replace("/gex-bridge-data/", f"/{commit.lower()}/", 1)
 
 
 def _cache_busted_txt_url(url: str) -> str:
@@ -2332,7 +2359,7 @@ def render_gex(
     _proven._base._after_tickers_added = refresh_added_cboe_tickers
     _proven._base._render_etrade_txt_control = lambda: _render_txt_control(
         "E*TRADE",
-        _cache_busted_txt_url(_ETRADE_BRIDGE_URL),
+        _cache_busted_txt_url(_etrade_raw_txt_url(vault_key)),
     )
     _proven._base._render_cboe_txt_control = lambda: _render_txt_control(
         "CBOE",

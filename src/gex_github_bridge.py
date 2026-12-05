@@ -104,14 +104,19 @@ def _publish_path(token: str, payload: str, path: str, message: str) -> str:
             time.sleep(0.4 * (attempt + 1))
     raise RuntimeError(f"GitHub bridge publish failed after 3 attempts: {last_error}")
 
-def publish_latest_gex(token: str, payload: str) -> bool:
-    """Replace the existing E*TRADE MASTER A6 bridge payload unchanged."""
-    return bool(_publish_path(
+def publish_latest_gex_verified(token: str, payload: str) -> str:
+    """Return the exact verified commit for the existing E*TRADE destination."""
+    return _publish_path(
         token,
         payload,
         PATH,
         "Update TradingView GEX bridge data",
-    ))
+    )
+
+
+def publish_latest_gex(token: str, payload: str) -> bool:
+    """Replace the existing E*TRADE MASTER A6 bridge payload unchanged."""
+    return bool(publish_latest_gex_verified(token, payload))
 
 
 def publish_latest_gex_cboe(token: str, payload: str) -> str:
@@ -124,4 +129,4 @@ def publish_latest_gex_cboe(token: str, payload: str) -> str:
     )
 
 
-__all__ = ["publish_latest_gex", "publish_latest_gex_cboe"]
+__all__ = ["publish_latest_gex", "publish_latest_gex_verified", "publish_latest_gex_cboe"]

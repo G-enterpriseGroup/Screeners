@@ -6,7 +6,7 @@ import urllib.error
 import unittest
 from unittest.mock import patch
 
-from src.gex_github_bridge import publish_latest_gex_cboe, publish_latest_gex
+from src.gex_github_bridge import publish_latest_gex_cboe, publish_latest_gex, publish_latest_gex_verified
 
 
 class Response:
@@ -86,6 +86,23 @@ class TestGexBridgePublish(unittest.TestCase):
         with patch("src.gex_github_bridge._publish_path", return_value="commit") as publish:
             self.assertIs(publish_latest_gex("token", "payload"), True)
         self.assertEqual(publish.call_args.args[2], "bridge/latest_gex.txt")
+
+    def test_etrade_verified_wrapper_returns_exact_commit_without_changing_destination(self):
+        commit = "a" * 40
+        payload = '"Ticker: SPY\\nCALLWALL,110,1"'
+        remote = {"sha": "blob", "content": base64.b64encode(payload.encode()).decode()}
+        calls = []
+
+        def response(request, timeout=15):
+            calls.append(request)
+            return Response({"commit": {"sha": commit}} if request.get_method() == "PUT" else remote)
+
+        with patch("src.gex_github_bridge.urllib.request.urlopen", side_effect=response):
+            self.assertEqual(publish_latest_gex_verified("token", payload), commit)
+        self.assertEqual([call.get_method() for call in calls], ["GET", "PUT", "GET", "GET"])
+        self.assertTrue(all("/contents/bridge/latest_gex.txt" in call.full_url for call in calls))
+        self.assertTrue(calls[2].full_url.endswith("?ref=" + commit))
+        self.assertEqual(json.loads(calls[1].data)["branch"], "gex-bridge-data")
 
 
 if __name__ == "__main__":
