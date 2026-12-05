@@ -1,5 +1,5 @@
 "Ticker: SPY
-E*TRADE Exported: 2026-12-05T04:36:54.085436+00:00
+E*TRADE Exported: 2026-12-05T04:37:29.090839+00:00
 GEX Mode: Custom // saved DTE settings
 GEX Source: E*TRADE broker gamma and BROKER_LAST spot; no gamma/IV substitution. Gamma flip UNAVAILABLE.
 Data legend: REPORTED=metadata within app policy; ASOF=broker closing/before-open; UNVERIFIED=metadata not verified; Q@=quote response time; T@=last trade time.
