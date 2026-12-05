@@ -59,8 +59,8 @@ from src.gex_ui_v3 import (
 # ==============================
 # Increment this on every production GEX code push so the live Streamlit page
 # makes it obvious which build is actually deployed.
-GEX_BUILD_VERSION = "v2026.12.04.4"
-GEX_ENGINE_LABEL = "E*TRADE // ALL RETURNED STRIKES // CBOE-PARITY MATH // UP TO 20 CALC // 20 FETCH // 3.7 RPS"
+GEX_BUILD_VERSION = "v2026.12.04.5"
+GEX_ENGINE_LABEL = "E*TRADE // REPORTED GAMMA // OI POSITIONING MODEL // FRESH BATCH // 20 FETCH // 3.7 RPS"
 
 
 def _gex_build_badge() -> str:
@@ -356,9 +356,8 @@ def _decorate_gex_running_status(body: Any, vault_key: str) -> Any:
 # gate below remains authoritative and spaces live MARKET request starts just
 # under 4/sec. This hides network latency without increasing request-start rate.
 #
-# Refresh All uses one coherent quote snapshot for the same five-minute window
-# as its option-chain snapshot. Manual single-ticker refresh remains a hard live
-# refresh through the foreground terminal client.
+# Each Refresh All gets its own namespace: cached reads only deduplicate within
+# that batch. Broker as-of timestamps remain separate from these ingestion TTLs.
 _GEX_BACKGROUND_TTLS = {
     "quote": 5 * 60,
     "option_expirations": 6 * 60 * 60,
@@ -386,7 +385,7 @@ _GEX_CHAIN_PREFETCH_FUTURES: dict[tuple[str, str, str], Future[Any]] = {}
 
 # E*TRADE's quote endpoint accepts up to 50 symbols in one request when
 # overrideSymbolCount=true. Refresh All therefore coalesces the watchlist into
-# one INTRADAY quote request instead of spending one MARKET request per ticker.
+# one ALL-details quote request instead of spending one MARKET request per ticker.
 _GEX_BATCH_QUOTE_LOCK = threading.RLock()
 _GEX_BATCH_QUOTE_FUTURES: dict[tuple[str, tuple[str, ...]], Future[Any]] = {}
 
@@ -409,13 +408,15 @@ def _gex_market_rate_gate() -> None:
 
 
 def _prune_gex_background_cache(namespace: str, now: float) -> None:
-    keys = [key for key in _GEX_BACKGROUND_CACHE if key[0] == namespace]
+    # Refresh-scoped namespaces must share a process-wide bound; otherwise every
+    # new batch would leave another complete option-chain cache resident.
+    keys = list(_GEX_BACKGROUND_CACHE)
     for key in keys:
         loaded_at = float(_GEX_BACKGROUND_CACHE[key].get("loaded_at", 0.0) or 0.0)
         if now - loaded_at > _GEX_BACKGROUND_CACHE_RETENTION:
             _GEX_BACKGROUND_CACHE.pop(key, None)
 
-    keys = [key for key in _GEX_BACKGROUND_CACHE if key[0] == namespace]
+    keys = list(_GEX_BACKGROUND_CACHE)
     if len(keys) <= _GEX_BACKGROUND_CACHE_LIMIT:
         return
     keys.sort(
@@ -570,7 +571,7 @@ def _schedule_gex_batch_quotes(
             payload = raw._get(
                 "/v1/market/quote/" + ",".join(request_symbols),
                 {
-                    "detailFlag": "INTRADAY",
+                    "detailFlag": "ALL",
                     "overrideSymbolCount": "true",
                     "skipMiniOptionsCheck": "true",
                 },
@@ -626,13 +627,11 @@ class _GEXForegroundMarketClient:
 class _GEXBackgroundCachedClient:
     """Cache-aware market client used only by GEX Refresh All.
 
-    ``core._build_gex(..., force_refresh=True)`` historically meant that every
-    refresh-all pass bypassed the terminal cache. For a 49-ticker watchlist that
-    can cause hundreds of duplicate option-chain requests. This adapter accepts
-    the force-refresh keyword for compatibility but intentionally treats Refresh
-    All as "ensure data is fresh within the terminal TTL". A manual single-ticker
-    refresh still uses the foreground client and retains its existing hard-refresh
-    behavior.
+    Each refresh-all factory captures a new namespace, so a later refresh reads
+    the broker again. Within one batch, this adapter deduplicates quote reads and
+    shares chain prefetch futures without changing the request-start throttle.
+    A broker response can still be delayed or old; the calculation records and
+    exposes its reported timestamps and quality flags separately.
 
     After the expiration list arrives, every eligible chain for that ticker is
     queued immediately. ``core._build_gex`` still consumes those expirations in
@@ -886,7 +885,7 @@ def _background_client_factory(scope: dict[str, Any]) -> Callable[[], Any] | Non
             dte_by_symbol[symbol] = global_dte
     timezone_name = str(state.get("timezone") or "America/New_York")
 
-    cache_namespace = _gex_cache_namespace(oauth_token)
+    cache_namespace = _gex_cache_namespace(oauth_token) + ":batch:" + str(time.monotonic_ns())
 
     def raw_client_factory(
         _consumer_key: str = consumer_key,

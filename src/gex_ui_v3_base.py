@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import copy
 import html
+import math
 import re
 from datetime import datetime
 from typing import Any
@@ -33,6 +34,7 @@ import streamlit as st
 import yfinance as yf
 
 import src.gex_ui as core
+from src.gex_quality import review_quality
 
 
 # ==============================
@@ -363,7 +365,53 @@ def _short_updated(value: Any) -> str:
         return "—"
 
 
+def _is_etrade_result(result: dict[str, Any]) -> bool:
+    return (
+        result.get("gexMethod") == "ETRADE_FEED_GAMMA_V1"
+        or str(result.get("sourceUrl") or "").startswith("E*TRADE API")
+    )
+
+
+def _reported_gamma_regime(result: dict[str, Any]) -> str | None:
+    """Classify modeled net exposure independently of an unavailable gamma flip."""
+    if not _is_etrade_result(result):
+        return None
+    if result.get("gexMethod") != "ETRADE_FEED_GAMMA_V1" or (
+        result.get("dataQuality") or {}
+    ).get("currentGexUsable") is not True:
+        return "UNVERIFIED"
+    try:
+        net = float(result["netCurrent"])
+    except (KeyError, TypeError, ValueError):
+        return "UNVERIFIED"
+    if not math.isfinite(net):
+        return "UNVERIFIED"
+    return "POSITIVE" if net > 0 else "NEGATIVE" if net < 0 else "ZERO NET"
+
+
+def _quality_label(result: dict[str, Any]) -> tuple[str, str]:
+    if result.get("gexMethod") != "ETRADE_FEED_GAMMA_V1":
+        return "UNVERIFIED // REFRESH", "Legacy E*TRADE snapshot: refresh to validate its inputs."
+    quality = review_quality(result.get("dataQuality") or {})
+    quote = quality.get("quote") or {}
+    label = f"{quality.get('status', 'UNVERIFIED')} // {quote.get('quoteType') or 'UNKNOWN'}"
+    detail = (
+        f"Broker quote as of {quote.get('asOf') or 'UNKNOWN'}; "
+        f"last trade as of {quote.get('lastTradeAsOf') or 'UNKNOWN'}; "
+        f"price basis {quote.get('priceBasis') or 'UNKNOWN'}; "
+        f"quote age seconds {quote.get('ageSeconds')}; "
+        f"metadata warnings {len(quality.get('issues') or [])}. See broker input quality details."
+    )
+    return label, detail
+
+
 def _range_status(result: dict[str, Any]) -> tuple[str, str]:
+    regime = _reported_gamma_regime(result)
+    if regime is not None:
+        return (
+            regime if regime == "UNVERIFIED" else "MODELED NET GEX " + regime,
+            {"POSITIVE": "green", "NEGATIVE": "red"}.get(regime, "orange"),
+        )
     try:
         spot = float(result["spot"])
         put = float(result["putWall"]["strike"])
@@ -397,16 +445,26 @@ def _overview_html(state: dict[str, Any], result_map: dict[str, Any]) -> str:
             continue
 
         status, tone = _range_status(result)
+        updated = html.escape(_short_updated(result.get("updated")))
+        if _is_etrade_result(result):
+            quality_label, quality_detail = _quality_label(result)
+            updated += (
+                f'<br><small title="{html.escape(quality_detail, quote=True)}">'
+                f"{html.escape(quality_label)}</small>"
+            )
+        flip = result.get("gammaFlip")
+        if _is_etrade_result(result) and (result.get("dataQuality") or {}).get("flipStatus") != "AVAILABLE":
+            flip = None
         body.append(
             "<tr>"
             f'<td class="sym">{html.escape(ticker)}</td>'
             f"<td>{'ALL' if result.get('allExpirations') else int(result['maxDte'])}</td>"
             f"<td>{_fmt_money(result['spot'])}</td>"
             f'<td class="red">{_fmt_money(result["putWall"]["strike"])}</td>'
-            f'<td class="orange">{_fmt_money(result.get("gammaFlip"))}</td>'
+            f'<td class="orange">{_fmt_money(flip)}</td>'
             f'<td class="green">{_fmt_money(result["callWall"]["strike"])}</td>'
             f'<td class="{tone}">{status}</td>'
-            f"<td>{html.escape(_short_updated(result.get('updated')))}</td>"
+            f"<td>{updated}</td>"
             "</tr>"
         )
 
@@ -482,6 +540,10 @@ def _packed_gamma_lines(result: dict[str, Any]) -> list[str]:
     """Build packed rows with the exact Apps Script order/number formatting."""
     rows = [f"SPOT,{_bridge_num(result.get('spot'))},0"]
     gamma_flip = result.get("gammaFlip")
+    if result.get("gexMethod") == "ETRADE_FEED_GAMMA_V1" and (
+        result.get("dataQuality") or {}
+    ).get("flipStatus") != "AVAILABLE":
+        gamma_flip = None
     if gamma_flip:
         rows.append(f"GFLIP,{_bridge_num(gamma_flip)},0")
 
@@ -506,7 +568,9 @@ def _packed_gamma_lines(result: dict[str, Any]) -> list[str]:
     return rows
 
 
-def _google_sheets_summary_text(result: dict[str, Any]) -> str:
+def _google_sheets_summary_text(
+    result: dict[str, Any], *, quality_review: dict[str, Any] | None = None,
+) -> str:
     """Serialize one ticker fresh in the Google Sheets ``summaryText`` contract.
 
     Do not reuse cached ``summaryText``/``packed`` here. Older cached GEX results
@@ -534,14 +598,23 @@ def _google_sheets_summary_text(result: dict[str, Any]) -> str:
         lines.append(
             f"CBOE Snapshot Option Rows: {int(result.get('snapshotOptionCount') or 0)}"
         )
-    lines.extend(
-        [
-            "",
-            "PASTE EVERYTHING BELOW INTO PINE INPUT: Packed Gamma Levels",
-            "------------------------------------------------------------",
-            packed,
-        ]
-    )
+    if result.get("gexMethod") == "ETRADE_FEED_GAMMA_V1":
+        quality = quality_review if quality_review is not None else review_quality(result.get("dataQuality") or {})
+        quote = quality.get("quote") or {}
+        lines.extend([
+            f"Data: {quality.get('status', 'UNVERIFIED')}/{quote.get('quoteType') or 'UNKNOWN'} "
+            f"Q@{quote.get('asOf') or 'UNKNOWN'} T@{quote.get('lastTradeAsOf') or 'UNKNOWN'}",
+            "", packed,
+        ])
+    else:
+        lines.extend(
+            [
+                "",
+                "PASTE EVERYTHING BELOW INTO PINE INPUT: Packed Gamma Levels",
+                "------------------------------------------------------------",
+                packed,
+            ]
+        )
     # Apps Script summaryText deliberately ends with a newline.
     return "\n".join(lines) + "\n"
 
@@ -611,7 +684,17 @@ def _render_overview(
                 st.error(f"{selected} REFRESH FAILED // {exc}")
 
         coverage = result_map.get(selected) or {}
-        if coverage.get("gexMethod") == "CBOE_CODE_GS_V1":
+        if coverage.get("gexMethod") == "ETRADE_FEED_GAMMA_V1":
+            st.caption(
+                f"{selected} // BROKER GAMMA // "
+                f"{int(coverage['contractsUsed']):,} CONTRACTS // "
+                f"{len(coverage['chainCoverage'])} EXPIRATIONS // "
+                f"CALL OI {coverage['callOpenInterest']:,.0f} // "
+                f"PUT OI {coverage['putOpenInterest']:,.0f} // GAMMA FLIP UNAVAILABLE"
+            )
+        elif _is_etrade_result(coverage):
+            st.caption(f"{selected} // LEGACY E*TRADE SNAPSHOT // UNVERIFIED // REFRESH REQUIRED")
+        elif coverage.get("gexMethod") == "CBOE_CODE_GS_V1":
             st.caption(
                 f"{selected} // CBOE-PARITY MATH // "
                 f"{int(coverage['contractsUsed']):,} CONTRACTS // "

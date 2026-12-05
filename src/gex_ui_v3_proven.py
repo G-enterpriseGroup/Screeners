@@ -516,6 +516,9 @@ def _inject_row_trash(markup: str) -> str:
 
 def _gamma_regime(result: dict[str, Any]) -> tuple[str, str]:
     """Classify spot relative to gamma flip with a small neutral noise band."""
+    reported = _base._reported_gamma_regime(result)
+    if reported is not None:
+        return reported, {"POSITIVE": "positive", "NEGATIVE": "negative"}.get(reported, "neutral")
     try:
         spot = float(result.get("spot"))
         flip = float(result.get("gammaFlip"))
@@ -547,6 +550,9 @@ def _range_visual(result: dict[str, Any]) -> str:
     except (TypeError, ValueError):
         gamma_flip = 0.0
         has_flip = False
+    etrade = _base._is_etrade_result(result)
+    if etrade and (result.get("dataQuality") or {}).get("flipStatus") != "AVAILABLE":
+        has_flip = False
 
     points = [put_wall, spot, call_wall]
     if has_flip:
@@ -569,7 +575,7 @@ def _range_visual(result: dict[str, Any]) -> str:
         )
 
     regime, tone = _gamma_regime(result)
-    flip_text = f"${gamma_flip:,.2f}" if has_flip else "—"
+    flip_text = f"${gamma_flip:,.2f}" if has_flip else "UNAVAILABLE" if etrade else "—"
     distance_text = "—"
     zone = ""
     flip_dot = ""
@@ -601,8 +607,11 @@ def _range_visual(result: dict[str, Any]) -> str:
         f'{dot("call", "CALL WALL", call_wall)}'
         "</div>"
         f'<div class="gexv3-range-meta {tone}">'
-        f"GF {flip_text} // {regime} GAMMA // Δ {distance_text}"
-        "</div>"
+        + (
+            f"GF {flip_text} // {regime if regime == 'UNVERIFIED' else 'MODELED NET GEX ' + regime}"
+            if etrade else f"GF {flip_text} // {regime} GAMMA // Δ {distance_text}"
+        )
+        + "</div>"
     )
 
 
@@ -708,6 +717,8 @@ def _google_sheets_master_text(
     result_map: dict[str, Any],
     tickers: list[str],
     failures: dict[str, str] | None = None,
+    *,
+    quality_reviews: dict[str, dict[str, Any]] | None = None,
 ) -> str:
     """Mirror ``refreshGEX`` -> ``allOutputLines`` -> TradingView A6 exactly.
 
@@ -740,7 +751,9 @@ def _google_sheets_master_text(
 
         result = result_map.get(ticker)
         if result:
-            summary = _base._google_sheets_summary_text(result)
+            summary = _base._google_sheets_summary_text(
+                result, quality_review=(quality_reviews or {}).get(ticker),
+            )
             all_output_lines.extend(summary.split("\n"))
             all_output_lines.append("")
             continue
