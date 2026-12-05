@@ -1,5 +1,5 @@
 "Ticker: SPY
-E*TRADE Exported: 2026-12-05T05:40:33.315516+00:00
+E*TRADE Exported: 2026-12-05T05:43:56.510066+00:00
 GEX Mode: All available expirations
 GEX Source: E*TRADE broker gamma and BROKER_LAST spot; current GEX has no gamma/IV substitution. Flip: Barchart public-client model using disclosed E*TRADE ATM-IV/calendar-DTE inputs.
 Data legend: REPORTED=metadata within app policy; ASOF=broker closing/before-open; UNVERIFIED=metadata not verified; Q@=quote response time; T@=last trade time.
