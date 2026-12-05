@@ -24,10 +24,43 @@ from src import gex_ui_v3 as ui
 from src import gex_ui_v3_base as base
 from src import gex_snapshot_cache as memory
 from src import gex_workspace_v2 as workspace
+from src import gex_quality
+from tests.test_gex_quality import GexQualityTests  # Keep the existing GEX CI entrypoint complete.
 
 
 def occ(symbol: str, expiry, cp: str, strike: float) -> str:
     return f"{symbol}{expiry.strftime('%y%m%d')}{cp}{int(round(strike * 1000)):08d}"
+
+
+def with_etrade_quality(result, *, greeks_current=True):
+    """Bind publication fixtures to explicit broker inputs and source metadata."""
+    result = copy.deepcopy(result)
+    now = datetime.now(ZoneInfo("UTC"))
+    symbol = result["symbol"]
+    epoch = int(now.timestamp())
+    quote = gex_quality.read_quote({"QuoteResponse": {"QuoteData": [{
+        "Product": {"symbol": symbol}, "All": {"lastTrade": result["spot"], "timeOfLastTrade": epoch},
+        "quoteStatus": "REALTIME", "dateTimeUTC": epoch,
+    }]}}, symbol=symbol, now=now)
+    pairs = []
+    for index in range(int(result["contractsUsed"])):
+        side = "Call" if index % 2 == 0 else "Put"
+        pairs.append({side: {
+            "symbol": symbol, "strikePrice": 90 + index / 100,
+            "openInterest": 1, "optionCategory": "STANDARD", "adjustedFlag": False,
+            "timeStamp": epoch,
+            "OptionGreeks": {"gamma": .01, "iv": .30, "currentValue": greeks_current},
+        }})
+    expiration = (now + timedelta(days=30)).date().isoformat()
+    expiry = datetime.fromisoformat(expiration)
+    contracts, report = gex_quality.parse_chain({"OptionChainResponse": {
+        "OptionPair": pairs, "quoteType": "REALTIME", "timeStamp": epoch,
+        "SelectedED": {"year": expiry.year, "month": expiry.month, "day": expiry.day},
+    }}, symbol=symbol, expiration=expiration, dte=30, now=now)
+    result.update(gexMethod="ETRADE_FEED_GAMMA_V1", gammaFlip=None,
+                  optionRowsReceived=report["optionRowsReceived"], chainCoverage=[copy.deepcopy(report)],
+                  dataQuality=gex_quality.make_quality(quote, [report], contracts, now=now))
+    return result
 
 
 class GexRenderIsolationTests(unittest.TestCase):
@@ -1050,9 +1083,9 @@ class EtradePublicationTests(unittest.TestCase):
         publisher = patch.object(ui, "publish_latest_gex", return_value=True)
         self.publish = publisher.start()
         self.addCleanup(publisher.stop)
-        self.result = {
+        self.result = with_etrade_quality({
             "symbol": "SPY", "spot": 100.0, "maxDte": 45, "contractsUsed": 250,
-            "netCurrent": 10.0, "gammaFlip": 99.0,
+            "netCurrent": 10.0,
             "callWall": {"strike": 110, "value": 10},
             "putWall": {"strike": 90, "value": -10},
             "maxCallOi": {"strike": 110, "call_oi": 100},
@@ -1060,7 +1093,7 @@ class EtradePublicationTests(unittest.TestCase):
             "topGex": [{"strike": 110, "net_gex": 10}],
             "sourceUrl": "E*TRADE API /v1/market/optionchains",
             "updated": "2026-12-04T00:00:00-05:00",
-        }
+        })
         self.state = core._clean_state({**core.DEFAULT_STATE, "tickers": ["SPY"]})
         core._results(self.key).update(SPY=copy.deepcopy(self.result))
 
@@ -1144,6 +1177,143 @@ class EtradePublicationTests(unittest.TestCase):
         self.assertEqual(memory.etrade_publication(self.key)["status"], "ERROR")
         self.assertEqual(core._results(self.key)["SPY"]["updated"], self.result["updated"])
 
+    def test_legacy_calculation_without_quality_cannot_replace_complete_public_txt(self):
+        legacy = copy.deepcopy(self.result)
+        legacy.pop("dataQuality")
+        legacy["gexMethod"] = "CBOE_CODE_GS_V1"
+        self.path.write_text("previous-validated-public-file")
+        with patch.object(ui.st, "session_state", {}):
+            self.assertFalse(ui._publish_etrade_master_a6(self.key, self.state, {"SPY": legacy}))
+        self.publish.assert_not_called()
+        self.assertEqual(self.path.read_text(), "previous-validated-public-file")
+        receipt = memory.etrade_publication(self.key)
+        self.assertTrue(receipt["refresh_required"])
+        self.assertIn("SPY", receipt["failures"])
+
+    def test_overview_discloses_broker_quality_and_marks_legacy_levels_unverified(self):
+        markup = base._overview_html(self.state, {"SPY": self.result})
+        self.assertIn("REPORTED // REALTIME", markup)
+        self.assertIn("Broker quote as of", markup)
+        self.assertIn("BROKER_LAST", markup)
+        self.assertIn("MODELED NET GEX POSITIVE", markup)
+        self.assertNotIn("NEUTRAL GAMMA", markup)
+        legacy = copy.deepcopy(self.result)
+        legacy.pop("dataQuality")
+        legacy["gexMethod"] = "CBOE_CODE_GS_V1"
+        markup = base._overview_html(self.state, {"SPY": legacy})
+        self.assertIn("UNVERIFIED // REFRESH", markup)
+
+    def test_63_ticker_quality_export_fits_pine_and_never_invents_a_gamma_flip(self):
+        tickers = ["SPY", "QQQ"] + [f"T{index}" for index in range(61)]
+        state = {**self.state, "tickers": tickers}
+        results = {}
+        for ticker in tickers:
+            result = with_etrade_quality({**self.result, "symbol": ticker})
+            result["topGex"] = [{"strike": 90 + index, "net_gex": (-1) ** index * (100_000_000 + index)}
+                                for index in range(core.TOP_N)]
+            results[ticker] = result
+        with patch.object(ui.st, "session_state", {}):
+            self.assertTrue(ui._publish_etrade_master_a6(self.key, state, results))
+        payload = self.publish.call_args.args[1]
+        self.assertLessEqual(len(payload), 40_960)
+        self.assertLessEqual(len(payload.encode("utf-8")), 40_960)
+        self.assertEqual(payload.count("Ticker: "), 63)
+        self.assertEqual(payload.count("Data: "), 63)
+        self.assertEqual(payload.count("SPOT,100,0"), 63)
+        self.assertEqual(payload.count("CALLWALL,110,10"), 63)
+        self.assertEqual(payload.count("PUTWALL,90,-10"), 63)
+        self.assertNotIn("GFLIP,", payload)
+        self.assertNotIn("ERROR:", payload)
+        self.assertEqual(payload, self.path.read_text())
+        receipt = memory.etrade_publication(self.key)
+        self.assertEqual(receipt["qualitySchemaVersion"], 1)
+        self.assertEqual(set(receipt["qualityAttestation"]), set(tickers))
+
+    def test_oversized_character_or_utf8_export_preserves_previous_public_file(self):
+        for text in ("x" * 41_000, "é" * 21_000):
+            with self.subTest(characters=len(text), bytes=len(text.encode("utf-8"))):
+                self.path.write_text("previous-validated-public-file")
+                memory.etrade_publication(self.key).clear()
+                with (patch.object(ui.st, "session_state", {}),
+                      patch.object(base, "_google_sheets_summary_text", return_value="Ticker: SPY\n" + text)):
+                    self.assertFalse(ui._publish_current_etrade_master_a6(self.key, self.state))
+                self.assertEqual(self.path.read_text(), "previous-validated-public-file")
+                self.assertEqual(memory.etrade_publication(self.key)["status"], "ERROR")
+        self.publish.assert_not_called()
+
+    def test_cached_retry_rejects_legacy_or_tampered_payload_provenance(self):
+        self.publish.side_effect = RuntimeError("GitHub HTTP 403")
+        with patch.object(ui.st, "session_state", {}):
+            self.assertFalse(ui._publish_current_etrade_master_a6(self.key, self.state))
+        saved = copy.deepcopy(memory.etrade_publication(self.key))
+        self.publish.reset_mock()
+        self.publish.side_effect = None
+        for change in ("missing_schema", "payload", "attestation"):
+            with self.subTest(change=change):
+                receipt = memory.etrade_publication(self.key)
+                receipt.clear()
+                receipt.update(copy.deepcopy(saved))
+                if change == "missing_schema":
+                    receipt.pop("qualitySchemaVersion")
+                elif change == "payload":
+                    receipt["payload"] += " "
+                else:
+                    receipt["qualityAttestation"]["SPY"]["dataQuality"]["quote"]["spot"] = 101.0
+                # A fresh current result cannot authorize different cached bytes.
+                core._results(self.key)["SPY"] = with_etrade_quality(self.result)
+                with (patch.object(ui.st, "session_state", {}),
+                      patch.object(core, "_build_gex") as fetch):
+                    self.assertFalse(ui._publish_cached_etrade_payload(self.key))
+                fetch.assert_not_called()
+                self.assertTrue(receipt["refresh_required"])
+        self.publish.assert_not_called()
+
+    def test_retry_rejects_new_age_issues_even_when_quality_was_already_unverified(self):
+        unverified = with_etrade_quality(self.result, greeks_current=False)
+        self.publish.side_effect = RuntimeError("GitHub HTTP 403")
+        with patch.object(ui.st, "session_state", {}):
+            self.assertFalse(ui._publish_etrade_master_a6(self.key, self.state, {"SPY": unverified}))
+        receipt = memory.etrade_publication(self.key)
+        self.assertEqual(receipt["qualityStatuses"], {"SPY": "UNVERIFIED"})
+        self.assertIn("Data: UNVERIFIED/REALTIME", receipt["payload"])
+        original_payload = receipt["payload"]
+        captured = receipt["qualityAttestation"]["SPY"]["dataQuality"]
+        later = datetime.fromisoformat(captured["reviewedAt"]) + timedelta(seconds=301)
+        reviewed = gex_quality.review_quality(captured, now=later)
+        self.assertEqual(reviewed["status"], "UNVERIFIED")
+        self.assertGreater(len(reviewed["issues"]), len(captured["issues"]))
+        self.publish.reset_mock()
+        self.publish.side_effect = None
+        core._results(self.key)["SPY"] = with_etrade_quality(self.result)
+        with (patch.object(ui.st, "session_state", {}),
+              patch.object(gex_quality, "_now", return_value=later),
+              patch.object(core, "_build_gex") as fetch):
+            self.assertFalse(ui._publish_cached_etrade_payload(self.key))
+        fetch.assert_not_called()
+        self.publish.assert_not_called()
+        self.assertTrue(receipt["refresh_required"])
+        self.assertEqual(receipt["payload"], original_payload)
+
+    def test_missing_contract_input_retains_prior_result_and_blocks_publication(self):
+        fixture = EtradeGexParityTests()
+        fixture.today = datetime.now(ZoneInfo("America/New_York")).date()
+        client, _ = fixture._fixture([30], [95, 100, 105])
+        expiry = fixture.today + timedelta(days=30)
+        chain = client.chains[(expiry.year, expiry.month, expiry.day)]
+        del chain["OptionChainResponse"]["OptionPair"][0]["Call"]["openInterest"]
+        previous = copy.deepcopy(core._results(self.key)["SPY"])
+        self.path.write_text("previous-validated-public-file")
+        with (patch.object(core, "load_30d_historical_volatility", return_value={"status": "UNAVAILABLE"}),
+              patch.object(ui.st, "session_state", {})):
+            with self.assertRaises(core._legacy.ETradeError) as error:
+                core._refresh_one(client, self.key, self.state, "SPY", None)
+            self.assertFalse(ui._publish_current_etrade_master_a6(
+                self.key, self.state, {"SPY": str(error.exception)},
+            ))
+        self.assertEqual(core._results(self.key)["SPY"], previous)
+        self.assertEqual(self.path.read_text(), "previous-validated-public-file")
+        self.publish.assert_not_called()
+
     def test_publication_backup_is_source_isolated_and_newest_receipt_wins(self):
         self.assertNotIn("etrade_publication", memory._snapshot_state(self.key))
         receipt = memory.etrade_publication(self.key)
@@ -1161,9 +1331,14 @@ class EtradePublicationTests(unittest.TestCase):
     def test_retry_control_recovers_receipt_without_option_chain_requests(self):
         from streamlit.testing.v1 import AppTest
 
+        self.publish.side_effect = RuntimeError("GitHub HTTP 403")
+        with patch.object(ui.st, "session_state", {}):
+            self.assertFalse(ui._publish_current_etrade_master_a6(self.key, self.state))
         receipt = memory.etrade_publication(self.key)
-        receipt.update(status="ERROR", payload='"cached-etrade-payload"',
-                       error="GitHub HTTP 403", exported_at="fixture-export-time")
+        payload = receipt["payload"]
+        exported = receipt["exported_at"]
+        self.publish.reset_mock()
+        self.publish.side_effect = None
         source = f'''from src import gex_ui_v3 as ui
 ui._render_etrade_publication_status({self.key!r})
 '''
@@ -1176,9 +1351,9 @@ ui._render_etrade_publication_status({self.key!r})
             self.assertFalse(app.exception)
             self.assertFalse(app.error)
             captions = [caption.value for caption in app.caption]
-            self.assertTrue(any("GITHUB VERIFIED" in value and "fixture-export-time" in value for value in captions))
+            self.assertTrue(any("GITHUB BYTES VERIFIED" in value and exported in value for value in captions))
         fetch.assert_not_called()
-        self.publish.assert_called_once_with("fixture-token", '"cached-etrade-payload"')
+        self.publish.assert_called_once_with("fixture-token", payload)
 
     def test_source_setting_migrates_old_widget_and_retains_new_explicit_choice(self):
         from streamlit.testing.v1 import AppTest
@@ -1307,7 +1482,9 @@ class EtradeGexParityTests(unittest.TestCase):
             self.calls = []
 
         def get_quote(self, symbol, **kwargs):
-            return {"QuoteResponse": {"QuoteData": [{"symbol": symbol, "All": {"lastTrade": 100.0}}]}}
+            return {"QuoteResponse": {"QuoteData": [{"Product": {"symbol": symbol},
+                    "All": {"lastTrade": 100.0, "timeOfLastTrade": int(core._gex_market_now().timestamp())}, "quoteStatus": "REALTIME",
+                    "dateTimeUTC": int(core._gex_market_now().timestamp())}]}}
 
         def get_option_expirations(self, symbol, **kwargs):
             return {"OptionExpireDateResponse": {"ExpirationDate": [
@@ -1342,16 +1519,20 @@ class EtradeGexParityTests(unittest.TestCase):
                 pair = {}
                 for cp, side in (("C", "Call"), ("P", "Put")):
                     oi = (index + 2) * (3 if cp == "C" else 2)
-                    iv = None if index % 4 == 0 else (30.0 if index % 4 == 1 else 0.22)
-                    gamma = None if index % 3 == 0 else (0.01 if cp == "C" else 0.014)
+                    iv = None if index % 4 == 0 else (0.30 if index % 4 == 1 else 0.22)
+                    gamma = 0.01 if cp == "C" else 0.014
                     row = {"option": occ("SPY", expiry, cp, strike),
                            "open_interest": oi, "iv": iv, "gamma": gamma}
                     cboe_rows.append(row)
-                    pair[side] = {"osiKey": row["option"], "strikePrice": strike,
-                                  "openInterest": oi, "OptionGreeks": {"iv": iv, "gamma": gamma}}
+                    pair[side] = {"osiKey": row["option"], "symbol": "SPY", "strikePrice": strike,
+                                  "openInterest": oi, "optionCategory": "STANDARD", "adjustedFlag": False,
+                                  "timeStamp": int(core._gex_market_now().timestamp()),
+                                  "OptionGreeks": {"iv": iv, "gamma": gamma, "currentValue": True}}
                 pairs.append(pair)
             chains[(expiry.year, expiry.month, expiry.day)] = {
-                "OptionChainResponse": {"OptionPair": pairs},
+                "OptionChainResponse": {"OptionPair": pairs, "quoteType": "REALTIME",
+                                        "SelectedED": {"year": expiry.year, "month": expiry.month, "day": expiry.day},
+                                        "timeStamp": int(core._gex_market_now().timestamp())},
             }
         return self.Client(expirations, chains), {"data": {"current_price": 100.0, "options": cboe_rows}}
 
@@ -1372,7 +1553,10 @@ class EtradeGexParityTests(unittest.TestCase):
         self.assertEqual(result["optionRowsReceived"], 750)
         self.assertEqual(result["callOpenInterest"], sum((index + 2) * 3 for index in range(125)) * 3)
         self.assertEqual(result["putOpenInterest"], sum((index + 2) * 2 for index in range(125)) * 3)
-        self.assertEqual(result["gexMethod"], "CBOE_CODE_GS_V1")
+        self.assertEqual(result["gexMethod"], "ETRADE_FEED_GAMMA_V1")
+        self.assertIsNone(result["gammaFlip"])
+        self.assertEqual(result["dataQuality"]["gammaFallbackContracts"], 0)
+        self.assertEqual(result["dataQuality"]["ivDefaultContracts"], 0)
         self.assertEqual([row["expiration"] for row in result["chainCoverage"]], expected_expiries)
         self.assertEqual([row["dte"] for row in result["chainCoverage"]], [0, 7, 30])
         for row in result["chainCoverage"]:
@@ -1425,18 +1609,105 @@ class EtradeGexParityTests(unittest.TestCase):
                 self.assertIs(results["SPY"], previous)
                 self.assertEqual(results["SPY"]["updated"], "previous-success")
 
-    def test_identical_source_inputs_match_cboe_walls_flip_and_packed_rows(self):
+    def test_identical_complete_inputs_match_current_cboe_gex_without_inventing_a_flip(self):
         for mode in ("NET_GEX", "COMPONENT_GEX"):
             with self.subTest(mode=mode):
                 client, payload = self._fixture([-1, 0, 7, 30, 46], [70, 85, 95, 100, 110, 130, 160])
                 with patch.object(gex_cboe, "_fetch_cboe_chain", return_value=(payload, "fixture://cboe")):
                     cboe = gex_cboe.build_cboe_gex("SPY", 45, "America/New_York", mode)
                 etrade = self._build(client, mode=mode)
-                for field in ("contractsUsed", "expiriesUsed", "rawRows", "netCurrent", "gammaFlip",
-                              "callWall", "putWall", "maxCallOi", "maxPutOi", "topGex", "packed"):
+                for field in ("contractsUsed", "expiriesUsed", "rawRows", "netCurrent",
+                              "callWall", "putWall", "maxCallOi", "maxPutOi", "topGex"):
                     self.assertEqual(etrade[field], cboe[field], field)
+                self.assertIsNone(etrade["gammaFlip"])
+                self.assertNotIn("GFLIP,", etrade["packed"])
+                self.assertEqual(etrade["packed"].splitlines(), [
+                    line for line in cboe["packed"].splitlines() if not line.startswith("GFLIP,")
+                ])
+                self.assertEqual(etrade["dataQuality"]["flipStatus"], "UNAVAILABLE")
                 self.assertIn("E*TRADE", etrade["sourceUrl"])
                 self.assertEqual(cboe["sourceUrl"], "fixture://cboe")
+
+    def test_independent_wall_definitions_can_put_put_wall_above_call_wall(self):
+        client, _ = self._fixture([30], [30, 31])
+        expiry = self.today + timedelta(days=30)
+        pairs = client.chains[(expiry.year, expiry.month, expiry.day)]["OptionChainResponse"]["OptionPair"]
+        for pair, call_oi, put_oi in ((pairs[0], 2051, 0), (pairs[1], 0, 14292)):
+            for side, oi in (("Call", call_oi), ("Put", put_oi)):
+                pair[side]["openInterest"] = oi
+                pair[side]["OptionGreeks"]["gamma"] = .02
+        result = self._build(client)
+        self.assertEqual(result["callWall"]["strike"], 30.0)
+        self.assertEqual(result["putWall"]["strike"], 31.0)
+        self.assertGreater(result["callWall"]["value"], 0)
+        self.assertLess(result["putWall"]["value"], 0)
+        self.assertEqual(result["dataQuality"]["wallSelection"], {
+            "callWall": "MAX_CALL_OI", "putWall": "MIN_NET_GEX", "tieBreak": "LOWEST_STRIKE",
+            "callWallTies": 1, "putWallTies": 1,
+        })
+        self.assertIn("CALLWALL,30,", result["packed"])
+        self.assertIn("PUTWALL,31,", result["packed"])
+
+    def test_missing_broker_gamma_fails_without_replacing_previous_result_or_using_model(self):
+        client, _ = self._fixture([30], [95, 100, 105])
+        expiry = self.today + timedelta(days=30)
+        chain = client.chains[(expiry.year, expiry.month, expiry.day)]
+        del chain["OptionChainResponse"]["OptionPair"][1]["Put"]["OptionGreeks"]["gamma"]
+        previous = {"spot": 99.0, "updated": "last-success"}
+        results = {"SPY": previous}
+        state = {**core.DEFAULT_STATE, "global_dte": 45, "tickers": ["SPY"]}
+        with (patch.object(core, "_results", return_value=results),
+              patch.object(core._legacy, "_bs_gamma") as fallback,
+              patch.object(core, "_estimate_gamma_flip") as flip):
+            with self.assertRaises(core._legacy.ETradeError):
+                core._refresh_one(client, "missing-gamma", state, "SPY", None)
+        fallback.assert_not_called()
+        flip.assert_not_called()
+        self.assertIs(results["SPY"], previous)
+        self.assertEqual(previous["updated"], "last-success")
+
+    def test_zero_broker_gamma_and_missing_iv_never_trigger_substitution(self):
+        client, _ = self._fixture([30], [95, 100, 105])
+        expiry = self.today + timedelta(days=30)
+        pairs = client.chains[(expiry.year, expiry.month, expiry.day)]["OptionChainResponse"]["OptionPair"]
+        pairs[0]["Call"]["OptionGreeks"]["gamma"] = 0.0
+        for pair in pairs:
+            for side in ("Call", "Put"):
+                pair[side]["OptionGreeks"].pop("iv", None)
+        with (patch.object(core._legacy, "_bs_gamma") as fallback,
+              patch.object(core, "_estimate_gamma_flip") as flip):
+            result = self._build(client)
+        fallback.assert_not_called()
+        flip.assert_not_called()
+        self.assertEqual(result["contractsUsed"], 6)
+        self.assertEqual(result["rawRows"][0]["call_gex"], 0.0)
+        self.assertIsNone(result["gammaFlip"])
+        self.assertNotIn("GFLIP,", result["packed"])
+        self.assertEqual(result["dataQuality"]["gammaFallbackContracts"], 0)
+        self.assertEqual(result["dataQuality"]["ivDefaultContracts"], 0)
+
+    def test_etrade_iv_is_decimal_including_values_above_five(self):
+        self.assertEqual(core._normalize_observed_iv(6.0), 6.0)
+        client, _ = self._fixture([30], [100])
+        expiry = self.today + timedelta(days=30)
+        pair = client.chains[(expiry.year, expiry.month, expiry.day)]["OptionChainResponse"]["OptionPair"][0]
+        for side in ("Call", "Put"):
+            pair[side]["OptionGreeks"]["iv"] = 6.0
+        result = self._build(client)
+        self.assertEqual(result["representativeIv"], 6.0)
+        self.assertIsNone(result["gammaFlip"])
+
+    def test_strict_gamma_regime_uses_actual_net_exposure_without_a_flip(self):
+        client, _ = self._fixture([30], [95, 100, 105])
+        validated = self._build(client)
+        for net, expected in ((10.0, ("POSITIVE", "positive")),
+                              (-10.0, ("NEGATIVE", "negative")),
+                              (0.0, ("ZERO NET", "neutral"))):
+            result = {**validated, "netCurrent": net, "gammaFlip": None}
+            with self.subTest(net=net):
+                self.assertEqual(ui._proven._gamma_regime(result), expected)
+        invalid = {**validated, "dataQuality": None}
+        self.assertEqual(ui._proven._gamma_regime(invalid), ("UNVERIFIED", "neutral"))
 
     def test_overview_displays_selected_coverage_and_accepts_legacy_snapshots(self):
         from streamlit.testing.v1 import AppTest
@@ -1529,6 +1800,78 @@ base._render_overview(None, "overview-fixture", None, state, {"SPY": result})
         self.assertIs(entry["value"], old)
         self.assertEqual(entry["loaded_at"], 1000.0)
 
+    def test_each_refresh_gets_a_new_cache_scope_while_workers_share_their_batch(self):
+        client, _ = self._fixture([30], [95, 100, 105])
+        session = {"_gex_state": {"tickers": ["SPY"], "global_dte": 45},
+                   "etrade_access_token": {"oauth_token": "fixture-token",
+                                           "oauth_token_secret": "fixture-secret"}}
+        scope = {"_etrade_credentials": lambda: ("fixture-key", "fixture-consumer-secret", "live")}
+        with (patch.object(workspace.st, "session_state", session),
+              patch.object(workspace, "ETradeClient", return_value=client),
+              patch.object(workspace.time, "monotonic_ns", side_effect=[100, 200])):
+            first = workspace._background_client_factory(scope)
+            second = workspace._background_client_factory(scope)
+            first_a, first_b, second_a = first(), first(), second()
+        self.assertEqual(first_a._namespace, first_b._namespace)
+        self.assertNotEqual(first_a._namespace, second_a._namespace)
+        self.assertTrue(first_a._namespace.startswith(workspace._gex_cache_namespace("fixture-token") + ":batch:"))
+
+    def test_cache_bound_and_retention_apply_across_refresh_namespaces_without_mixing_data(self):
+        first_key = ("batch-a", "quote", "SPY")
+        second_key = ("batch-b", "quote", "SPY")
+        oldest_live = ("batch-a", "quote", "QQQ")
+        expired = ("expired-batch", "quote", "SPY")
+        first, second = {"source": "first-batch"}, {"source": "second-batch"}
+        cache = {
+            second_key: {"loaded_at": 80.0, "value": second},
+            first_key: {"loaded_at": 70.0, "value": first},
+            oldest_live: {"loaded_at": 60.0, "value": {"source": "oldest-live"}},
+            expired: {"loaded_at": 0.0, "value": {"source": "expired"}},
+        }
+        with (patch.object(workspace, "_GEX_BACKGROUND_CACHE", cache),
+              patch.object(workspace, "_GEX_BACKGROUND_CACHE_LIMIT", 2),
+              patch.object(workspace, "_GEX_BACKGROUND_CACHE_RETENTION", 50)):
+            workspace._prune_gex_background_cache("batch-b", 100.0)
+        self.assertNotIn(expired, cache)
+        self.assertNotIn(oldest_live, cache)
+        self.assertEqual(set(cache), {first_key, second_key})
+        self.assertIs(cache[first_key]["value"], first)
+        self.assertIs(cache[second_key]["value"], second)
+        self.assertNotEqual(cache[first_key]["value"], cache[second_key]["value"])
+
+    def test_bulk_quote_prefetch_requests_all_metadata_and_retains_broker_asof(self):
+        from concurrent.futures import Future
+        from types import SimpleNamespace
+
+        client, _ = self._fixture([30], [95, 100, 105])
+        payload = client.get_quote("SPY")
+        calls = []
+
+        def get(path, params):
+            calls.append((path, params))
+            return payload
+
+        def submit(loader):
+            future = Future()
+            future.set_result(loader())
+            return future
+
+        raw = SimpleNamespace(_get=get)
+        cache = {}
+        with (patch.object(workspace, "_GEX_CHAIN_PREFETCH_EXECUTOR", SimpleNamespace(submit=submit)),
+              patch.object(workspace, "_GEX_BACKGROUND_CACHE", cache),
+              patch.object(workspace, "_GEX_BATCH_QUOTE_FUTURES", {}),
+              patch.object(workspace, "_gex_market_rate_gate")):
+            future = workspace._schedule_gex_batch_quotes("fresh-batch", ["SPY"], lambda: raw)
+            self.assertEqual(future.result(), 1)
+        self.assertEqual(calls, [("/v1/market/quote/SPY", {
+            "detailFlag": "ALL", "overrideSymbolCount": "true", "skipMiniOptionsCheck": "true",
+        })])
+        cached = cache[("fresh-batch", "quote", "SPY")]["value"]
+        self.assertEqual(cached["quoteStatus"], "REALTIME")
+        self.assertEqual(cached["dateTimeUTC"], int(core._gex_market_now().timestamp()))
+        self.assertEqual(cached["All"]["lastTrade"], 100.0)
+
     def test_foreground_context_unwraps_only_shared_cache_and_preserves_background_context(self):
         from types import SimpleNamespace
 
@@ -1569,7 +1912,7 @@ base._render_overview(None, "overview-fixture", None, state, {"SPY": result})
                 adapter = background()
                 self.assertIsInstance(adapter, workspace._GEXBackgroundCachedClient)
                 self.assertEqual(adapter._dte_by_symbol, {"SPY": 45})
-                self.assertEqual(adapter._namespace, workspace._gex_cache_namespace("fixture-token"))
+                self.assertTrue(adapter._namespace.startswith(workspace._gex_cache_namespace("fixture-token") + ":"))
 
     def test_foreground_live_failure_cannot_retimestamp_shared_cached_chain(self):
         from types import SimpleNamespace
@@ -1968,7 +2311,7 @@ class EtradeDteModePublicationTests(unittest.TestCase):
             self.assertTrue(ui._publish_current_etrade_master_a6(self.key, self.state))
         complete_payload = self.path.read_text()
         self.publish.reset_mock()
-        refreshed = {**self.result, "spot": 101.0, "updated": "2026-12-04T12:01:00-05:00"}
+        refreshed = with_etrade_quality({**self.result, "spot": 101.0, "updated": "2026-12-04T12:01:00-05:00"})
         job = {"status": "DONE_WITH_ERRORS", "results": {"SPY": refreshed},
                "failures": {"QQQ": "future expiration unavailable"}}
         with (patch.object(ui, "_ORIGINAL_RUN_BACKGROUND_REFRESH"),
@@ -2018,6 +2361,11 @@ class EtradeDteModePublicationTests(unittest.TestCase):
             app.session_state["_gex_last_subtab"] = "SETTINGS"
             app.run()
             self.assertFalse(app.exception)
+            self.assertTrue(any(item.label == "E*TRADE GEX // ASSUMPTIONS & DATA QUALITY"
+                                for item in app.expander))
+            captions = [item.value for item in app.caption]
+            for assumption in gex_quality.ASSUMPTIONS:
+                self.assertIn(assumption, captions)
             picker = next(item for item in app.selectbox if item.label == "E*TRADE GEX PRESET // EXPIRATION COVERAGE")
             self.assertEqual(picker.value, "CUSTOM")
             self.assertIn("All available expirations", picker.options)
@@ -2145,7 +2493,7 @@ class EtradeDteModePublicationTests(unittest.TestCase):
         app.run()
         self.assertFalse(app.exception)
         self.assertTrue(app.error)
-        self.assertFalse(any("GITHUB VERIFIED" in item.value for item in app.caption))
+        self.assertFalse(any("GITHUB BYTES VERIFIED" in item.value for item in app.caption))
         with patch.object(ui.st, "session_state", {"_gex_state": self.state}):
             self.assertTrue(ui._publish_current_etrade_master_a6(self.key, self.state))
         self.assertEqual(receipt["status"], "OK")
@@ -2156,7 +2504,7 @@ class EtradeDteModePublicationTests(unittest.TestCase):
         app.run()
         self.assertFalse(app.exception)
         self.assertFalse(app.error)
-        self.assertTrue(any("GITHUB VERIFIED" in item.value for item in app.caption))
+        self.assertTrue(any("GITHUB BYTES VERIFIED" in item.value for item in app.caption))
 
 
 def live_source_smoke() -> None:

@@ -31,6 +31,7 @@ from zoneinfo import ZoneInfo
 import streamlit as st
 
 from src import gex_ui_legacy as _legacy
+from src import gex_quality as _quality
 from src.gex_realized_vol import load_30d_historical_volatility
 
 
@@ -521,15 +522,15 @@ def _ivx30_from_chains(
     return mean_30, call_30, put_30
 
 def _normalize_observed_iv(raw: Any) -> float | None:
+    if isinstance(raw, bool):
+        return None
     try:
         iv = float(raw)
     except (TypeError, ValueError):
         return None
     if not math.isfinite(iv) or iv <= 0:
         return None
-    if iv > 5.0:
-        iv /= 100.0
-    return iv if 0.0 < iv < 5.0 else None
+    return iv
 
 
 def _atm_iv_from_chain(chain: dict[str, Any], spot: float) -> float | None:
@@ -693,7 +694,7 @@ def _build_gex(
     *,
     force_refresh: bool = False,
 ) -> dict[str, Any]:
-    """Build all returned standard strikes using CBOE-parity GEX definitions."""
+    """Build reported-gamma E*TRADE GEX without substituting missing inputs."""
     symbol = _normalize_ticker(symbol)
     if not symbol:
         raise _legacy.ETradeError("Enter a ticker first.")
@@ -708,8 +709,13 @@ def _build_gex(
         else "E*TRADE API /v1/market/optionchains"
     )
 
-    quote = _legacy.quote_summary(_legacy._call_api(client, "get_quote", symbol, force_refresh=force_refresh))
-    spot = float(quote["last"])
+    quote_payload = _legacy._call_api(client, "get_quote", symbol, force_refresh=force_refresh)
+    quote_provenance = None
+    if yfinance_fallback:
+        spot = float(_legacy.quote_summary(quote_payload)["last"])
+    else:
+        quote_provenance = _quality.read_quote(quote_payload, symbol=symbol, now=_gex_market_now())
+        spot = quote_provenance["spot"]
     expiration_payload = _legacy._call_api(
         client,
         "get_option_expirations",
@@ -738,6 +744,7 @@ def _build_gex(
     expiries_used: list[str] = []
     chain_errors: list[str] = []
     chain_coverage: list[dict[str, Any]] = []
+    quality_reports: list[dict[str, Any]] = []
     representative_iv: float | None = None
     iv_expiry = ""
     iv_dte: int | None = IV_RANK_TARGET_DTE
@@ -789,7 +796,14 @@ def _build_gex(
                         str(expiry_type or ""),
                     )
 
-            parsed = _parse_contracts(chain, dte, spot)
+            if yfinance_fallback:
+                parsed = _parse_contracts(chain, dte, spot)
+            else:
+                parsed, quality_report = _quality.parse_chain(
+                    chain, symbol=symbol, expiration=f"{year:04d}-{month:02d}-{day:02d}",
+                    dte=dte, now=_gex_market_now(),
+                )
+                quality_reports.append(quality_report)
             chain_coverage.append({
                 "expiration": f"{year:04d}-{month:02d}-{day:02d}",
                 "dte": dte,
@@ -934,6 +948,8 @@ def _build_gex(
             },
         )
         exposure = contract["gamma_now"] * contract["oi"] * CONTRACT_SIZE * spot * spot * 0.01
+        if not math.isfinite(exposure):
+            raise _legacy.ETradeError(f"Non-finite GEX exposure at strike {strike}; result was not replaced.")
         if contract["cp"] == "C":
             row["call_oi"] += contract["oi"]
             row["call_gex"] += exposure
@@ -958,7 +974,20 @@ def _build_gex(
     call_wall_raw = max_call_oi
     put_wall_raw = min(rows, key=lambda row: row["net_gex"])
 
-    gamma_flip = _estimate_gamma_flip(contracts, spot)
+    # A feed gamma is sufficient for current exposure. Repricing an entire book
+    # needs sourced rates, dividends/carry and exact expiry timing; do not invent
+    # those inputs, IV, or a numerical flip when the broker does not provide them.
+    gamma_flip = _estimate_gamma_flip(contracts, spot) if yfinance_fallback else None
+    data_quality = (
+        None if yfinance_fallback
+        else _quality.make_quality(quote_provenance, quality_reports, contracts, now=_gex_market_now())
+    )
+    if data_quality is not None:
+        data_quality["wallSelection"] = {
+            "callWall": "MAX_CALL_OI", "putWall": "MIN_NET_GEX", "tieBreak": "LOWEST_STRIKE",
+            "callWallTies": sum(row["call_oi"] == call_wall_raw["call_oi"] for row in rows),
+            "putWallTies": sum(row["net_gex"] == put_wall_raw["net_gex"] for row in rows),
+        }
     wall_value_mode = str(wall_value_mode or "NET_GEX").upper()
     if wall_value_mode == "COMPONENT_GEX":
         call_wall_value = call_wall_raw["call_gex"]
@@ -971,6 +1000,10 @@ def _build_gex(
     put_wall = {"strike": put_wall_raw["strike"], "value": put_wall_value}
     top_gex = ranked[:TOP_N]
     net_current = sum(row["net_gex"] for row in rows)
+    if not math.isfinite(net_current) or any(
+        not math.isfinite(value) for row in rows for value in row.values()
+    ):
+        raise _legacy.ETradeError("Non-finite aggregated GEX; result was not replaced.")
     call_open_interest = sum(row["call_oi"] for row in rows)
     put_open_interest = sum(row["put_oi"] for row in rows)
     option_rows_received = sum(row["optionRows"] for row in chain_coverage)
@@ -1002,7 +1035,7 @@ def _build_gex(
         + ("Expiration Coverage: ALL AVAILABLE EXPIRATIONS\n" if max_dte is None else "") +
         f"Contracts Used: {len(contracts)}\n"
         f"Net Current GEX: {net_current:,.2f}\n"
-        "Calculation Method: CBOE_CODE_GS_V1\n"
+        f"Calculation Method: {'CBOE_CODE_GS_V1' if yfinance_fallback else 'ETRADE_FEED_GAMMA_V1'}\n"
         "Chain Scope: ALL RETURNED STANDARD STRIKES\n"
         f"Requested Expirations Loaded: {len(chain_coverage)}/{len(eligible)}\n"
         f"Closed Same-Day Expirations Excluded: {', '.join(closed_expirations) or 'NONE'}\n"
@@ -1025,7 +1058,8 @@ def _build_gex(
         "contractsUsed": len(contracts),
         "netCurrent": net_current,
         "sourceUrl": option_source_url,
-        "gexMethod": "CBOE_CODE_GS_V1",
+        "gexMethod": "CBOE_CODE_GS_V1" if yfinance_fallback else "ETRADE_FEED_GAMMA_V1",
+        "dataQuality": data_quality,
         "chainCoverage": chain_coverage,
         "closedExpirationsExcluded": closed_expirations,
         "optionRowsReceived": option_rows_received,

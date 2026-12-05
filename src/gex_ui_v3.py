@@ -28,8 +28,10 @@ from __future__ import annotations
 
 import copy
 import csv
+import hashlib
 import html
 import io
+import json
 import math
 import os
 import re
@@ -47,6 +49,7 @@ from src import gex_ui_v3_proven as _proven
 from src.gex_cboe import build_cboe_gex, cboe_results, cboe_snapshot, save_cboe_refresh
 from src.gex_github_bridge import publish_latest_gex, publish_latest_gex_cboe
 from src.gex_snapshot_cache import hydrate_gex_snapshots, persist_gex_snapshots, _save_server_snapshot, etrade_publication
+from src.gex_quality import ASSUMPTIONS, quality_error, review_quality
 
 
 # ==============================
@@ -179,6 +182,111 @@ def _gex_github_token() -> str:
     return secret or str(os.environ.get("GEX_GITHUB_TOKEN", "")).strip()
 
 
+_QUALITY_RESULT_FIELDS = (
+    "gexMethod", "spot", "netCurrent", "contractsUsed", "optionRowsReceived",
+    "maxDte", "allExpirations", "gammaFlip", "callWall", "putWall", "maxCallOi",
+    "maxPutOi", "topGex", "chainCoverage",
+)
+
+
+def _quality_attestation_digest(attestation: dict[str, Any]) -> str:
+    encoded = json.dumps(attestation, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _receipt_quality_error(publication: dict[str, Any], *, now: datetime | None = None) -> str:
+    """Validate provenance saved with these exact bytes, never newer cached data."""
+    payload = str(publication.get("payload") or "")
+    attestation = publication.get("qualityAttestation")
+    if type(publication.get("qualitySchemaVersion")) is not int or publication["qualitySchemaVersion"] != 1 or not isinstance(attestation, dict) or not attestation:
+        return "Saved TXT has no validated E*TRADE input-quality record. Refresh E*TRADE GEX."
+    if hashlib.sha256(payload.encode("utf-8")).hexdigest() != publication.get("payloadSha256"):
+        return "Saved TXT does not match its quality record. Refresh E*TRADE GEX."
+    try:
+        digest = _quality_attestation_digest(attestation)
+    except (TypeError, ValueError):
+        return "Saved TXT quality record is invalid. Refresh E*TRADE GEX."
+    if digest != publication.get("qualityAttestationSha256"):
+        return "Saved TXT provenance changed. Refresh E*TRADE GEX."
+    headers = _proven._pine_router_headers(payload[1:-1])
+    if len(headers) != len(set(headers)) or set(headers) != set(attestation):
+        return "Saved TXT ticker coverage does not match its quality record. Refresh E*TRADE GEX."
+    for ticker, result in attestation.items():
+        error = quality_error(result, now=now)
+        if error:
+            return f"{ticker}: {error}"
+        current = review_quality(result["dataQuality"], now=now)
+        if current["status"] != result["dataQuality"].get("status") or set(
+            str(value) for value in current.get("issues") or []
+        ) != set(str(value) for value in result["dataQuality"].get("issues") or []):
+            return f"{ticker}: source quality changed since this export. Refresh E*TRADE GEX."
+    return ""
+
+
+def _quality_json(value: Any) -> Any:
+    """Keep downloaded provenance valid JSON even for an invalid legacy snapshot."""
+    if isinstance(value, dict):
+        return {str(key): _quality_json(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_quality_json(item) for item in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value if value is None or isinstance(value, (str, int, float, bool)) else str(value)
+
+
+def _render_quality_assumptions(vault_key: str, state: dict[str, Any]) -> None:
+    with st.expander("E*TRADE GEX // ASSUMPTIONS & DATA QUALITY", expanded=False):
+        for assumption in ASSUMPTIONS:
+            st.caption(assumption)
+        st.caption("Current GEX uses broker gamma with no gamma or IV replacement. Gamma flip is unavailable without sourced model inputs. REPORTED, ASOF and UNVERIFIED describe source metadata; GitHub verification checks exported bytes.")
+        results = _core._results(vault_key)
+        rows = {}
+        for ticker in state.get("tickers", []):
+            result = results.get(ticker) or {}
+            rows[ticker] = {
+                "method": result.get("gexMethod"), "calculatedAt": result.get("updated"),
+                "qualityError": quality_error(result),
+                "dataQuality": review_quality(result.get("dataQuality") or {}),
+            }
+        st.download_button(
+            "DOWNLOAD E*TRADE QUALITY JSON",
+            json.dumps(_quality_json({
+                "schemaVersion": 1, "reportGeneratedAt": datetime.now().astimezone().isoformat(),
+                "assumptions": ASSUMPTIONS, "tickers": rows,
+            }), indent=2, allow_nan=False),
+            file_name="etrade_gex_quality.json", mime="application/json",
+            key=f"gexv3_quality_download_{vault_key}",
+        )
+
+
+def _render_selected_quality(ticker: str, result: dict[str, Any]) -> None:
+    if not _proven._base._is_etrade_result(result):
+        return
+    quality = review_quality(result.get("dataQuality") or {})
+    quote = quality.get("quote") or {}
+    with st.expander(f"{ticker} // BROKER INPUT QUALITY // {quality['status']}", expanded=False):
+        st.caption(
+            f"QUOTE RESPONSE AS OF {quote.get('asOf') or 'UNKNOWN'} // "
+            f"LAST TRADE AS OF {quote.get('lastTradeAsOf') or 'UNKNOWN'} // "
+            f"BROKER TYPE {quote.get('quoteType') or 'UNKNOWN'} // "
+            f"PRICE BASIS {quote.get('priceBasis') or 'UNKNOWN'}"
+        )
+        st.caption(
+            f"OBSERVED BY CALC {quote.get('observedAt') or 'UNKNOWN'} // "
+            f"CALCULATED {result.get('updated') or 'UNKNOWN'} // "
+            f"QUOTE AGE SECONDS {quote.get('ageSeconds')} // "
+            f"LAST TRADE AGE SECONDS {quote.get('lastTradeAgeSeconds')} // "
+            f"QUOTE/CHAIN SKEW SECONDS {quality.get('quoteChainSkewSeconds')}"
+        )
+        st.caption(str(quality.get("flipReason") or "Legacy snapshot: refresh to validate inputs; the cached flip is not verified."))
+        error = quality_error(result)
+        if error:
+            st.warning(error)
+        if quality.get("issues"):
+            st.warning("SOURCE METADATA WARNINGS // " + " | ".join(str(value) for value in quality["issues"]))
+        st.json(_quality_json(quality), expanded=False)
+
+
 def _etrade_export_busy(vault_key: str) -> bool:
     job = _proven._background_job(vault_key)
     return bool(job and (
@@ -236,6 +344,8 @@ def _publish_etrade_master_a6(
         if ticker
     ]
     publication = etrade_publication(vault_key)
+    checked_at = datetime.now().astimezone()
+    quality_reviews: dict[str, dict[str, Any]] = {}
     failures = {_core._normalize_ticker(ticker): error for ticker, error in (failures or {}).items()}
     # A single successful refresh cannot erase other tickers' failed batch reads.
     for ticker, error in (publication.get("failures") or {}).items():
@@ -247,7 +357,12 @@ def _publish_etrade_master_a6(
     for ticker in tickers:
         result = result_map.get(ticker)
         if _core._result_matches_gex_dte(state, ticker, result):
+            error = quality_error(result, now=checked_at)
+            if error:
+                failures.setdefault(ticker, error)
+                continue
             current_results[ticker] = result
+            quality_reviews[ticker] = review_quality(result["dataQuality"], now=checked_at)
         else:
             failures.setdefault(ticker, "Missing result or expiration coverage changed. Refresh this ticker.")
     result_map = current_results
@@ -266,15 +381,38 @@ def _publish_etrade_master_a6(
         result_map,
         tickers,
         failures,
+        quality_reviews=quality_reviews,
     ).strip()
     exported = datetime.now().astimezone().isoformat(timespec="microseconds")
     mode = state.get("gex_dte_mode", "CUSTOM")
     mode_label = _core.GEX_DTE_MODE_LABELS.get(mode, _core.GEX_DTE_MODE_LABELS["CUSTOM"])
-    parser_text = parser_text.replace("\n", f"\nE*TRADE Exported: {exported}\nGEX Mode: {mode_label}\n", 1)
+    quality_header = (
+        "GEX Source: E*TRADE broker gamma and BROKER_LAST spot; no gamma/IV substitution. Gamma flip UNAVAILABLE.\n"
+        "Data legend: REPORTED=metadata within app policy; ASOF=broker closing/before-open; UNVERIFIED=metadata not verified; Q@=quote response time; T@=last trade time.\n"
+        "GEX Assumptions: " + " | ".join(ASSUMPTIONS) + "\n"
+    )
+    parser_text = parser_text.replace("\n", f"\nE*TRADE Exported: {exported}\nGEX Mode: {mode_label}\n{quality_header}", 1)
     quoted = f'"{parser_text}"'
+    if len(quoted) > _proven._PINE_TEXT_LIMIT or len(quoted.encode("utf-8")) > _proven._PINE_TEXT_LIMIT:
+        publication.update(
+            status="ERROR", refresh_required=True,
+            error=f"E*TRADE TXT exceeds the {_proven._PINE_TEXT_LIMIT:,}-character/byte Pine limit. Reduce ticker coverage before exporting. The last published TXT was retained.",
+            completed_at=datetime.now().astimezone().isoformat(),
+        )
+        _save_server_snapshot(vault_key)
+        return False
+    attestation = {}
+    for ticker, result in result_map.items():
+        captured = {name: copy.deepcopy(result[name]) for name in _QUALITY_RESULT_FIELDS if name in result}
+        captured["dataQuality"] = quality_reviews[ticker]
+        attestation[ticker] = captured
     publication.clear()
     publication.update(payload=quoted, exported_at=exported, failures=failures,
-                       dte_scope=_core._gex_dte_scope(state), dte_mode=mode)
+                       dte_scope=_core._gex_dte_scope(state), dte_mode=mode,
+                       qualitySchemaVersion=1, qualityAttestation=attestation,
+                       payloadSha256=hashlib.sha256(quoted.encode("utf-8")).hexdigest(),
+                       qualityAttestationSha256=_quality_attestation_digest(attestation),
+                       qualityStatuses={ticker: report["status"] for ticker, report in quality_reviews.items()})
     try:
         path = _MASTER_A6_STATIC_PATH
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -291,6 +429,12 @@ def _publish_cached_etrade_payload(vault_key: str, state: dict[str, Any] | None 
     publication = etrade_publication(vault_key)
     quoted = str(publication.get("payload") or "")
     if not quoted or publication.get("refresh_required"):
+        return False
+    error = _receipt_quality_error(publication)
+    if error:
+        publication.update(status="ERROR", refresh_required=True, error=error,
+                           completed_at=datetime.now().astimezone().isoformat())
+        _save_server_snapshot(vault_key)
         return False
     if state is None:
         state = st.session_state.get("_gex_state")
@@ -331,11 +475,20 @@ def _render_etrade_publication_status(vault_key: str) -> None:
             or publication.get("dte_mode", "CUSTOM") != mode
         ):
             publication.update(status="STALE", error="GEX mode/DTE changed. Refresh E*TRADE GEX to publish the selected window.")
+    if publication.get("status") == "OK":
+        error = _receipt_quality_error(publication)
+        if error:
+            publication.update(status="STALE", error=error, refresh_required=True)
     status = publication.get("status")
     if status == "OK":
         failures = publication.get("failures") or {}
+        statuses = publication.get("qualityStatuses") or {}
+        reported = sum(value == "REPORTED" for value in statuses.values())
+        as_of = sum(value == "ASOF" for value in statuses.values())
+        unverified = sum(value == "UNVERIFIED" for value in statuses.values())
         st.caption(
-            f"E*TRADE TXT // GITHUB VERIFIED // EXPORTED {publication.get('exported_at', '')}"
+            f"E*TRADE TXT // GITHUB BYTES VERIFIED // REPORTED {reported} // ASOF {as_of} // UNVERIFIED {unverified}"
+            f" // EXPORTED {publication.get('exported_at', '')}"
             + (f" // {len(failures)} FAILED TICKER(S) — SEE REFRESH ERRORS" if failures else "")
         )
     elif status == "REFRESHING":
@@ -345,6 +498,7 @@ def _render_etrade_publication_status(vault_key: str) -> None:
             "E*TRADE GitHub TXT is not verified: "
             + str(publication.get("error") or "publication is pending or was interrupted")
         )
+        st.caption("LAST PUBLISHED TXT RETAINED // EXPORTED " + str(publication.get("exported_at") or "UNKNOWN IN THIS SESSION"))
         if publication.get("payload"):
             retry_col, download_col = st.columns(2)
             with retry_col:
@@ -392,6 +546,7 @@ def _render_master_publication_status(vault_key: str) -> None:
         _render_cboe_publication_status(vault_key)
     else:
         _render_etrade_publication_status(vault_key)
+        _render_quality_assumptions(vault_key, state)
     _render_gex_coverage(vault_key, state)
 
 
@@ -1979,13 +2134,19 @@ def render_gex(
             login_marker,
             overview_touch,
         )
-        return original_render_overview(
+        rendered_state = original_render_overview(
             overview_client,
             key,
             overview_touch,
             state,
             result_map,
         )
+        selected = _core._normalize_ticker(st.session_state.get("gexv3_refresh_overview_pick"))
+        if not selected and state.get("tickers"):
+            selected = state["tickers"][0]
+        if selected in result_map:
+            _render_selected_quality(selected, result_map[selected])
+        return rendered_state
 
     def refresh_symbol_with_txt_publish(
         refresh_client: Any,
