@@ -367,16 +367,52 @@ def _short_updated(value: Any) -> str:
 
 def _is_etrade_result(result: dict[str, Any]) -> bool:
     return (
-        result.get("gexMethod") == "ETRADE_FEED_GAMMA_V1"
+        result.get("gexMethod") in {"ETRADE_FEED_GAMMA_V1", "ETRADE_FEED_GAMMA_V2"}
         or str(result.get("sourceUrl") or "").startswith("E*TRADE API")
     )
 
 
+def _etrade_gamma_flip_value(result: dict[str, Any]) -> float | None:
+    """Expose only a valid flip from the current, explicitly available model."""
+    if result.get("gexMethod") != "ETRADE_FEED_GAMMA_V2" or (
+        result.get("dataQuality") or {}
+    ).get("flipStatus") != "AVAILABLE":
+        return None
+    value = result.get("gammaFlip")
+    if isinstance(value, bool):
+        return None
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def _gamma_flip_display(result: dict[str, Any]) -> tuple[str, str]:
+    """Keep model outcomes distinct from missing inputs and legacy snapshots."""
+    if not _is_etrade_result(result):
+        return _fmt_money(result.get("gammaFlip")), ""
+    if result.get("gexMethod") != "ETRADE_FEED_GAMMA_V2":
+        return "UNVERIFIED", "Legacy E*TRADE snapshot: refresh to calculate the current model."
+    quality = result.get("dataQuality") or {}
+    profile = quality.get("gammaProfile") or {}
+    reason = str(profile.get("reason") or quality.get("flipReason") or "")
+    flip = _etrade_gamma_flip_value(result)
+    if flip is not None:
+        detail = "Barchart public client model: BSM gamma, zero rate/dividend yield, dampening 25, DTE/365 (0DTE 1/262). Broker inputs can differ from Barchart's feed."
+        return _fmt_money(flip), detail + (" " + reason if reason else "")
+    if quality.get("flipStatus") == "NO_SIGN_CHANGE":
+        return "NO CROSSING", reason or "The modeled aggregate gamma profile has no sign change in its evaluated range."
+    if quality.get("flipStatus") == "AVAILABLE":
+        return "INPUT ERROR", "The model did not provide a finite positive gamma flip."
+    return "INPUT ERROR", reason or "Required gamma-profile model inputs are missing or invalid."
+
+
 def _reported_gamma_regime(result: dict[str, Any]) -> str | None:
-    """Classify modeled net exposure independently of an unavailable gamma flip."""
+    """Classify current net exposure independently of the modeled gamma flip."""
     if not _is_etrade_result(result):
         return None
-    if result.get("gexMethod") != "ETRADE_FEED_GAMMA_V1" or (
+    if result.get("gexMethod") != "ETRADE_FEED_GAMMA_V2" or (
         result.get("dataQuality") or {}
     ).get("currentGexUsable") is not True:
         return "UNVERIFIED"
@@ -390,7 +426,7 @@ def _reported_gamma_regime(result: dict[str, Any]) -> str | None:
 
 
 def _quality_label(result: dict[str, Any]) -> tuple[str, str]:
-    if result.get("gexMethod") != "ETRADE_FEED_GAMMA_V1":
+    if result.get("gexMethod") != "ETRADE_FEED_GAMMA_V2":
         return "UNVERIFIED // REFRESH", "Legacy E*TRADE snapshot: refresh to validate its inputs."
     quality = review_quality(result.get("dataQuality") or {})
     quote = quality.get("quote") or {}
@@ -409,7 +445,7 @@ def _range_status(result: dict[str, Any]) -> tuple[str, str]:
     regime = _reported_gamma_regime(result)
     if regime is not None:
         return (
-            regime if regime == "UNVERIFIED" else "MODELED NET GEX " + regime,
+            regime if regime == "UNVERIFIED" else "NET GEX " + regime,
             {"POSITIVE": "green", "NEGATIVE": "red"}.get(regime, "orange"),
         )
     try:
@@ -452,16 +488,15 @@ def _overview_html(state: dict[str, Any], result_map: dict[str, Any]) -> str:
                 f'<br><small title="{html.escape(quality_detail, quote=True)}">'
                 f"{html.escape(quality_label)}</small>"
             )
-        flip = result.get("gammaFlip")
-        if _is_etrade_result(result) and (result.get("dataQuality") or {}).get("flipStatus") != "AVAILABLE":
-            flip = None
+        flip_text, flip_detail = _gamma_flip_display(result)
+        flip_title = f' title="{html.escape(flip_detail, quote=True)}"' if flip_detail else ""
         body.append(
             "<tr>"
             f'<td class="sym">{html.escape(ticker)}</td>'
             f"<td>{'ALL' if result.get('allExpirations') else int(result['maxDte'])}</td>"
             f"<td>{_fmt_money(result['spot'])}</td>"
             f'<td class="red">{_fmt_money(result["putWall"]["strike"])}</td>'
-            f'<td class="orange">{_fmt_money(flip)}</td>'
+            f'<td class="orange"{flip_title}>{html.escape(flip_text)}</td>'
             f'<td class="green">{_fmt_money(result["callWall"]["strike"])}</td>'
             f'<td class="{tone}">{status}</td>'
             f"<td>{updated}</td>"
@@ -540,10 +575,8 @@ def _packed_gamma_lines(result: dict[str, Any]) -> list[str]:
     """Build packed rows with the exact Apps Script order/number formatting."""
     rows = [f"SPOT,{_bridge_num(result.get('spot'))},0"]
     gamma_flip = result.get("gammaFlip")
-    if result.get("gexMethod") == "ETRADE_FEED_GAMMA_V1" and (
-        result.get("dataQuality") or {}
-    ).get("flipStatus") != "AVAILABLE":
-        gamma_flip = None
+    if _is_etrade_result(result):
+        gamma_flip = _etrade_gamma_flip_value(result)
     if gamma_flip:
         rows.append(f"GFLIP,{_bridge_num(gamma_flip)},0")
 
@@ -598,12 +631,17 @@ def _google_sheets_summary_text(
         lines.append(
             f"CBOE Snapshot Option Rows: {int(result.get('snapshotOptionCount') or 0)}"
         )
-    if result.get("gexMethod") == "ETRADE_FEED_GAMMA_V1":
+    if result.get("gexMethod") == "ETRADE_FEED_GAMMA_V2":
         quality = quality_review if quality_review is not None else review_quality(result.get("dataQuality") or {})
         quote = quality.get("quote") or {}
+        flip_status = quality.get("flipStatus")
+        flip_label = "BARCHART MODEL" if _etrade_gamma_flip_value(result) is not None else (
+            "NO_SIGN_CHANGE" if flip_status == "NO_SIGN_CHANGE" else "INPUTS_MISSING"
+        )
         lines.extend([
             f"Data: {quality.get('status', 'UNVERIFIED')}/{quote.get('quoteType') or 'UNKNOWN'} "
             f"Q@{quote.get('asOf') or 'UNKNOWN'} T@{quote.get('lastTradeAsOf') or 'UNKNOWN'}",
+            f"Flip: {flip_label}",
             "", packed,
         ])
     else:
@@ -684,13 +722,15 @@ def _render_overview(
                 st.error(f"{selected} REFRESH FAILED // {exc}")
 
         coverage = result_map.get(selected) or {}
-        if coverage.get("gexMethod") == "ETRADE_FEED_GAMMA_V1":
+        if coverage.get("gexMethod") == "ETRADE_FEED_GAMMA_V2":
+            flip_text, _ = _gamma_flip_display(coverage)
+            flip_label = "GF BC MODEL " if _etrade_gamma_flip_value(coverage) is not None else "GF "
             st.caption(
                 f"{selected} // BROKER GAMMA // "
                 f"{int(coverage['contractsUsed']):,} CONTRACTS // "
                 f"{len(coverage['chainCoverage'])} EXPIRATIONS // "
                 f"CALL OI {coverage['callOpenInterest']:,.0f} // "
-                f"PUT OI {coverage['putOpenInterest']:,.0f} // GAMMA FLIP UNAVAILABLE"
+                f"PUT OI {coverage['putOpenInterest']:,.0f} // {flip_label}{flip_text}"
             )
         elif _is_etrade_result(coverage):
             st.caption(f"{selected} // LEGACY E*TRADE SNAPSHOT // UNVERIFIED // REFRESH REQUIRED")
@@ -752,7 +792,11 @@ def _render_analytics(
     r1, r2, r3 = st.columns(3, gap="small")
     r1.metric("SPOT", _fmt_money(result["spot"]))
     r2.metric("PUT WALL", _fmt_money(result["putWall"]["strike"]))
-    r3.metric("GAMMA FLIP", _fmt_money(result.get("gammaFlip")))
+    if _is_etrade_result(result):
+        flip_text, flip_detail = _gamma_flip_display(result)
+        r3.metric("GAMMA FLIP", flip_text, help=flip_detail)
+    else:
+        r3.metric("GAMMA FLIP", _fmt_money(result.get("gammaFlip")))
 
     r4, r5, r6 = st.columns(3, gap="small")
     r4.metric("CALL WALL", _fmt_money(result["callWall"]["strike"]))

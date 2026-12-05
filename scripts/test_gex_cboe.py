@@ -26,6 +26,7 @@ from src import gex_snapshot_cache as memory
 from src import gex_workspace_v2 as workspace
 from src import gex_quality
 from tests.test_gex_quality import GexQualityTests  # Keep the existing GEX CI entrypoint complete.
+from tests.test_gex_gamma_profile import GexGammaProfileTests
 
 
 def occ(symbol: str, expiry, cp: str, strike: float) -> str:
@@ -57,9 +58,15 @@ def with_etrade_quality(result, *, greeks_current=True):
         "OptionPair": pairs, "quoteType": "REALTIME", "timeStamp": epoch,
         "SelectedED": {"year": expiry.year, "month": expiry.month, "day": expiry.day},
     }}, symbol=symbol, expiration=expiration, dte=30, now=now)
-    result.update(gexMethod="ETRADE_FEED_GAMMA_V1", gammaFlip=None,
+    result.update(gexMethod="ETRADE_FEED_GAMMA_V2", gammaFlip=None,
                   optionRowsReceived=report["optionRowsReceived"], chainCoverage=[copy.deepcopy(report)],
                   dataQuality=gex_quality.make_quality(quote, [report], contracts, now=now))
+    result["dataQuality"]["wallSelection"] = {
+        "callWall": "MAX_CALL_GEX", "putWall": "MIN_PUT_GEX", "tieBreak": "LOWEST_STRIKE",
+        "candidateScope": "CALL_AT_OR_ABOVE_SPOT_PUT_AT_OR_BELOW_SPOT",
+        "callScope": "AT_OR_ABOVE_SPOT", "putScope": "AT_OR_BELOW_SPOT",
+        "callWallTies": 1, "putWallTies": 1,
+    }
     return result
 
 
@@ -1195,7 +1202,7 @@ class EtradePublicationTests(unittest.TestCase):
         self.assertIn("REPORTED // REALTIME", markup)
         self.assertIn("Broker quote as of", markup)
         self.assertIn("BROKER_LAST", markup)
-        self.assertIn("MODELED NET GEX POSITIVE", markup)
+        self.assertIn("NET GEX POSITIVE", markup)
         self.assertNotIn("NEUTRAL GAMMA", markup)
         legacy = copy.deepcopy(self.result)
         legacy.pop("dataQuality")
@@ -1228,6 +1235,35 @@ class EtradePublicationTests(unittest.TestCase):
         receipt = memory.etrade_publication(self.key)
         self.assertEqual(receipt["qualitySchemaVersion"], 1)
         self.assertEqual(set(receipt["qualityAttestation"]), set(tickers))
+
+    def test_real_profile_crossing_reaches_raw_txt_and_bound_publication_provenance(self):
+        fixture = EtradeGexParityTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        client, _ = fixture._fixture([30], [80, 100, 120])
+        expiry = fixture.today + timedelta(days=30)
+        pairs = client.chains[(expiry.year, expiry.month, expiry.day)]["OptionChainResponse"]["OptionPair"]
+        for pair in pairs:
+            strike = pair["Call"]["strikePrice"]
+            pair["Call"]["openInterest"] = 100 if strike == 80 else 0
+            pair["Put"]["openInterest"] = 100 if strike == 120 else 0
+        result = fixture._build(client)
+        profile = result["dataQuality"]["gammaProfile"]
+        self.assertEqual(profile["status"], "AVAILABLE")
+        self.assertEqual(profile["model"], "BARCHART_PUBLIC_CLIENT_PROFILE_V1")
+        self.assertGreater(result["gammaFlip"], 80)
+        self.assertLess(result["gammaFlip"], 120)
+        self.assertEqual(result["gammaFlip"], profile["gammaFlip"])
+        self.assertAlmostEqual(result["netCurrent"], -4000.0)
+        core._results(self.key)["SPY"] = result
+        with patch.object(ui.st, "session_state", {}):
+            self.assertTrue(ui._publish_current_etrade_master_a6(self.key, self.state))
+        payload = self.publish.call_args.args[1]
+        self.assertIn(f"GFLIP,{base._bridge_num(result['gammaFlip'])},0", payload)
+        self.assertEqual(payload, self.path.read_text())
+        captured = memory.etrade_publication(self.key)["qualityAttestation"]["SPY"]
+        self.assertEqual(captured["gammaFlip"], result["gammaFlip"])
+        self.assertEqual(captured["dataQuality"]["gammaProfile"]["status"], "AVAILABLE")
 
     def test_oversized_character_or_utf8_export_preserves_previous_public_file(self):
         for text in ("x" * 41_000, "é" * 21_000):
@@ -1519,7 +1555,7 @@ class EtradeGexParityTests(unittest.TestCase):
                 pair = {}
                 for cp, side in (("C", "Call"), ("P", "Put")):
                     oi = (index + 2) * (3 if cp == "C" else 2)
-                    iv = None if index % 4 == 0 else (0.30 if index % 4 == 1 else 0.22)
+                    iv = 0.30 if index % 4 == 1 else 0.22
                     gamma = 0.01 if cp == "C" else 0.014
                     row = {"option": occ("SPY", expiry, cp, strike),
                            "open_interest": oi, "iv": iv, "gamma": gamma}
@@ -1553,7 +1589,7 @@ class EtradeGexParityTests(unittest.TestCase):
         self.assertEqual(result["optionRowsReceived"], 750)
         self.assertEqual(result["callOpenInterest"], sum((index + 2) * 3 for index in range(125)) * 3)
         self.assertEqual(result["putOpenInterest"], sum((index + 2) * 2 for index in range(125)) * 3)
-        self.assertEqual(result["gexMethod"], "ETRADE_FEED_GAMMA_V1")
+        self.assertEqual(result["gexMethod"], "ETRADE_FEED_GAMMA_V2")
         self.assertIsNone(result["gammaFlip"])
         self.assertEqual(result["dataQuality"]["gammaFallbackContracts"], 0)
         self.assertEqual(result["dataQuality"]["ivDefaultContracts"], 0)
@@ -1609,7 +1645,7 @@ class EtradeGexParityTests(unittest.TestCase):
                 self.assertIs(results["SPY"], previous)
                 self.assertEqual(results["SPY"]["updated"], "previous-success")
 
-    def test_identical_complete_inputs_match_current_cboe_gex_without_inventing_a_flip(self):
+    def test_identical_complete_inputs_match_cboe_current_gex_while_wall_methods_are_separate(self):
         for mode in ("NET_GEX", "COMPONENT_GEX"):
             with self.subTest(mode=mode):
                 client, payload = self._fixture([-1, 0, 7, 30, 46], [70, 85, 95, 100, 110, 130, 160])
@@ -1617,14 +1653,15 @@ class EtradeGexParityTests(unittest.TestCase):
                     cboe = gex_cboe.build_cboe_gex("SPY", 45, "America/New_York", mode)
                 etrade = self._build(client, mode=mode)
                 for field in ("contractsUsed", "expiriesUsed", "rawRows", "netCurrent",
-                              "callWall", "putWall", "maxCallOi", "maxPutOi", "topGex"):
+                              "maxCallOi", "maxPutOi", "topGex"):
                     self.assertEqual(etrade[field], cboe[field], field)
                 self.assertIsNone(etrade["gammaFlip"])
                 self.assertNotIn("GFLIP,", etrade["packed"])
-                self.assertEqual(etrade["packed"].splitlines(), [
-                    line for line in cboe["packed"].splitlines() if not line.startswith("GFLIP,")
-                ])
-                self.assertEqual(etrade["dataQuality"]["flipStatus"], "UNAVAILABLE")
+                comparable = lambda result: [line for line in result["packed"].splitlines()
+                                             if not line.startswith(("GFLIP,", "CALLWALL,", "PUTWALL,"))]
+                self.assertEqual(comparable(etrade), comparable(cboe))
+                self.assertEqual(etrade["dataQuality"]["gammaProfile"]["status"], "NO_SIGN_CHANGE")
+                self.assertEqual(etrade["dataQuality"]["gammaProfile"]["model"], "BARCHART_PUBLIC_CLIENT_PROFILE_V1")
                 self.assertIn("E*TRADE", etrade["sourceUrl"])
                 self.assertEqual(cboe["sourceUrl"], "fixture://cboe")
 
@@ -1642,11 +1679,56 @@ class EtradeGexParityTests(unittest.TestCase):
         self.assertGreater(result["callWall"]["value"], 0)
         self.assertLess(result["putWall"]["value"], 0)
         self.assertEqual(result["dataQuality"]["wallSelection"], {
-            "callWall": "MAX_CALL_OI", "putWall": "MIN_NET_GEX", "tieBreak": "LOWEST_STRIKE",
+            "callWall": "MAX_CALL_GEX", "putWall": "MIN_PUT_GEX", "tieBreak": "LOWEST_STRIKE",
+            "candidateScope": "CALL_AT_OR_ABOVE_SPOT_PUT_AT_OR_BELOW_SPOT",
+            "callScope": "ALL_SIDE_FALLBACK", "putScope": "AT_OR_BELOW_SPOT",
             "callWallTies": 1, "putWallTies": 1,
         })
         self.assertIn("CALLWALL,30,", result["packed"])
         self.assertIn("PUTWALL,31,", result["packed"])
+
+    def test_component_gex_walls_use_spot_side_candidates_while_max_oi_stays_separate(self):
+        specifications = {
+            80: ((100_000, 1.0), (100, .1)),
+            90: ((50_000, .5), (50, .4)),
+            100: ((100, .2), (1000, .01)),
+            110: ((1000, .01), (100_000, 1.0)),
+            120: ((500, .08), (0, 0.0)),
+        }
+        for mode in ("NET_GEX", "COMPONENT_GEX"):
+            with self.subTest(legacy_wall_value_setting=mode):
+                client, _ = self._fixture([30], list(specifications))
+                expiry = self.today + timedelta(days=30)
+                pairs = client.chains[(expiry.year, expiry.month, expiry.day)]["OptionChainResponse"]["OptionPair"]
+                for pair in pairs:
+                    call, put = specifications[pair["Call"]["strikePrice"]]
+                    for side, (oi, gamma) in (("Call", call), ("Put", put)):
+                        pair[side]["openInterest"] = oi
+                        pair[side]["OptionGreeks"]["gamma"] = gamma
+                result = self._build(client, mode=mode)
+                self.assertEqual(result["callWall"], {"strike": 120.0, "value": 400_000.0})
+                put_annotation = -200_000.0 if mode == "COMPONENT_GEX" else 249_800_000.0
+                self.assertEqual(result["putWall"], {"strike": 90.0, "value": put_annotation})
+                self.assertEqual(result["maxCallOi"]["strike"], 80.0)
+                self.assertEqual(result["maxPutOi"]["strike"], 110.0)
+                selected_put = next(row for row in result["rawRows"] if row["strike"] == 90)
+                self.assertGreater(selected_put["net_gex"], 0)
+                metadata = result["dataQuality"]["wallSelection"]
+                self.assertEqual(metadata["callScope"], "AT_OR_ABOVE_SPOT")
+                self.assertEqual(metadata["putScope"], "AT_OR_BELOW_SPOT")
+                self.assertEqual(metadata["callWallTies"], 1)
+                self.assertEqual(metadata["putWallTies"], 1)
+
+    def test_component_gex_wall_ties_choose_lowest_eligible_strike(self):
+        client, _ = self._fixture([30], [100, 110])
+        expiry = self.today + timedelta(days=30)
+        pairs = client.chains[(expiry.year, expiry.month, expiry.day)]["OptionChainResponse"]["OptionPair"]
+        for pair in pairs:
+            pair["Call"]["openInterest"] = 10
+            pair["Call"]["OptionGreeks"]["gamma"] = .02
+        result = self._build(client)
+        self.assertEqual(result["callWall"]["strike"], 100.0)
+        self.assertEqual(result["dataQuality"]["wallSelection"]["callWallTies"], 2)
 
     def test_missing_broker_gamma_fails_without_replacing_previous_result_or_using_model(self):
         client, _ = self._fixture([30], [95, 100, 105])
@@ -1685,6 +1767,7 @@ class EtradeGexParityTests(unittest.TestCase):
         self.assertNotIn("GFLIP,", result["packed"])
         self.assertEqual(result["dataQuality"]["gammaFallbackContracts"], 0)
         self.assertEqual(result["dataQuality"]["ivDefaultContracts"], 0)
+        self.assertEqual(result["dataQuality"]["gammaProfile"]["status"], "INPUTS_MISSING")
 
     def test_etrade_iv_is_decimal_including_values_above_five(self):
         self.assertEqual(core._normalize_observed_iv(6.0), 6.0)
@@ -1696,6 +1779,30 @@ class EtradeGexParityTests(unittest.TestCase):
         result = self._build(client)
         self.assertEqual(result["representativeIv"], 6.0)
         self.assertIsNone(result["gammaFlip"])
+
+    def test_profile_iv_override_uses_zero_oi_atm_mean_without_mutating_feed_gex_inputs(self):
+        client, _ = self._fixture([30], [90, 100, 110])
+        expiry = self.today + timedelta(days=30)
+        pairs = client.chains[(expiry.year, expiry.month, expiry.day)]["OptionChainResponse"]["OptionPair"]
+        for pair in pairs:
+            strike = pair["Call"]["strikePrice"]
+            for side, iv in (("Call", .2 if strike == 100 else .7), ("Put", .4 if strike == 100 else .8)):
+                pair[side]["OptionGreeks"]["iv"] = iv
+                if strike == 100:
+                    pair[side]["openInterest"] = 0
+                    pair[side]["OptionGreeks"].pop("gamma")
+        original = copy.deepcopy(client.chains)
+        with patch.object(core._gamma_profile, "build_profile", wraps=core._gamma_profile.build_profile) as model:
+            result = self._build(client)
+        supplied = model.call_args.args[0]
+        self.assertEqual([contract["iv"] for contract in supplied], [.7, .8, .7, .8])
+        self.assertTrue(all(abs(contract["profile_iv"] - .3) < 1e-15 for contract in supplied))
+        self.assertEqual([contract["gamma_now"] for contract in supplied], [.01, .014, .01, .014])
+        self.assertEqual(model.call_args.kwargs["strike_grid"], [90, 100, 110])
+        self.assertAlmostEqual(result["netCurrent"], 120.0)
+        self.assertEqual(result["contractsUsed"], 4)
+        self.assertEqual(result["dataQuality"]["zeroOpenInterestContracts"], 2)
+        self.assertEqual(client.chains, original)
 
     def test_strict_gamma_regime_uses_actual_net_exposure_without_a_flip(self):
         client, _ = self._fixture([30], [95, 100, 105])

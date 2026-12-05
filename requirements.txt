@@ -62,3 +62,4 @@ webauthn>=2.2,<3
 # clean rebuild marker: 2026-12-04 etrade-gex-horizon-modes
 # clean rebuild marker: 2026-12-04 etrade-gex-visible-coverage-expiry-recovery
 # clean rebuild marker: 2026-12-04 etrade-gex-reported-input-quality
+# clean rebuild marker: 2026-12-05 etrade-barchart-client-gamma-model
