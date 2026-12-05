@@ -66,3 +66,4 @@ webauthn>=2.2,<3
 # clean rebuild marker: 2026-12-05 etrade-verified-commit-raw-txt
 # clean rebuild marker: 2026-12-05 etrade-compact-four-header-txt
 # clean rebuild marker: 2026-12-05 etrade-used-token-recovery-12h-txt-time
+# clean rebuild marker: 2026-12-05 etrade-txt-completion-poll-handoff
