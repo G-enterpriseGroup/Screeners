@@ -412,13 +412,20 @@ def _publish_etrade_master_a6(
         captured = {name: copy.deepcopy(result[name]) for name in _QUALITY_RESULT_FIELDS if name in result}
         captured["dataQuality"] = quality_reviews[ticker]
         attestation[ticker] = captured
-    publication.clear()
-    publication.update(payload=quoted, txtFormat=_ETRADE_TXT_FORMAT, exported_at=exported, failures=failures,
-                       dte_scope=_core._gex_dte_scope(state), dte_mode=mode,
-                       qualitySchemaVersion=1, qualityAttestation=attestation,
-                       payloadSha256=hashlib.sha256(quoted.encode("utf-8")).hexdigest(),
-                       qualityAttestationSha256=_quality_attestation_digest(attestation),
-                       qualityStatuses={ticker: report["status"] for ticker, report in quality_reviews.items()})
+    prepared_publication = dict(
+        status="PENDING", attempted_at=exported,
+        payload=quoted, txtFormat=_ETRADE_TXT_FORMAT, exported_at=exported, failures=failures,
+        dte_scope=_core._gex_dte_scope(state), dte_mode=mode,
+        qualitySchemaVersion=1, qualityAttestation=attestation,
+        payloadSha256=hashlib.sha256(quoted.encode("utf-8")).hexdigest(),
+        qualityAttestationSha256=_quality_attestation_digest(attestation),
+        qualityStatuses={ticker: report["status"] for ticker, report in quality_reviews.items()},
+    )
+    # Keep completion polling attached while the receipt is replaced and validated.
+    publication.update(prepared_publication)
+    for name in tuple(publication):
+        if name not in prepared_publication:
+            publication.pop(name, None)
     try:
         path = _MASTER_A6_STATIC_PATH
         path.parent.mkdir(parents=True, exist_ok=True)

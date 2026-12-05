@@ -1650,6 +1650,97 @@ st.session_state["observed_master_source"] = state
                     ui._render_background_status_live(self.key)
                     poll.assert_not_called()
 
+    def test_receipt_handoff_keeps_polling_through_digest_preflight_and_upload(self):
+        job = {"status": "DONE", "completed": 1, "total": 1, "updated": 1, "failures": {}}
+        receipt = memory.etrade_publication(self.key)
+        obsolete = {"refresh_required": True, "failed_result_updates": {"SPY": "old"},
+                    "error": "old", "completed_at": "old", "commit": "b" * 40,
+                    "commitPayloadSha256": "old", "obsolete_field": True}
+        receipt.update(status="REFRESHING", **obsolete)
+        entered = [threading.Event(), threading.Event()]
+        released = [threading.Event(), threading.Event()]
+        uploading, finish_upload = threading.Event(), threading.Event()
+        original_digest = ui._quality_attestation_digest
+        digest_calls, outcome = [], []
+
+        def blocked_digest(attestation):
+            index = len(digest_calls)
+            digest_calls.append(index)
+            if index < 2:
+                entered[index].set()
+                if not released[index].wait(5):
+                    raise RuntimeError("Receipt handoff test timed out")
+            return original_digest(attestation)
+
+        def blocked_upload(token, payload):
+            uploading.set()
+            if not finish_upload.wait(5):
+                raise RuntimeError("Publication test timed out")
+            return self.commit
+
+        def publish():
+            try:
+                outcome.append(ui._publish_etrade_master_a6(self.key, self.state, {"SPY": self.result}))
+            except BaseException as exc:
+                outcome.append(exc)
+
+        self.publish.side_effect = blocked_upload
+        fragment = ui._render_live_background_status_fragment.__wrapped__
+        with (patch.object(ui, "_quality_attestation_digest", side_effect=blocked_digest),
+              patch.object(ui.st, "session_state", {}),
+              patch.object(ui._proven, "_background_job", return_value=job),
+              patch.object(ui, "_render_live_background_status_fragment") as poll,
+              patch.object(ui, "_ORIGINAL_RENDER_BACKGROUND_STATUS"),
+              patch.object(ui.st, "progress"),
+              patch.object(ui.st, "rerun") as rerun,
+              patch.object(ui.st, "selectbox", return_value=self.state["gex_dte_mode"]) as preset):
+            thread = threading.Thread(target=publish)
+            thread.start()
+            try:
+                self.assertTrue(entered[0].wait(5), "Preparation digest was not reached")
+                self.assertEqual(receipt["status"], "REFRESHING")
+                ui._render_background_status_live(self.key)
+                fragment(self.key)
+                ui._render_gex_coverage(self.key, self.state)
+                self.assertTrue(preset.call_args.kwargs["disabled"])
+                rerun.assert_not_called()
+                released[0].set()
+
+                self.assertTrue(entered[1].wait(5), "Validation digest was not reached")
+                self.assertEqual(receipt["status"], "PENDING")
+                self.assertTrue(receipt["payload"])
+                self.assertFalse(set(obsolete) & set(receipt))
+                ui._render_background_status_live(self.key)
+                fragment(self.key)
+                self.assertTrue(ui._etrade_export_busy(self.key))
+                self.assertEqual(rerun.call_count, 1)
+                released[1].set()
+
+                self.assertTrue(uploading.wait(5), "Upload was not reached")
+                self.assertEqual(receipt["status"], "PENDING")
+                ui._render_background_status_live(self.key)
+                fragment(self.key)
+                self.assertEqual(poll.call_count, 3)
+                self.assertEqual(rerun.call_count, 1)
+                finish_upload.set()
+                thread.join(5)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(outcome, [True])
+                self.assertEqual(receipt["status"], "OK")
+                fragment(self.key)
+                self.assertEqual(rerun.call_count, 2)
+                ui._render_background_status_live(self.key)
+                self.assertEqual(poll.call_count, 3)
+                self.assertNotIn(ui._GEX_LIVE_STATUS_SESSION_KEY, ui.st.session_state)
+                ui._render_gex_coverage(self.key, self.state)
+                self.assertFalse(preset.call_args.kwargs["disabled"])
+                self.assertFalse(ui._etrade_export_busy(self.key))
+            finally:
+                for event in released:
+                    event.set()
+                finish_upload.set()
+                thread.join(5)
+
     def test_ticker_add_uses_selected_source_and_rebuilds_missing_saved_tickers_once(self):
         for existing, expected in (({"SPY": self.result}, ["QQQ"]), ({}, ["SPY", "QQQ"])):
             current = copy.deepcopy(existing)
