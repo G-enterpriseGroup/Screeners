@@ -187,6 +187,7 @@ _QUALITY_RESULT_FIELDS = (
     "maxDte", "allExpirations", "gammaFlip", "callWall", "putWall", "maxCallOi",
     "maxPutOi", "topGex", "chainCoverage",
 )
+_ETRADE_TXT_FORMAT = "ETRADE_COMPACT_V1"
 
 
 def _quality_attestation_digest(attestation: dict[str, Any]) -> str:
@@ -196,6 +197,8 @@ def _quality_attestation_digest(attestation: dict[str, Any]) -> str:
 
 def _receipt_quality_error(publication: dict[str, Any], *, now: datetime | None = None) -> str:
     """Validate provenance saved with these exact bytes, never newer cached data."""
+    if publication.get("txtFormat") != _ETRADE_TXT_FORMAT:
+        return "Saved TXT uses an older export format. Refresh E*TRADE GEX to publish compact TXT."
     payload = str(publication.get("payload") or "")
     attestation = publication.get("qualityAttestation")
     if type(publication.get("qualitySchemaVersion")) is not int or publication["qualitySchemaVersion"] != 1 or not isinstance(attestation, dict) or not attestation:
@@ -392,13 +395,6 @@ def _publish_etrade_master_a6(
     ).strip()
     exported = datetime.now().astimezone().isoformat(timespec="microseconds")
     mode = state.get("gex_dte_mode", "CUSTOM")
-    mode_label = _core.GEX_DTE_MODE_LABELS.get(mode, _core.GEX_DTE_MODE_LABELS["CUSTOM"])
-    quality_header = (
-        "GEX Source: E*TRADE broker gamma and BROKER_LAST spot; current GEX has no gamma/IV substitution. Flip: Barchart public-client model using disclosed E*TRADE ATM-IV/calendar-DTE inputs.\n"
-        "Data legend: REPORTED=metadata within app policy; ASOF=broker closing/before-open; UNVERIFIED=metadata not verified; Q@=quote response time; T@=last trade time.\n"
-        "GEX Assumptions: " + " | ".join(ASSUMPTIONS) + "\n"
-    )
-    parser_text = parser_text.replace("\n", f"\nE*TRADE Exported: {exported}\nGEX Mode: {mode_label}\n{quality_header}", 1)
     quoted = f'"{parser_text}"'
     if len(quoted) > _proven._PINE_TEXT_LIMIT or len(quoted.encode("utf-8")) > _proven._PINE_TEXT_LIMIT:
         publication.update(
@@ -414,7 +410,7 @@ def _publish_etrade_master_a6(
         captured["dataQuality"] = quality_reviews[ticker]
         attestation[ticker] = captured
     publication.clear()
-    publication.update(payload=quoted, exported_at=exported, failures=failures,
+    publication.update(payload=quoted, txtFormat=_ETRADE_TXT_FORMAT, exported_at=exported, failures=failures,
                        dte_scope=_core._gex_dte_scope(state), dte_mode=mode,
                        qualitySchemaVersion=1, qualityAttestation=attestation,
                        payloadSha256=hashlib.sha256(quoted.encode("utf-8")).hexdigest(),
@@ -626,6 +622,7 @@ def _etrade_raw_txt_url(vault_key: str) -> str:
     payload = publication.get("payload")
     if (
         publication.get("status") != "OK"
+        or publication.get("txtFormat") != _ETRADE_TXT_FORMAT
         or not isinstance(commit, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", commit)
         or not isinstance(payload, str) or not payload
     ):
@@ -1833,6 +1830,14 @@ def _render_tradingview_pine_compatible(
             '`Source URL`, the Pine-input label, and gamma rows. `SPOT` is omitted '
             'because TradingView supplies the live chart price. One opening and '
             'one closing `"` wrap the entire payload.**'
+        )
+    elif is_master and source_key == "ETRADE" and all(
+        result.get("gexMethod") == "ETRADE_FEED_GAMMA_V2" for result in active_results.values()
+    ):
+        st.markdown(
+            '**COPY FOR TRADINGVIEW // E*TRADE. Each ticker keeps `Ticker`, '
+            '`DTE Used`, `Contracts Used`, `Net Current GEX`, then the packed '
+            'gamma rows. One opening and one closing `"` wrap the entire payload.**'
         )
     elif is_master:
         st.markdown(

@@ -612,6 +612,14 @@ def _google_sheets_summary_text(
     without changing any GEX calculation values.
     """
     packed = "\n".join(_packed_gamma_lines(result))
+    if result.get("gexMethod") == "ETRADE_FEED_GAMMA_V2":
+        return "\n".join([
+            f"Ticker: {str(result.get('symbol') or '').strip().upper()}",
+            f"DTE Used: {int(result.get('maxDte') or 0)}",
+            f"Contracts Used: {int(result.get('contractsUsed') or 0)}",
+            f"Net Current GEX: {float(result.get('netCurrent') or 0.0):,.2f}",
+            "", packed,
+        ]) + "\n"
     lines = [
         f"Ticker: {str(result.get('symbol') or '').strip().upper()}",
         f"Mode: {str(result.get('mode') or 'BARCHART_STYLE')}",
@@ -631,28 +639,14 @@ def _google_sheets_summary_text(
         lines.append(
             f"CBOE Snapshot Option Rows: {int(result.get('snapshotOptionCount') or 0)}"
         )
-    if result.get("gexMethod") == "ETRADE_FEED_GAMMA_V2":
-        quality = quality_review if quality_review is not None else review_quality(result.get("dataQuality") or {})
-        quote = quality.get("quote") or {}
-        flip_status = quality.get("flipStatus")
-        flip_label = "BARCHART MODEL" if _etrade_gamma_flip_value(result) is not None else (
-            "NO_SIGN_CHANGE" if flip_status == "NO_SIGN_CHANGE" else "INPUTS_MISSING"
-        )
-        lines.extend([
-            f"Data: {quality.get('status', 'UNVERIFIED')}/{quote.get('quoteType') or 'UNKNOWN'} "
-            f"Q@{quote.get('asOf') or 'UNKNOWN'} T@{quote.get('lastTradeAsOf') or 'UNKNOWN'}",
-            f"Flip: {flip_label}",
-            "", packed,
-        ])
-    else:
-        lines.extend(
-            [
-                "",
-                "PASTE EVERYTHING BELOW INTO PINE INPUT: Packed Gamma Levels",
-                "------------------------------------------------------------",
-                packed,
-            ]
-        )
+    lines.extend(
+        [
+            "",
+            "PASTE EVERYTHING BELOW INTO PINE INPUT: Packed Gamma Levels",
+            "------------------------------------------------------------",
+            packed,
+        ]
+    )
     # Apps Script summaryText deliberately ends with a newline.
     return "\n".join(lines) + "\n"
 
