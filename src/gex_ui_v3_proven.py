@@ -551,8 +551,9 @@ def _range_visual(result: dict[str, Any]) -> str:
         gamma_flip = 0.0
         has_flip = False
     etrade = _base._is_etrade_result(result)
-    if etrade and (result.get("dataQuality") or {}).get("flipStatus") != "AVAILABLE":
-        has_flip = False
+    if etrade:
+        gamma_flip = _base._etrade_gamma_flip_value(result) or 0.0
+        has_flip = gamma_flip > 0
 
     points = [put_wall, spot, call_wall]
     if has_flip:
@@ -575,7 +576,11 @@ def _range_visual(result: dict[str, Any]) -> str:
         )
 
     regime, tone = _gamma_regime(result)
-    flip_text = f"${gamma_flip:,.2f}" if has_flip else "UNAVAILABLE" if etrade else "—"
+    flip_text = f"${gamma_flip:,.2f}" if has_flip else "—"
+    flip_detail = ""
+    if etrade:
+        flip_text, flip_detail = _base._gamma_flip_display(result)
+    flip_title = f' title="{html.escape(flip_detail, quote=True)}"' if flip_detail else ""
     distance_text = "—"
     zone = ""
     flip_dot = ""
@@ -590,7 +595,7 @@ def _range_visual(result: dict[str, Any]) -> str:
             f'<span class="gexv3-range-zone {tone}" '
             f'style="left:{zone_left:.2f}%;width:{zone_width:.2f}%"></span>'
         )
-        flip_dot = dot("flip", "GAMMA FLIP", gamma_flip)
+        flip_dot = dot("flip", "MODELED GAMMA FLIP" if etrade else "GAMMA FLIP", gamma_flip)
 
     range_label = html.escape(
         f"PUT WALL ${put_wall:,.2f}; GAMMA FLIP {flip_text}; "
@@ -606,9 +611,9 @@ def _range_visual(result: dict[str, Any]) -> str:
         f'{dot("spot", "SPOT", spot)}'
         f'{dot("call", "CALL WALL", call_wall)}'
         "</div>"
-        f'<div class="gexv3-range-meta {tone}">'
+        f'<div class="gexv3-range-meta {tone}"{flip_title}>'
         + (
-            f"GF {flip_text} // {regime if regime == 'UNVERIFIED' else 'MODELED NET GEX ' + regime}"
+            f"GF {'BC MODEL ' if has_flip else ''}{flip_text} // {regime if regime == 'UNVERIFIED' else 'NET GEX ' + regime}"
             if etrade else f"GF {flip_text} // {regime} GAMMA // Δ {distance_text}"
         )
         + "</div>"

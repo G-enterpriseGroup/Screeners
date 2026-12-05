@@ -32,6 +32,7 @@ import streamlit as st
 
 from src import gex_ui_legacy as _legacy
 from src import gex_quality as _quality
+from src import gex_gamma_profile as _gamma_profile
 from src.gex_realized_vol import load_30d_historical_volatility
 
 
@@ -96,6 +97,8 @@ def _gex_dte_scope(state: dict[str, Any]) -> dict[str, int | None]:
 def _result_matches_gex_dte(state: dict[str, Any], ticker: str, result: Any) -> bool:
     try:
         if not isinstance(result, dict) or not result:
+            return False
+        if (str(result.get("sourceUrl") or "").startswith("E*TRADE") or str(result.get("gexMethod") or "").startswith("ETRADE_")) and result.get("gexMethod") != _quality.CURRENT_METHOD:
             return False
         maximum = _effective_gex_dte(state, ticker)
         if maximum is None:
@@ -801,7 +804,7 @@ def _build_gex(
             else:
                 parsed, quality_report = _quality.parse_chain(
                     chain, symbol=symbol, expiration=f"{year:04d}-{month:02d}-{day:02d}",
-                    dte=dte, now=_gex_market_now(),
+                    dte=dte, spot=spot, now=_gex_market_now(),
                 )
                 quality_reports.append(quality_report)
             chain_coverage.append({
@@ -971,12 +974,19 @@ def _build_gex(
 
     max_call_oi = max(rows, key=lambda row: row["call_oi"])
     max_put_oi = max(rows, key=lambda row: row["put_oi"])
-    call_wall_raw = max_call_oi
-    put_wall_raw = min(rows, key=lambda row: row["net_gex"])
+    if yfinance_fallback:
+        call_wall_raw = max_call_oi
+        put_wall_raw = min(rows, key=lambda row: row["net_gex"])
+    else:
+        call_candidates = [row for row in rows if row["call_oi"] > 0]
+        put_candidates = [row for row in rows if row["put_oi"] > 0]
+        if not call_candidates or not put_candidates:
+            raise _legacy.ETradeError("Positive open interest on both call and put sides is required to select valid gamma walls.")
+        call_side = [row for row in call_candidates if row["strike"] >= spot]
+        put_side = [row for row in put_candidates if row["strike"] <= spot]
+        call_wall_raw = max(call_side or call_candidates, key=lambda row: row["call_gex"])
+        put_wall_raw = min(put_side or put_candidates, key=lambda row: row["put_gex"])
 
-    # A feed gamma is sufficient for current exposure. Repricing an entire book
-    # needs sourced rates, dividends/carry and exact expiry timing; do not invent
-    # those inputs, IV, or a numerical flip when the broker does not provide them.
     gamma_flip = _estimate_gamma_flip(contracts, spot) if yfinance_fallback else None
     data_quality = (
         None if yfinance_fallback
@@ -984,10 +994,28 @@ def _build_gex(
     )
     if data_quality is not None:
         data_quality["wallSelection"] = {
-            "callWall": "MAX_CALL_OI", "putWall": "MIN_NET_GEX", "tieBreak": "LOWEST_STRIKE",
-            "callWallTies": sum(row["call_oi"] == call_wall_raw["call_oi"] for row in rows),
-            "putWallTies": sum(row["net_gex"] == put_wall_raw["net_gex"] for row in rows),
+            "callWall": "MAX_CALL_GEX", "putWall": "MIN_PUT_GEX", "tieBreak": "LOWEST_STRIKE",
+            "candidateScope": "CALL_AT_OR_ABOVE_SPOT_PUT_AT_OR_BELOW_SPOT",
+            "callScope": "AT_OR_ABOVE_SPOT" if call_side else "ALL_SIDE_FALLBACK",
+            "putScope": "AT_OR_BELOW_SPOT" if put_side else "ALL_SIDE_FALLBACK",
+            "callWallTies": sum(row["call_gex"] == call_wall_raw["call_gex"] for row in (call_side or call_candidates)),
+            "putWallTies": sum(row["put_gex"] == put_wall_raw["put_gex"] for row in (put_side or put_candidates)),
         }
+        expiry_inputs = {report["expiration"]: report["profileIv"] for report in quality_reports}
+        profile_contracts = [dict(contract, profile_iv=expiry_inputs[contract["expiration"]]["value"]) for contract in contracts]
+        profile = _gamma_profile.build_profile(
+            profile_contracts, spot=spot,
+            strike_grid=sorted({strike for report in quality_reports for strike in report["strikeGrid"]}),
+        )
+        profile["inputConventions"] = {
+            "iv": "ETRADE_NEAREST_STRIKE_CALL_PUT_MEAN_NOT_VENDOR_AVERAGEVOLATILITY",
+            "dte": "NEW_YORK_CALENDAR_DAYS_NOT_VENDOR_REPORTED_DTE",
+            "scope": "SELECTED_ETRADE_EXPIRATION_COVERAGE; BARCHART_HEADLINE_USES_ALL_AVAILABLE",
+            "vendorInputEqualityVerified": False,
+        }
+        profile["expiryInputs"] = [{"expiration": report["expiration"], "dte": report["dte"], **report["profileIv"]} for report in quality_reports]
+        data_quality.update(gammaProfile=profile, flipStatus=profile["status"], flipReason=profile["reason"])
+        gamma_flip = profile["gammaFlip"]
     wall_value_mode = str(wall_value_mode or "NET_GEX").upper()
     if wall_value_mode == "COMPONENT_GEX":
         call_wall_value = call_wall_raw["call_gex"]
@@ -1035,7 +1063,7 @@ def _build_gex(
         + ("Expiration Coverage: ALL AVAILABLE EXPIRATIONS\n" if max_dte is None else "") +
         f"Contracts Used: {len(contracts)}\n"
         f"Net Current GEX: {net_current:,.2f}\n"
-        f"Calculation Method: {'CBOE_CODE_GS_V1' if yfinance_fallback else 'ETRADE_FEED_GAMMA_V1'}\n"
+        f"Calculation Method: {'CBOE_CODE_GS_V1' if yfinance_fallback else _quality.CURRENT_METHOD}\n"
         "Chain Scope: ALL RETURNED STANDARD STRIKES\n"
         f"Requested Expirations Loaded: {len(chain_coverage)}/{len(eligible)}\n"
         f"Closed Same-Day Expirations Excluded: {', '.join(closed_expirations) or 'NONE'}\n"
@@ -1058,7 +1086,7 @@ def _build_gex(
         "contractsUsed": len(contracts),
         "netCurrent": net_current,
         "sourceUrl": option_source_url,
-        "gexMethod": "CBOE_CODE_GS_V1" if yfinance_fallback else "ETRADE_FEED_GAMMA_V1",
+        "gexMethod": "CBOE_CODE_GS_V1" if yfinance_fallback else _quality.CURRENT_METHOD,
         "dataQuality": data_quality,
         "chainCoverage": chain_coverage,
         "closedExpirationsExcluded": closed_expirations,

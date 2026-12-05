@@ -238,7 +238,7 @@ def _render_quality_assumptions(vault_key: str, state: dict[str, Any]) -> None:
     with st.expander("E*TRADE GEX // ASSUMPTIONS & DATA QUALITY", expanded=False):
         for assumption in ASSUMPTIONS:
             st.caption(assumption)
-        st.caption("Current GEX uses broker gamma with no gamma or IV replacement. Gamma flip is unavailable without sourced model inputs. REPORTED, ASOF and UNVERIFIED describe source metadata; GitHub verification checks exported bytes.")
+        st.caption("Current GEX uses broker gamma with no gamma or IV replacement. Flip uses the inspected Barchart client model with explicitly identified E*TRADE ATM-IV/calendar-DTE inputs. Choose All available expirations for Barchart's headline universe; presets model their selected subset. REPORTED, ASOF and UNVERIFIED describe source metadata; GitHub verification checks exported bytes.")
         results = _core._results(vault_key)
         rows = {}
         for ticker in state.get("tickers", []):
@@ -247,11 +247,15 @@ def _render_quality_assumptions(vault_key: str, state: dict[str, Any]) -> None:
                 "method": result.get("gexMethod"), "calculatedAt": result.get("updated"),
                 "qualityError": quality_error(result),
                 "dataQuality": review_quality(result.get("dataQuality") or {}),
+                "levels": {name: result.get(name) for name in ("spot", "gammaFlip", "callWall", "putWall", "maxCallOi", "maxPutOi", "netCurrent")},
+                "strikeExposure": result.get("rawRows") or [],
+                "chainCoverage": result.get("chainCoverage") or [],
             }
         st.download_button(
             "DOWNLOAD E*TRADE QUALITY JSON",
             json.dumps(_quality_json({
                 "schemaVersion": 1, "reportGeneratedAt": datetime.now().astimezone().isoformat(),
+                "wallValueMode": state.get("wall_value_mode", "NET_GEX"),
                 "assumptions": ASSUMPTIONS, "tickers": rows,
             }), indent=2, allow_nan=False),
             file_name="etrade_gex_quality.json", mime="application/json",
@@ -279,6 +283,9 @@ def _render_selected_quality(ticker: str, result: dict[str, Any]) -> None:
             f"QUOTE/CHAIN SKEW SECONDS {quality.get('quoteChainSkewSeconds')}"
         )
         st.caption(str(quality.get("flipReason") or "Legacy snapshot: refresh to validate inputs; the cached flip is not verified."))
+        profile = quality.get("gammaProfile") or {}
+        if profile:
+            st.caption(f"FLIP MODEL {profile.get('model')} // STATUS {profile.get('status')} // IV E*TRADE NEAREST-STRIKE CALL/PUT MEAN // DTE NEW YORK CALENDAR // VENDOR INPUT EQUALITY NOT ASSERTED")
         error = quality_error(result)
         if error:
             st.warning(error)
@@ -387,7 +394,7 @@ def _publish_etrade_master_a6(
     mode = state.get("gex_dte_mode", "CUSTOM")
     mode_label = _core.GEX_DTE_MODE_LABELS.get(mode, _core.GEX_DTE_MODE_LABELS["CUSTOM"])
     quality_header = (
-        "GEX Source: E*TRADE broker gamma and BROKER_LAST spot; no gamma/IV substitution. Gamma flip UNAVAILABLE.\n"
+        "GEX Source: E*TRADE broker gamma and BROKER_LAST spot; current GEX has no gamma/IV substitution. Flip: Barchart public-client model using disclosed E*TRADE ATM-IV/calendar-DTE inputs.\n"
         "Data legend: REPORTED=metadata within app policy; ASOF=broker closing/before-open; UNVERIFIED=metadata not verified; Q@=quote response time; T@=last trade time.\n"
         "GEX Assumptions: " + " | ".join(ASSUMPTIONS) + "\n"
     )

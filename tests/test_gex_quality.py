@@ -6,6 +6,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 
 from src import gex_quality as quality
+from src.gex_gamma_profile import build_profile
 
 
 NOW = datetime(2026, 12, 4, 22, 0, tzinfo=timezone.utc)
@@ -37,11 +38,17 @@ def valid_result():
     contracts, report = parsed()
     provenance = quality.make_quality(quality.read_quote(quote_payload(), symbol="SPY", now=NOW),
                                       [report], contracts, now=NOW)
-    return {"gexMethod": "ETRADE_FEED_GAMMA_V1", "spot": 100.0,
+    provenance["wallSelection"] = {
+        "callWall": "MAX_CALL_GEX", "putWall": "MIN_PUT_GEX", "tieBreak": "LOWEST_STRIKE",
+        "candidateScope": "CALL_AT_OR_ABOVE_SPOT_PUT_AT_OR_BELOW_SPOT",
+        "callScope": "AT_OR_ABOVE_SPOT", "putScope": "AT_OR_BELOW_SPOT",
+        "callWallTies": 1, "putWallTies": 1,
+    }
+    return {"gexMethod": "ETRADE_FEED_GAMMA_V2", "spot": 100.0,
             "contractsUsed": len(contracts), "dataQuality": provenance,
             "netCurrent": 2400.0, "gammaFlip": None,
             "callWall": {"strike": 100.0, "value": 2400.0},
-            "putWall": {"strike": 100.0, "value": 2400.0},
+            "putWall": {"strike": 100.0, "value": 0.0},
             "maxCallOi": {"strike": 100.0, "call_oi": 12},
             "maxPutOi": {"strike": 100.0, "put_oi": 12},
             "topGex": [{"strike": 100.0, "net_gex": 2400.0}]}
@@ -104,6 +111,51 @@ class GexQualityTests(unittest.TestCase):
                 self.assertEqual(contracts[0]["gamma_now"], .02)
                 self.assertEqual(report["missingIvContracts"], int(expected is None))
 
+    def test_zero_oi_atm_options_supply_profile_iv_without_requiring_gamma(self):
+        chain = chain_payload()
+        atm = chain["OptionChainResponse"]["OptionPair"][0]
+        farther = copy.deepcopy(atm)
+        for side, iv in (("Call", .8), ("Put", .9)):
+            farther[side]["strikePrice"] = 110
+            farther[side]["OptionGreeks"]["iv"] = iv
+        for side, iv in (("Call", .2), ("Put", .4)):
+            atm[side]["openInterest"] = 0
+            atm[side]["OptionGreeks"] = {"iv": iv}
+        chain["OptionChainResponse"]["OptionPair"].append(farther)
+        original = copy.deepcopy(chain)
+        contracts, report = quality.parse_chain(chain, symbol="SPY", expiration="2027-01-15", dte=42, spot=100, now=NOW)
+        self.assertEqual(report["strikeGrid"], [100.0, 110.0])
+        self.assertEqual(report["profileIv"]["strike"], 100.0)
+        self.assertAlmostEqual(report["profileIv"]["value"], .3)
+        self.assertEqual(report["profileIv"]["callIv"], .2)
+        self.assertEqual(report["profileIv"]["putIv"], .4)
+        self.assertFalse(report["profileIv"]["vendorEquivalent"])
+        self.assertEqual(report["zeroOpenInterestContracts"], 2)
+        self.assertEqual([contract["iv"] for contract in contracts], [.8, .9])
+        self.assertEqual([contract["gamma_now"] for contract in contracts], [.02, 0.0])
+        self.assertEqual(chain, original)
+
+    def test_missing_nearest_strike_iv_never_uses_farther_iv_or_a_default(self):
+        for missing in (None, 0, True, float("nan")):
+            chain = chain_payload()
+            atm = chain["OptionChainResponse"]["OptionPair"][0]
+            farther = copy.deepcopy(atm)
+            for option in farther.values():
+                option["strikePrice"] = 110
+                option["OptionGreeks"]["iv"] = .6
+            for side, iv in (("Call", .2), ("Put", missing)):
+                atm[side]["openInterest"] = 0
+                atm[side]["OptionGreeks"] = {"iv": iv}
+            chain["OptionChainResponse"]["OptionPair"].append(farther)
+            contracts, report = quality.parse_chain(chain, symbol="SPY", expiration="2027-01-15", dte=42, spot=100, now=NOW)
+            with self.subTest(missing=missing):
+                self.assertEqual(report["profileIv"]["strike"], 100.0)
+                self.assertIsNone(report["profileIv"]["value"])
+                self.assertIsNone(report["profileIv"]["putIv"])
+                self.assertEqual([contract["iv"] for contract in contracts], [.6, .6])
+                self.assertEqual(report["missingIvContracts"], 0)
+                self.assertEqual(report["strikeGrid"], [100.0, 110.0])
+
     def test_explicit_nonstandard_scope_or_invalid_strike_is_rejected(self):
         for field, value in (("adjustedFlag", True), ("adjustedFlag", "true"), ("optionCategory", "MINI"),
                              ("optionCategory", "ALL"), ("optionMultiplier", 10), ("contractSize", 1),
@@ -162,10 +214,13 @@ class GexQualityTests(unittest.TestCase):
         contracts, report = parsed({"OptionChainResponse": chain})
         q = quality.make_quality(quality.read_quote(quote_payload(quoteStatus=None, dateTimeUTC=None), symbol="SPY", now=NOW), [report], contracts, now=NOW)
         result = dict(valid_result(), dataQuality=q)
+        q["wallSelection"] = valid_result()["dataQuality"]["wallSelection"]
         self.assertEqual(q["status"], "UNVERIFIED")
         self.assertEqual(quality.quality_error(result, now=NOW), "")
-        self.assertEqual(q["flipStatus"], "UNAVAILABLE")
-        self.assertIn("no defaults", q["flipReason"])
+        self.assertEqual(q["gammaProfile"]["status"], "INPUTS_MISSING")
+        self.assertEqual(q["gammaProfile"]["model"], "BARCHART_PUBLIC_CLIENT_PROFILE_V1")
+        self.assertIsNone(q["gammaProfile"]["gammaFlip"])
+        self.assertTrue(q["gammaProfile"]["reason"])
         self.assertEqual(q["gammaFallbackContracts"], 0)
         self.assertEqual(q["ivDefaultContracts"], 0)
         json.dumps(q, allow_nan=False)
@@ -174,7 +229,8 @@ class GexQualityTests(unittest.TestCase):
         good = valid_result()
         self.assertEqual(quality.quality_error(good, now=NOW), "")
         cases = []
-        for key, value in (("gexMethod", "CBOE_CODE_GS_V1"), ("spot", float("nan")), ("spot", True), ("contractsUsed", 99)):
+        for key, value in (("gexMethod", "CBOE_CODE_GS_V1"), ("gexMethod", "ETRADE_FEED_GAMMA_V1"),
+                           ("spot", float("nan")), ("spot", True), ("contractsUsed", 99)):
             result = copy.deepcopy(good)
             result[key] = value
             cases.append(result)
@@ -184,7 +240,7 @@ class GexQualityTests(unittest.TestCase):
             result = copy.deepcopy(good)
             result["dataQuality"][key] = value
             cases.append(result)
-        cases.extend([{}, {"gexMethod": "ETRADE_FEED_GAMMA_V1"}])
+        cases.extend([{}, {"gexMethod": "ETRADE_FEED_GAMMA_V2"}])
         for index, result in enumerate(cases):
             with self.subTest(index=index):
                 self.assertTrue(quality.quality_error(result, now=NOW))
@@ -210,6 +266,88 @@ class GexQualityTests(unittest.TestCase):
         result = valid_result()
         result["topGex"][0]["net_gex"] = float("nan")
         self.assertTrue(quality.quality_error(result, now=NOW))
+
+    def test_available_profile_requires_matching_finite_flip_and_declared_model(self):
+        profile = build_profile([
+            {"cp": "C", "strike": 90, "oi": 12, "iv": .3, "dte": 42, "gamma_now": .02},
+            {"cp": "P", "strike": 110, "oi": 12, "iv": .3, "dte": 42, "gamma_now": 0.0},
+        ], spot=100, strike_grid=[90, 100, 110])
+        self.assertEqual(profile["status"], "AVAILABLE")
+        result = valid_result()
+        result["gammaFlip"] = profile["gammaFlip"]
+        result["dataQuality"].update(gammaProfile=profile, flipStatus="AVAILABLE", flipReason=profile["reason"])
+        self.assertEqual(quality.quality_error(result, now=NOW), "")
+        for field, bad in (("model", "MODELED_BSM_STICKY_STRIKE"), ("status", "UNKNOWN"),
+                           ("sourceAssetSha256", "0" * 64),
+                           ("constants", dict(profile["constants"], riskFreeRate=.045)),
+                           ("gammaFlip", None), ("gammaFlip", float("nan")), ("gammaFlip", True)):
+            changed = copy.deepcopy(result)
+            changed["dataQuality"]["gammaProfile"][field] = bad
+            with self.subTest(field=field, bad=bad):
+                self.assertTrue(quality.quality_error(changed, now=NOW))
+        changed = copy.deepcopy(result)
+        changed["gammaFlip"] += 1
+        self.assertTrue(quality.quality_error(changed, now=NOW))
+
+    def test_explicit_no_crossing_and_missing_inputs_never_authorize_a_numeric_flip(self):
+        no_crossing = build_profile([
+            {"cp": "C", "strike": 100, "oi": 12, "iv": .3, "dte": 42, "gamma_now": .02},
+            {"cp": "P", "strike": 100, "oi": 12, "iv": .3, "dte": 42, "gamma_now": 0.0},
+        ], spot=100, strike_grid=[90, 100, 110])
+        self.assertEqual(no_crossing["status"], "NO_SIGN_CHANGE")
+        for status in ("NO_SIGN_CHANGE", "INPUTS_MISSING"):
+            result = valid_result()
+            if status == "NO_SIGN_CHANGE":
+                result["dataQuality"]["gammaProfile"] = copy.deepcopy(no_crossing)
+            profile = result["dataQuality"]["gammaProfile"]
+            result["dataQuality"].update(flipStatus=status, flipReason=profile["reason"])
+            with self.subTest(status=status):
+                self.assertEqual(quality.quality_error(result, now=NOW), "")
+                result["gammaFlip"] = 100.0
+                self.assertTrue(quality.quality_error(result, now=NOW))
+
+    def test_export_requires_declared_component_wall_selection_and_valid_tie_counts(self):
+        for field, bad in (("callWall", "MAX_CALL_OI"), ("putWall", "MIN_NET_GEX"),
+                           ("candidateScope", "ALL"), ("callWallTies", 0), ("putWallTies", True)):
+            result = valid_result()
+            result["dataQuality"]["wallSelection"][field] = bad
+            with self.subTest(field=field, bad=bad):
+                self.assertTrue(quality.quality_error(result, now=NOW))
+
+    def test_profile_points_roots_and_nearest_flip_must_be_consistent(self):
+        profile = build_profile([
+            {"cp": "C", "strike": 90, "oi": 12, "iv": .3, "dte": 42, "gamma_now": .02},
+            {"cp": "P", "strike": 110, "oi": 12, "iv": .3, "dte": 42, "gamma_now": 0.0},
+        ], spot=100, strike_grid=[90, 100, 110])
+        result = valid_result()
+        # Explicit structural fixture with four linearly interpolated crossings.
+        profile.update(grid=[80, 90, 100, 110, 120],
+                       profile=[[80, -1], [90, 1], [100, -1], [110, 1], [120, -1]],
+                       roots=[85, 95, 105, 115], gammaFlip=105, searchRange=[80, 120])
+        profile["brackets"] = [{"lower": left, "upper": right, "gexLower": before, "gexUpper": after}
+                               for (left, before), (right, after) in zip(profile["profile"], profile["profile"][1:])]
+        result["gammaFlip"] = 105
+        result["dataQuality"].update(gammaProfile=profile, flipStatus="AVAILABLE", flipReason=profile["reason"])
+        self.assertEqual(quality.quality_error(result, now=NOW), "")
+        for mutation in ("missing_point", "wrong_grid_coordinate", "nonfinite_point", "changed_crossing", "farther_root", "no_crossing_claim"):
+            changed = copy.deepcopy(result)
+            candidate = changed["dataQuality"]["gammaProfile"]
+            if mutation == "missing_point":
+                candidate["profile"].pop()
+            elif mutation == "wrong_grid_coordinate":
+                candidate["profile"][0][0] = 81
+            elif mutation == "nonfinite_point":
+                candidate["profile"][0][1] = float("nan")
+            elif mutation == "changed_crossing":
+                candidate["roots"][0] = 84
+            elif mutation == "farther_root":
+                changed["gammaFlip"] = candidate["gammaFlip"] = 85
+            else:
+                changed["gammaFlip"] = candidate["gammaFlip"] = None
+                changed["dataQuality"]["flipStatus"] = candidate["status"] = "NO_SIGN_CHANGE"
+                candidate["roots"] = []
+            with self.subTest(mutation=mutation):
+                self.assertTrue(quality.quality_error(changed, now=NOW))
 
     def test_review_is_pure_and_malformed_optional_metadata_is_unverified(self):
         q = valid_result()["dataQuality"]

@@ -14,12 +14,16 @@ from typing import Any
 
 FRESHNESS_BUDGET_SECONDS = 300
 _FUTURE_TOLERANCE_SECONDS = 60
+CURRENT_METHOD = "ETRADE_FEED_GAMMA_V2"
+PROFILE_MODEL = "BARCHART_PUBLIC_CLIENT_PROFILE_V1"
 ASSUMPTIONS = (
     "Calls contribute positive GEX and puts negative GEX; open interest does not identify dealer inventory.",
     "Gamma is the broker's reported sensitivity estimate; its pricing inputs and Greek valuation time are not independently verified.",
     "Standard, unadjusted contracts use a 100-share or 100-dollar index multiplier.",
     "GEX is gamma × open interest × 100 × spot² × 0.01, aggregated by strike.",
-    "Call wall selects maximum call OI; put wall selects minimum combined net GEX. Ties use the lowest strike; walls are not forced above/below spot or ordered.",
+    "Call wall selects maximum call GEX at/above spot; put wall selects maximum put-GEX magnitude at/below spot. If that side has no candidates, use all strikes on that side. Ties use the lowest strike; max OI is separate.",
+    "Flip follows the inspected Barchart public client: zero rate/dividend, DTE/365 (0DTE uses 1/262), exponential moneyness damping 25, returned-strike grid and linear nearest crossing. These are disclosed vendor model constants, not observed rates or dividends.",
+    "E*TRADE profile IV is the mean reported call/put IV at the nearest returned strike per expiry; calendar DTE uses New York dates. Barchart supplies its own expiry-average IV/DTE, so identical vendor values are not asserted.",
     "Open interest is the broker-reported outstanding position count, not intraday options volume.",
     "Quote and chain reads are separate observations; simultaneous Greek valuation is not verified.",
     "The 300-second age/skew budget and 60-second future-clock allowance are application policies.",
@@ -164,7 +168,7 @@ def _scope(option: dict, label: str, issues: list[str]) -> bool:
     return unverified
 
 
-def parse_chain(chain: dict, *, symbol: str, expiration: str, dte: int,
+def parse_chain(chain: dict, *, symbol: str, expiration: str, dte: int, spot: float | None = None,
                 now: datetime | None = None) -> tuple[list[dict], dict]:
     """Require OI and feed gamma; preserve zeros and leave unavailable IV empty."""
     observed = _now(now).isoformat()
@@ -197,6 +201,8 @@ def parse_chain(chain: dict, *, symbol: str, expiration: str, dte: int,
     contracts: list[dict] = []
     option_times: list[str] = []
     identities: set[tuple[str, float]] = set()
+    strike_grid: set[float] = set()
+    iv_by_strike: dict[float, dict[str, float]] = {}
     for index, pair in enumerate(pairs):
         if not isinstance(pair, dict):
             raise ValueError(f"{symbol} {expiration}: invalid option pair {index + 1}")
@@ -211,6 +217,7 @@ def parse_chain(chain: dict, *, symbol: str, expiration: str, dte: int,
             strike = _number(_field(option, "strikePrice", "strike"))
             if strike is None or strike <= 0:
                 raise ValueError(f"{label}: missing or invalid positive strike")
+            strike_grid.add(strike)
             label += f" strike {strike:g}"
             identity = (cp, strike)
             if identity in identities:
@@ -229,17 +236,19 @@ def parse_chain(chain: dict, *, symbol: str, expiration: str, dte: int,
             option_time = _timestamp(_field(option, "timeStamp"))
             if option_time is not None:
                 option_times.append(option_time)
-            if oi == 0:
-                report["zeroOpenInterestContracts"] += 1
-                continue
             greeks = _field(option, "OptionGreeks", "optionGreek") or {}
-            gamma = _number(_field(greeks, "gamma"))
-            if gamma is None or gamma < 0:
-                raise ValueError(f"{label}: positive open interest requires finite nonnegative broker gamma")
             iv_raw = _field(greeks, "iv", "impliedVolatility", "implied_volatility")
             if iv_raw is None:
                 iv_raw = _field(option, "iv", "impliedVolatility", "implied_volatility")
             iv = _number(iv_raw)
+            if iv is not None and iv > 0:
+                iv_by_strike.setdefault(strike, {})[cp] = iv
+            if oi == 0:
+                report["zeroOpenInterestContracts"] += 1
+                continue
+            gamma = _number(_field(greeks, "gamma"))
+            if gamma is None or gamma < 0:
+                raise ValueError(f"{label}: positive open interest requires finite nonnegative broker gamma")
             if iv is None or iv <= 0:
                 iv = None
                 report["missingIvContracts"] += 1
@@ -251,7 +260,7 @@ def parse_chain(chain: dict, *, symbol: str, expiration: str, dte: int,
                 report["missingOptionTimestampContracts"] += 1
             if unverified_scope:
                 report["scopeUnverifiedContracts"] += 1
-            contracts.append({"cp": cp, "strike": strike, "dte": int(dte), "oi": oi,
+            contracts.append({"cp": cp, "strike": strike, "expiration": str(expiration), "dte": int(dte), "oi": oi,
                               "iv": iv, "iv_from_feed": iv is not None, "gamma_now": gamma})
     if not report["optionRowsReceived"]:
         raise ValueError(f"{symbol} {expiration}: option chain contained no option rows")
@@ -261,6 +270,17 @@ def parse_chain(chain: dict, *, symbol: str, expiration: str, dte: int,
     report["putOpenInterest"] = sum(row["oi"] for row in contracts if row["cp"] == "P")
     report["strikeMin"] = min((row["strike"] for row in contracts), default=None)
     report["strikeMax"] = max((row["strike"] for row in contracts), default=None)
+    report["strikeGrid"] = sorted(strike_grid)
+    nearest = min(strike_grid, key=lambda value: (abs(value - spot), value)) if _number(spot) is not None and spot > 0 and strike_grid else None
+    atm = iv_by_strike.get(nearest, {})
+    call_iv, put_iv = atm.get("C"), atm.get("P")
+    average = (call_iv / 2 + put_iv / 2) if call_iv is not None and put_iv is not None else None
+    report["profileIv"] = {
+        "basis": "ETRADE_NEAREST_STRIKE_CALL_PUT_MEAN", "strike": nearest,
+        "callIv": call_iv, "putIv": put_iv, "value": average,
+        "vendorEquivalent": False,
+        "reason": "Mean of reported call/put IV at the nearest returned strike; no alternate strike or IV default." if average is not None else "The nearest returned strike needs both reported call and put IV; no IV default or farther-strike substitution.",
+    }
     if option_times:
         report["optionAsOfMin"], report["optionAsOfMax"] = min(option_times), max(option_times)
     for counter, message in (
@@ -275,14 +295,16 @@ def parse_chain(chain: dict, *, symbol: str, expiration: str, dte: int,
 
 def make_quality(quote: dict, reports: list[dict], contracts: list[dict], *,
                  now: datetime | None = None) -> dict:
-    """Describe validated current exposure independently of the unavailable flip."""
+    """Describe current feed exposure separately from the configured flip model."""
     quality = {
         "schemaVersion": 1, "currentGexUsable": True, "gammaSource": "BROKER",
         "gammaFallbackContracts": 0, "ivDefaultContracts": 0,
         "quote": copy.deepcopy(quote), "chains": copy.deepcopy(reports),
         "observedAt": _now(now).isoformat(), "assumptions": list(ASSUMPTIONS),
-        "flipStatus": "UNAVAILABLE",
-        "flipReason": "No modeled flip: validated rate, dividend/carry and exact-expiry-time inputs were not provided; no defaults were inserted.",
+        "flipStatus": "INPUTS_MISSING",
+        "flipReason": "Gamma profile has not been calculated; no defaults were inserted.",
+        "gammaProfile": {"model": PROFILE_MODEL, "status": "INPUTS_MISSING", "gammaFlip": None,
+                         "reason": "Gamma profile has not been calculated; no defaults were inserted."},
     }
     for counter in _COUNTERS:
         quality[counter] = sum(report[counter] for report in reports)
@@ -361,7 +383,7 @@ def review_quality(quality: dict, *, now: datetime | None = None) -> dict:
 
 def quality_error(result: dict, *, now: datetime | None = None) -> str:
     """Reject legacy/substituted or inconsistent results at the export boundary."""
-    if not isinstance(result, dict) or result.get("gexMethod") != "ETRADE_FEED_GAMMA_V1":
+    if not isinstance(result, dict) or result.get("gexMethod") != CURRENT_METHOD:
         return "Refresh E*TRADE GEX: the result does not use validated broker gamma."
     quality = result.get("dataQuality")
     if not isinstance(quality, dict) or type(quality.get("schemaVersion")) is not int or quality["schemaVersion"] != 1:
@@ -407,7 +429,59 @@ def quality_error(result: dict, *, now: datetime | None = None) -> str:
         strike = _number(row.get("strike")) if isinstance(row, dict) else None
         if strike is None or strike <= 0 or _number(row.get("net_gex")) is None:
             return "Refresh E*TRADE GEX: ranked strike outputs are nonfinite."
-    if quality.get("flipStatus") != "UNAVAILABLE" or result.get("gammaFlip") is not None:
-        return "Refresh E*TRADE GEX: an unconfigured modeled flip is not permitted."
+    selection = quality.get("wallSelection") or {}
+    if selection.get("callWall") != "MAX_CALL_GEX" or selection.get("putWall") != "MIN_PUT_GEX" or selection.get("candidateScope") != "CALL_AT_OR_ABOVE_SPOT_PUT_AT_OR_BELOW_SPOT":
+        return "Refresh E*TRADE GEX: gamma-wall selection metadata is missing or legacy."
+    if any(type(selection.get(name)) is not int or selection[name] < 1 for name in ("callWallTies", "putWallTies")):
+        return "Refresh E*TRADE GEX: invalid gamma-wall tie metadata."
+    profile = quality.get("gammaProfile")
+    if not isinstance(profile, dict) or profile.get("model") != PROFILE_MODEL or not profile.get("reason") or profile.get("status") != quality.get("flipStatus"):
+        return "Refresh E*TRADE GEX: gamma-profile provenance is missing or inconsistent."
+    status = profile.get("status")
+    if status not in {"AVAILABLE", "NO_SIGN_CHANGE", "INPUTS_MISSING"}:
+        return "Refresh E*TRADE GEX: gamma-profile status is invalid."
+    if status == "INPUTS_MISSING":
+        if result.get("gammaFlip") is not None or profile.get("gammaFlip") is not None:
+            return "Refresh E*TRADE GEX: missing profile inputs cannot produce a numeric flip."
+    else:
+        modeled_count = (profile.get("inputCounts") or {}).get("modeled")
+        if profile.get("sourceAssetSha256") != "dce20c89da31c689a374df28f5f87db3335622cb53807dff2b8e0062497a3acb" or type(modeled_count) is not int or modeled_count != used:
+            return "Refresh E*TRADE GEX: gamma-profile source or contract coverage is inconsistent."
+        constants = profile.get("constants") or {}
+        expected = {"riskFreeRate": 0.0, "dividendYield": 0.0, "calendarDaysPerYear": 365,
+                    "zeroDteYearFraction": 1 / 262, "damping": 25.0, "contractMultiplier": 100, "moveFraction": 0.01}
+        if constants != expected:
+            return "Refresh E*TRADE GEX: gamma-profile model constants are not validated."
+        roots = profile.get("roots")
+        grid = profile.get("grid")
+        if not isinstance(roots, list) or any(_number(value) is None or _number(value) <= 0 for value in roots) or not isinstance(grid, list) or not grid or any(_number(value) is None or _number(value) <= 0 for value in grid) or any(type(value) not in (int, float) for value in grid) or grid != sorted(set(grid)):
+            return "Refresh E*TRADE GEX: gamma-profile grid or crossings are invalid."
+        points = profile.get("profile")
+        if not isinstance(points, list) or len(points) != len(grid) or any(
+            not isinstance(point, (list, tuple)) or len(point) != 2 or point[0] != grid[index] or _number(point[1]) is None
+            for index, point in enumerate(points)
+        ):
+            return "Refresh E*TRADE GEX: gamma-profile points do not match the declared grid."
+        crossings = []
+        for (left, before), (right, after) in zip(points, points[1:]):
+            before, after = float(before), float(after)
+            if (before < 0 < after) or (after < 0 < before):
+                scale = max(abs(before), abs(after))
+                low, high = before / scale, after / scale
+                crossings.append(left - low * (right - left) / (high - low))
+        if len(roots) != len(crossings) or any(not math.isclose(float(root), crossing, rel_tol=1e-12, abs_tol=1e-9) for root, crossing in zip(roots, crossings)):
+            return "Refresh E*TRADE GEX: gamma-flip crossings disagree with the recorded profile."
+        flip = _number(result.get("gammaFlip"))
+        if status == "AVAILABLE" and (flip is None or flip <= 0 or flip != _number(profile.get("gammaFlip")) or flip not in roots or not grid[0] < flip < grid[-1]):
+            return "Refresh E*TRADE GEX: numeric flip does not match a validated crossing."
+        if status == "AVAILABLE":
+            nearest = roots[0]
+            for candidate in roots[1:]:
+                if abs(candidate - spot) <= abs(nearest - spot):
+                    nearest = candidate
+            if flip != nearest:
+                return "Refresh E*TRADE GEX: selected gamma flip is not the nearest recorded crossing."
+        if status == "NO_SIGN_CHANGE" and (roots or result.get("gammaFlip") is not None or profile.get("gammaFlip") is not None):
+            return "Refresh E*TRADE GEX: a no-crossing profile cannot contain a numeric flip."
     review_quality(quality, now=now)
     return ""
