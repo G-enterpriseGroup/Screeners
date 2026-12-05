@@ -1,5 +1,5 @@
 "Ticker: SPY
-Exported: 12/05/2026 01:38:48 AM ET
+Exported: 12/05/2026 01:39:33 AM ET
 DTE Used: 776
 Contracts Used: 9285
 Net Current GEX: -9,787,926,491.33
