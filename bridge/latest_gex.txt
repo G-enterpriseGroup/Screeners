@@ -1,17 +1,7 @@
 "Ticker: SPY
-E*TRADE Exported: 2026-12-05T05:43:56.510066+00:00
-GEX Mode: All available expirations
-GEX Source: E*TRADE broker gamma and BROKER_LAST spot; current GEX has no gamma/IV substitution. Flip: Barchart public-client model using disclosed E*TRADE ATM-IV/calendar-DTE inputs.
-Data legend: REPORTED=metadata within app policy; ASOF=broker closing/before-open; UNVERIFIED=metadata not verified; Q@=quote response time; T@=last trade time.
-GEX Assumptions: Calls contribute positive GEX and puts negative GEX; open interest does not identify dealer inventory. | Gamma is the broker's reported sensitivity estimate; its pricing inputs and Greek valuation time are not independently verified. | Standard, unadjusted contracts use a 100-share or 100-dollar index multiplier. | GEX is gamma × open interest × 100 × spot² × 0.01, aggregated by strike. | Call wall selects maximum call GEX at/above spot; put wall selects maximum put-GEX magnitude at/below spot. If that side has no candidates, use all strikes on that side. Ties use the lowest strike; max OI is separate. | Flip follows the inspected Barchart public client: zero rate/dividend, DTE/365 (0DTE uses 1/262), exponential moneyness damping 25, returned-strike grid and linear nearest crossing. These are disclosed vendor model constants, not observed rates or dividends. | E*TRADE profile IV is the mean reported call/put IV at the nearest returned strike per expiry; calendar DTE uses New York dates. Barchart supplies its own expiry-average IV/DTE, so identical vendor values are not asserted. | Open interest is the broker-reported outstanding position count, not intraday options volume. | Quote and chain reads are separate observations; simultaneous Greek valuation is not verified. | The 300-second age/skew budget and 60-second future-clock allowance are application policies.
-Mode: BARCHART_STYLE
-Spot: 728.08
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 9285
 Net Current GEX: -9,787,926,491.33
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:59:57+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,728.08,0
 GFLIP,740.8652,0
@@ -30,14 +20,9 @@ GEXPOS8,775,460496940.78
 
 
 Ticker: QQQ
-Mode: BARCHART_STYLE
-Spot: 654.41
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 8326
 Net Current GEX: -5,090,640,957.51
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:59:59+00:00 T@2026-12-04T21:15:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,654.41,0
 GFLIP,673.8605,0
@@ -56,14 +41,9 @@ GEXNEG8,625,-329930396.79
 
 
 Ticker: TQQQ
-Mode: BARCHART_STYLE
-Spot: 49.39
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 1728
 Net Current GEX: 14,163,370.32
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:59:59+00:00 T@2026-12-04T21:15:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,49.39,0
 GFLIP,47.2187,0
@@ -82,14 +62,9 @@ GEXNEG8,40,-790089.69
 
 
 Ticker: XLC
-Mode: BARCHART_STYLE
-Spot: 108.03
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 527
 Net Current GEX: -3,019,743.70
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:47:33+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,108.03,0
 GFLIP,109.4596,0
@@ -108,14 +83,9 @@ GEXPOS8,108,901090.32
 
 
 Ticker: XLY
-Mode: BARCHART_STYLE
-Spot: 119.95
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 728
 Net Current GEX: -33,951,071.24
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:37:48+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,119.95,0
 GFLIP,121.6583,0
@@ -134,14 +104,9 @@ GEXNEG8,112.5,-4538175.69
 
 
 Ticker: XLK
-Mode: BARCHART_STYLE
-Spot: 160.81
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 1884
 Net Current GEX: -62,007,951.48
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:59:48+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,160.81,0
 GFLIP,179.0592,0
@@ -160,14 +125,9 @@ GEXNEG8,165,-3492956.45
 
 
 Ticker: XLRE
-Mode: BARCHART_STYLE
-Spot: 44.36
-Max DTE Used: 167
+DTE Used: 167
 Contracts Used: 121
 Net Current GEX: 1,657,594.53
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:30:07+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,44.36,0
 GFLIP,42.0084,0
@@ -186,14 +146,9 @@ GEXPOS8,48,59883.79
 
 
 Ticker: XLF
-Mode: BARCHART_STYLE
-Spot: 56.45
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 1178
 Net Current GEX: -303,712,775.23
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:59:31+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,56.45,0
 GFLIP,58.9598,0
@@ -212,14 +167,9 @@ GEXNEG8,51,-24060302.86
 
 
 Ticker: XLB
-Mode: BARCHART_STYLE
-Spot: 52.59
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 480
 Net Current GEX: -6,719,374.40
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:46:24+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,52.59,0
 GFLIP,53.6053,0
@@ -238,14 +188,9 @@ GEXNEG8,51,-987033.13
 
 
 Ticker: XLV
-Mode: BARCHART_STYLE
-Spot: 185.38
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 1010
 Net Current GEX: -5,504,549.95
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:59:59+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,185.38,0
 GFLIP,185.2152,0
@@ -264,14 +209,9 @@ GEXPOS8,187,3762838.35
 
 
 Ticker: XLU
-Mode: BARCHART_STYLE
-Spot: 44.41
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 647
 Net Current GEX: 4,183,065.31
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:56:37+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,44.41,0
 GFLIP,43.7508,0
@@ -290,14 +230,9 @@ GEXNEG8,43,-4500268.22
 
 
 Ticker: XLE
-Mode: BARCHART_STYLE
-Spot: 62.91
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 1417
 Net Current GEX: 22,737,237.63
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:59:45+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,62.91,0
 GFLIP,61.9657,0
@@ -316,14 +251,9 @@ GEXNEG8,61,-8062333.65
 
 
 Ticker: XLP
-Mode: BARCHART_STYLE
-Spot: 92.62
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 683
 Net Current GEX: -238,283,487.84
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:59:34+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,92.62,0
 GFLIP,95.9223,0
@@ -342,14 +272,9 @@ GEXPOS8,95,16314036
 
 
 Ticker: XLI
-Mode: BARCHART_STYLE
-Spot: 170.65
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 1096
 Net Current GEX: -80,203,637.91
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:58:04+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,170.65,0
 GFLIP,176.9589,0
@@ -368,14 +293,9 @@ GEXNEG8,150,-6053530.96
 
 
 Ticker: MSFT
-Mode: BARCHART_STYLE
-Spot: 450.0
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 3363
 Net Current GEX: -67,263,963.30
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:59:59+00:00 T@2026-12-04T21:00:01+00:00
-Flip: BARCHART MODEL
 
 SPOT,450,0
 GFLIP,469.8202,0
@@ -394,14 +314,9 @@ GEXPOS8,505,23640364.35
 
 
 Ticker: SGOL
-Mode: BARCHART_STYLE
-Spot: 36.03
-Max DTE Used: 194
+DTE Used: 194
 Contracts Used: 120
 Net Current GEX: 260,614.08
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:56:15+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,36.03,0
 GFLIP,33.5084,0
@@ -420,14 +335,9 @@ GEXPOS8,50,19014.19
 
 
 Ticker: SPMO
-Mode: BARCHART_STYLE
-Spot: 128.12
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 470
 Net Current GEX: 1,290,462.57
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:59:49+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,128.12,0
 GFLIP,123.0764,0
@@ -446,14 +356,9 @@ GEXNEG8,120,-95592.03
 
 
 Ticker: KRE
-Mode: BARCHART_STYLE
-Spot: 66.77
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 1048
 Net Current GEX: -255,997,954.94
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:58:43+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,66.77,0
 GFLIP,76.3003,0
@@ -472,14 +377,9 @@ GEXNEG8,63,-11186865.71
 
 
 Ticker: APH
-Mode: BARCHART_STYLE
-Spot: 79.33
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 483
 Net Current GEX: 10,298,120.20
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:58:48+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,79.33,0
 GFLIP,74.3992,0
@@ -498,14 +398,9 @@ GEXPOS8,95,1166353.37
 
 
 Ticker: SOXX
-Mode: BARCHART_STYLE
-Spot: 137.6
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 3372
 Net Current GEX: -67,875,202.64
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:59:58+00:00 T@2026-12-04T21:15:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,137.6,0
 GFLIP,150.3125,0
@@ -524,14 +419,9 @@ GEXNEG8,135,-5866177
 
 
 Ticker: SMH
-Mode: BARCHART_STYLE
-Spot: 440.79
-Max DTE Used: 804
+DTE Used: 804
 Contracts Used: 4853
 Net Current GEX: -301,916,710.46
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:59:52+00:00 T@2026-12-04T21:15:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,440.79,0
 GFLIP,497.0413,0
@@ -550,14 +440,9 @@ GEXNEG8,425,-12982003.72
 
 
 Ticker: LMT
-Mode: BARCHART_STYLE
-Spot: 627.11
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 1265
 Net Current GEX: 29,903,405.54
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:59:49+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,627.11,0
 GFLIP,578.3081,0
@@ -576,14 +461,9 @@ GEXPOS8,620,2040544.23
 
 
 Ticker: MAGS
-Mode: BARCHART_STYLE
-Spot: 65.4
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 545
 Net Current GEX: 1,458,934.66
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:59:41+00:00 T@2026-12-04T21:10:04+00:00
-Flip: BARCHART MODEL
 
 SPOT,65.4,0
 GFLIP,65.8126,0
@@ -602,14 +482,9 @@ GEXNEG8,64,-928965.45
 
 
 Ticker: ET
-Mode: BARCHART_STYLE
-Spot: 19.22
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 372
 Net Current GEX: 30,126,495.59
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:54:43+00:00 T@2026-12-04T21:00:31+00:00
-Flip: BARCHART MODEL
 
 SPOT,19.22,0
 GFLIP,17.2522,0
@@ -628,14 +503,9 @@ GEXPOS8,23,626069.1
 
 
 Ticker: HESM
-Mode: BARCHART_STYLE
-Spot: 30.1
-Max DTE Used: 167
+DTE Used: 167
 Contracts Used: 132
 Net Current GEX: -2,799,463.48
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:30:07+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,30.1,0
 GFLIP,37.1777,0
@@ -654,14 +524,9 @@ GEXPOS8,35,27133.8
 
 
 Ticker: FLNG
-Mode: BARCHART_STYLE
-Spot: 22.67
-Max DTE Used: 167
+DTE Used: 167
 Contracts Used: 116
 Net Current GEX: -37,536.92
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:35:23+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,22.67,0
 GFLIP,24.124,0
@@ -680,14 +545,9 @@ GEXPOS8,27,7301.13
 
 
 Ticker: WES
-Mode: BARCHART_STYLE
-Spot: 42.33
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 183
 Net Current GEX: 2,192,468.67
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:30:07+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,42.33,0
 GFLIP,39.7253,0
@@ -706,14 +566,9 @@ GEXPOS8,48,101660.29
 
 
 Ticker: PAA
-Mode: BARCHART_STYLE
-Spot: 23.98
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 211
 Net Current GEX: 8,600,962.57
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:40:15+00:00 T@2026-12-04T21:00:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,23.98,0
 GFLIP,23.1968,0
@@ -732,14 +587,9 @@ GEXPOS8,29,90644.39
 
 
 Ticker: TSM
-Mode: BARCHART_STYLE
-Spot: 358.41
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 2059
 Net Current GEX: -89,067,863.99
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:59:59+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,358.41,0
 GFLIP,384.3772,0
@@ -758,14 +608,9 @@ GEXNEG8,330,-13621970.92
 
 
 Ticker: CRAK
-Mode: BARCHART_STYLE
-Spot: 54.26
-Max DTE Used: 349
+DTE Used: 349
 Contracts Used: 163
 Net Current GEX: 484,180.26
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:30:06+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,54.26,0
 GFLIP,44.6639,0
@@ -784,14 +629,9 @@ GEXPOS8,51,23878.07
 
 
 Ticker: SHEL
-Mode: BARCHART_STYLE
-Spot: 97.87
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 530
 Net Current GEX: 8,234,937.33
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:45:52+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,97.87,0
 GFLIP,93.6357,0
@@ -810,14 +650,9 @@ GEXNEG8,90,-472868.9
 
 
 Ticker: APA
-Mode: BARCHART_STYLE
-Spot: 45.36
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 463
 Net Current GEX: 2,809,731.41
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:55:14+00:00 T@2026-12-04T21:00:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,45.36,0
 GFLIP,17.7239,0
@@ -836,14 +671,9 @@ GEXPOS8,30,140240.48
 
 
 Ticker: BP
-Mode: BARCHART_STYLE
-Spot: 44.23
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 507
 Net Current GEX: 10,070,309.58
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:56:29+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,44.23,0
 GFLIP,38.333,0
@@ -862,14 +692,9 @@ GEXPOS8,55,783932.19
 
 
 Ticker: XOM
-Mode: BARCHART_STYLE
-Spot: 162.3
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 812
 Net Current GEX: 55,201,851.23
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:59:23+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,162.3,0
 GFLIP,157.5947,0
@@ -888,14 +713,9 @@ GEXPOS8,200,6351849.64
 
 
 Ticker: FANG
-Mode: BARCHART_STYLE
-Spot: 182.37
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 409
 Net Current GEX: 4,886,266.31
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:35:36+00:00 T@2026-12-04T21:00:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,182.37,0
 GFLIP,175.4494,0
@@ -914,14 +734,9 @@ GEXNEG8,155,-512938.76
 
 
 Ticker: MPLX
-Mode: BARCHART_STYLE
-Spot: 57.57
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 144
 Net Current GEX: 5,410,126.82
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:30:06+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,57.57,0
 GFLIP,56.4503,0
@@ -940,14 +755,9 @@ GEXPOS8,62.5,182422.79
 
 
 Ticker: COP
-Mode: BARCHART_STYLE
-Spot: 137.33
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 848
 Net Current GEX: 22,681,492.02
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:59:33+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,137.33,0
 GFLIP,120.7399,0
@@ -966,14 +776,9 @@ GEXNEG8,110,-697444.24
 
 
 Ticker: MPC
-Mode: BARCHART_STYLE
-Spot: 376.21
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 949
 Net Current GEX: -1,920,345.56
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:56:45+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,376.21,0
 GFLIP,388.1171,0
@@ -992,14 +797,9 @@ GEXPOS8,450,919880.18
 
 
 Ticker: PR
-Mode: BARCHART_STYLE
-Spot: 21.66
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 220
 Net Current GEX: 1,060,212.04
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:30:06+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,21.66,0
 GFLIP,13.6772,0
@@ -1018,14 +818,9 @@ GEXPOS8,26,40109.23
 
 
 Ticker: LNG
-Mode: BARCHART_STYLE
-Spot: 324.61
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 596
 Net Current GEX: 24,332,641.08
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:59:59+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,324.61,0
 GFLIP,227.7393,0
@@ -1044,14 +839,9 @@ GEXPOS8,360,792763.62
 
 
 Ticker: NVDA
-Mode: BARCHART_STYLE
-Spot: 138.81
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 3462
 Net Current GEX: -398,627,163.48
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:59:59+00:00 T@2026-12-04T21:00:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,138.81,0
 GFLIP,155.4646,0
@@ -1070,14 +860,9 @@ GEXNEG8,145,-38672513.59
 
 
 Ticker: AMD
-Mode: BARCHART_STYLE
-Spot: 451.14
-Max DTE Used: 923
+DTE Used: 923
 Contracts Used: 5000
 Net Current GEX: -42,963,925.02
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:59:59+00:00 T@2026-12-04T21:00:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,451.14,0
 GFLIP,469.1509,0
@@ -1096,14 +881,9 @@ GEXNEG8,420,-10000957.01
 
 
 Ticker: MU
-Mode: BARCHART_STYLE
-Spot: 727.08
-Max DTE Used: 923
+DTE Used: 923
 Contracts Used: 8697
 Net Current GEX: 103,627,419.93
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:59:59+00:00 T@2026-12-04T21:00:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,727.08,0
 GFLIP,731.9584,0
@@ -1122,14 +902,9 @@ GEXNEG8,500,-11538530.08
 
 
 Ticker: SNDK
-Mode: BARCHART_STYLE
-Spot: 102.46
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 7990
 Net Current GEX: 893,189.03
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:59:59+00:00 T@2026-12-04T21:00:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,102.46,0
 GFLIP,99.1337,0
@@ -1148,14 +923,9 @@ GEXNEG8,62.5,-1821886.57
 
 
 Ticker: WDC
-Mode: BARCHART_STYLE
-Spot: 315.64
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 2352
 Net Current GEX: -8,171,552.51
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:59:52+00:00 T@2026-12-04T21:00:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,315.64,0
 GFLIP,339.7386,0
@@ -1174,14 +944,9 @@ GEXNEG8,270,-1027940.1
 
 
 Ticker: WEAT
-Mode: BARCHART_STYLE
-Spot: 21.22
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 189
 Net Current GEX: 3,045,310.53
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:48:02+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,21.22,0
 GFLIP,12.2199,0
@@ -1200,14 +965,9 @@ GEXPOS8,20,115757.82
 
 
 Ticker: GS
-Mode: BARCHART_STYLE
-Spot: 819.5
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 4718
 Net Current GEX: -42,889,505.59
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:59:54+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,819.5,0
 GFLIP,879.9053,0
@@ -1226,14 +986,9 @@ GEXNEG8,720,-4182292.87
 
 
 Ticker: DRAM
-Mode: BARCHART_STYLE
-Spot: 42.23
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 2038
 Net Current GEX: 18,215,827.36
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:59:57+00:00 T@2026-12-04T21:10:02+00:00
-Flip: BARCHART MODEL
 
 SPOT,42.23,0
 GFLIP,41.7958,0
@@ -1252,14 +1007,9 @@ GEXPOS8,45,1606119.13
 
 
 Ticker: IWM
-Mode: BARCHART_STYLE
-Spot: 275.8
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 3275
 Net Current GEX: -2,573,498,185.50
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:59:49+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,275.8,0
 GFLIP,285.6297,0
@@ -1278,14 +1028,9 @@ GEXNEG8,268,-107120110.71
 
 
 Ticker: GLD
-Mode: BARCHART_STYLE
-Spot: 346.91
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 4780
 Net Current GEX: 128,607,520.27
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:59:48+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,346.91,0
 GFLIP,350.8417,0
@@ -1304,14 +1049,9 @@ GEXNEG8,355,-35132604.12
 
 
 Ticker: SCHW
-Mode: BARCHART_STYLE
-Spot: 89.89
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 721
 Net Current GEX: -21,956,737.36
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:57:38+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,89.89,0
 GFLIP,96.6969,0
@@ -1330,14 +1070,9 @@ GEXNEG8,89,-1297616.78
 
 
 Ticker: CVX
-Mode: BARCHART_STYLE
-Spot: 212.31
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 726
 Net Current GEX: 36,732,992.84
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:55:45+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,212.31,0
 GFLIP,204.1983,0
@@ -1356,14 +1091,9 @@ GEXNEG8,190,-2512921.47
 
 
 Ticker: SUN
-Mode: BARCHART_STYLE
-Spot: 64.95
-Max DTE Used: 194
+DTE Used: 194
 Contracts Used: 112
 Net Current GEX: 674,040.51
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:57:07+00:00 T@2026-12-04T21:00:31+00:00
-Flip: BARCHART MODEL
 
 SPOT,64.95,0
 GFLIP,59.0888,0
@@ -1382,14 +1112,9 @@ GEXPOS8,82.5,36091.44
 
 
 Ticker: GFS
-Mode: BARCHART_STYLE
-Spot: 38.59
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 255
 Net Current GEX: -383,507.11
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:59:54+00:00 T@2026-12-04T21:00:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,38.59,0
 GFLIP,42.176,0
@@ -1408,14 +1133,9 @@ GEXPOS8,70,31872.99
 
 
 Ticker: MOAT
-Mode: BARCHART_STYLE
-Spot: 114.77
-Max DTE Used: 194
+DTE Used: 194
 Contracts Used: 62
 Net Current GEX: 333,770.50
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:30:06+00:00 T@2026-12-04T21:10:04+00:00
-Flip: BARCHART MODEL
 
 SPOT,114.77,0
 GFLIP,104.5876,0
@@ -1434,14 +1154,9 @@ GEXNEG8,101,-27875.83
 
 
 Ticker: SONY
-Mode: BARCHART_STYLE
-Spot: 26.27
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 236
 Net Current GEX: 5,966,251.63
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:56:32+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,26.27,0
 GFLIP,21.9878,0
@@ -1460,14 +1175,9 @@ GEXPOS8,32.5,63426.55
 
 
 Ticker: CAT
-Mode: BARCHART_STYLE
-Spot: 586.44
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 2123
 Net Current GEX: -19,497,966.74
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:59:22+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,586.44,0
 GFLIP,612.8575,0
@@ -1486,14 +1196,9 @@ GEXPOS8,740,2377710.4
 
 
 Ticker: RTX
-Mode: BARCHART_STYLE
-Spot: 206.26
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 691
 Net Current GEX: 26,265,447.60
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:59:53+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,206.26,0
 GFLIP,193.6387,0
@@ -1512,14 +1217,9 @@ GEXPOS8,240,1540802.79
 
 
 Ticker: AMZN
-Mode: BARCHART_STYLE
-Spot: 254.52
-Max DTE Used: 923
+DTE Used: 923
 Contracts Used: 2007
 Net Current GEX: 338,000,087.10
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:59:57+00:00 T@2026-12-04T21:00:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,254.52,0
 GFLIP,245.6969,0
@@ -1538,14 +1238,9 @@ GEXPOS8,265,28333589.5
 
 
 Ticker: NOC
-Mode: BARCHART_STYLE
-Spot: 586.8
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 766
 Net Current GEX: 9,803,633.12
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:57:05+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,586.8,0
 GFLIP,546.5668,0
@@ -1564,14 +1259,9 @@ GEXPOS8,610,859558.12
 
 
 Ticker: MOD
-Mode: BARCHART_STYLE
-Spot: 142.59
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 452
 Net Current GEX: 5,657,572.61
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:59:59+00:00 T@2026-12-04T21:10:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,142.59,0
 GFLIP,133.3388,0
@@ -1590,14 +1280,9 @@ GEXPOS8,175,54787.38
 
 
 Ticker: GOOGL
-Mode: BARCHART_STYLE
-Spot: 285.39
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 3228
 Net Current GEX: 77,750,548.18
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:59:58+00:00 T@2026-12-04T21:00:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,285.39,0
 GFLIP,285.0279,0
@@ -1616,14 +1301,9 @@ GEXPOS8,310,19520255.1
 
 
 Ticker: AVGO
-Mode: BARCHART_STYLE
-Spot: 317.18
-Max DTE Used: 776
+DTE Used: 776
 Contracts Used: 2459
 Net Current GEX: -84,399,810.49
-Source URL: E*TRADE API /v1/market/optionchains
-Data: UNVERIFIED/CLOSING Q@2026-12-04T00:59:59+00:00 T@2026-12-04T21:15:00+00:00
-Flip: BARCHART MODEL
 
 SPOT,317.18,0
 GFLIP,339.5899,0
