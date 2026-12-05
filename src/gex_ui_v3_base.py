@@ -390,7 +390,7 @@ def _overview_html(state: dict[str, Any], result_map: dict[str, Any]) -> str:
             body.append(
                 "<tr>"
                 f'<td class="sym">{html.escape(ticker)}</td>'
-                f"<td>{int(dte)}</td><td>—</td><td>—</td><td>—</td><td>—</td>"
+                f"<td>{'ALL' if dte is None else int(dte)}</td><td>—</td><td>—</td><td>—</td><td>—</td>"
                 '<td class="orange">REFRESH</td><td>—</td>'
                 "</tr>"
             )
@@ -400,7 +400,7 @@ def _overview_html(state: dict[str, Any], result_map: dict[str, Any]) -> str:
         body.append(
             "<tr>"
             f'<td class="sym">{html.escape(ticker)}</td>'
-            f"<td>{int(result['maxDte'])}</td>"
+            f"<td>{'ALL' if result.get('allExpirations') else int(result['maxDte'])}</td>"
             f"<td>{_fmt_money(result['spot'])}</td>"
             f'<td class="red">{_fmt_money(result["putWall"]["strike"])}</td>'
             f'<td class="orange">{_fmt_money(result.get("gammaFlip"))}</td>'
@@ -814,11 +814,11 @@ def _render_settings(
         with c1:
             modes = list(core.GEX_DTE_MODE_LABELS)
             selected_mode = st.selectbox(
-                "E*TRADE GEX MODE", modes,
+                "E*TRADE EXPIRATION COVERAGE", modes,
                 index=modes.index(state.get("gex_dte_mode", "CUSTOM")),
                 format_func=core.GEX_DTE_MODE_LABELS.get,
                 disabled=dte_mode_busy,
-                help="Presets include all expirations from today through the displayed maximum. They are planning presets, not a forecast or a proven win-rate setting. Custom retains your saved DTE overrides.",
+                help="Choose all available expirations or a cumulative maximum. This controls GEX aggregation, independently of your trade's expiration. Custom retains your saved DTE overrides.",
             )
             global_dte = state["global_dte"]
             if selected_mode == "CUSTOM":
@@ -844,8 +844,6 @@ def _render_settings(
         except Exception:
             st.error(f"INVALID TIMEZONE // {timezone_name}")
         else:
-            old_global = int(state["global_dte"])
-            old_mode = state.get("gex_dte_mode", "CUSTOM")
             old_wall = state["wall_value_mode"]
             old_tz = state["timezone"]
             new_wall = "NET_GEX" if wall_label == "NET" else "COMPONENT_GEX"
@@ -855,17 +853,13 @@ def _render_settings(
             state["timezone"] = timezone_name
             state = _save_state(vault_key, state)
 
-            if old_mode != selected_mode or old_wall != new_wall or old_tz != timezone_name:
+            if old_wall != new_wall or old_tz != timezone_name:
                 result_map.clear()
-            elif old_global != int(global_dte):
-                for ticker in list(result_map):
-                    if ticker not in state["dte_overrides"]:
-                        result_map.pop(ticker, None)
             st.success("GLOBAL GEX SETTINGS SAVED")
             st.rerun()
 
     active_mode = state.get("gex_dte_mode", "CUSTOM")
-    preset_active = active_mode in core.GEX_DTE_MODES
+    preset_active = active_mode != "CUSTOM"
     if preset_active:
         st.caption(
             f"E*TRADE MODE // {core.GEX_DTE_MODE_LABELS[active_mode]} // ALL SAVED TICKERS. "
@@ -913,7 +907,8 @@ def _render_settings(
 
         effective = core._effective_gex_dte(state, ticker)
         source = "MODE" if preset_active else ("OVERRIDE" if ticker in state["dte_overrides"] else "GLOBAL")
-        st.caption(f"{ticker} // ≤ {effective} DTE // {source}")
+        coverage = "ALL AVAILABLE EXPIRATIONS" if effective is None else f"≤ {effective} DTE"
+        st.caption(f"{ticker} // {coverage} // {source}")
 
     st.divider()
     st.markdown("**TICKER MANAGER**")
@@ -1068,9 +1063,12 @@ def render_gex(client: Any, vault_key: str, touch_session: Any) -> None:
     state = copy.deepcopy(state)
     state = _seed_default_tickers(vault_key, state)
     result_map = core._results(vault_key)
-    for ticker, result in list(result_map.items()):
-        if not core._result_matches_gex_dte(state, ticker, result):
-            result_map.pop(ticker, None)
+    # Preference and snapshot restoration can finish on different reruns. Hide
+    # another scope without deleting its last successful, recoverable calculation.
+    visible_results = {
+        ticker: result for ticker, result in result_map.items()
+        if core._result_matches_gex_dte(state, ticker, result)
+    }
 
     # Legacy GEX header remains here for standalone use; streamlit_app suppresses
     # it when GEX is rendered inside the terminal's shared page-header system.
@@ -1236,7 +1234,7 @@ def render_gex(client: Any, vault_key: str, touch_session: Any) -> None:
 
     if show_etrade_overview:
         with tabs["E*TRADE OVERVIEW"]:
-            state = _render_overview(client, vault_key, touch_session, state, result_map)
+            state = _render_overview(client, vault_key, touch_session, state, visible_results)
 
     with tabs["CBOE OVERVIEW"]:
         _render_cboe_overview(vault_key, state)

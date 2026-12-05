@@ -92,7 +92,8 @@ def _run_background_refresh(
 ) -> None:
     """Refresh tickers in a small parallel pool without using Streamlit APIs."""
     key = str(vault_key or "default")
-    workers = max(1, min(_BACKGROUND_MAX_WORKERS, len(tickers)))
+    limit = 4 if state_snapshot.get("gex_dte_mode") == "ALL_EXPIRATIONS" else _BACKGROUND_MAX_WORKERS
+    workers = max(1, min(limit, len(tickers)))
     thread_local = threading.local()
 
     def worker_client() -> Any:
@@ -190,7 +191,8 @@ def _start_background_refresh(
     ]
     if not tickers:
         return False
-    workers = max(1, min(_BACKGROUND_MAX_WORKERS, len(tickers)))
+    limit = 4 if state_snapshot.get("gex_dte_mode") == "ALL_EXPIRATIONS" else _BACKGROUND_MAX_WORKERS
+    workers = max(1, min(limit, len(tickers)))
 
     with _BACKGROUND_LOCK:
         existing = _BACKGROUND_JOBS.get(key)

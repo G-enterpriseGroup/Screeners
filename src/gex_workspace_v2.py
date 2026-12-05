@@ -46,7 +46,7 @@ from src.etrade_client import ETradeClient, option_expiration_dates, quote_summa
 from src.etrade_data_cache import CachedETradeClient
 from src.yfinance_options import YFinanceOptionsClient, options_market_client
 from src.gex_realized_vol import configure_tiingo_token
-from src.gex_ui import _effective_gex_dte
+from src.gex_ui import _effective_gex_dte, _gex_eligible_expirations
 from src.gex_ui_v3 import (
     background_refresh_status,
     maybe_auto_refresh_on_login as _maybe_auto_refresh_on_login_v3,
@@ -59,8 +59,8 @@ from src.gex_ui_v3 import (
 # ==============================
 # Increment this on every production GEX code push so the live Streamlit page
 # makes it obvious which build is actually deployed.
-GEX_BUILD_VERSION = "v2026.12.04.3"
-GEX_ENGINE_LABEL = "E*TRADE // ALL RETURNED STRIKES // CBOE-PARITY MATH // 20 CALC // 20 FETCH // 3.7 RPS"
+GEX_BUILD_VERSION = "v2026.12.04.4"
+GEX_ENGINE_LABEL = "E*TRADE // ALL RETURNED STRIKES // CBOE-PARITY MATH // UP TO 20 CALC // 20 FETCH // 3.7 RPS"
 
 
 def _gex_build_badge() -> str:
@@ -645,7 +645,7 @@ class _GEXBackgroundCachedClient:
         client: ETradeClient,
         namespace: str,
         raw_client_factory: Callable[[], ETradeClient],
-        dte_by_symbol: dict[str, int],
+        dte_by_symbol: dict[str, int | None],
         timezone_name: str,
     ) -> None:
         self._client = client
@@ -670,18 +670,8 @@ class _GEXBackgroundCachedClient:
         )
 
     def _prefetch_eligible_chains(self, symbol: str, payload: dict[str, Any]) -> None:
-        max_dte = int(self._dte_by_symbol.get(symbol, 45))
-        try:
-            tz = ZoneInfo(self._timezone_name)
-        except Exception:
-            tz = ZoneInfo("America/New_York")
-        today = datetime.now(tz).date()
-
-        for year, month, day in option_expiration_dates(payload):
-            expiry = datetime(year, month, day, tzinfo=tz).date()
-            dte = (expiry - today).days
-            if not (0 <= dte <= max_dte):
-                continue
+        max_dte = self._dte_by_symbol.get(symbol, 45)
+        for year, month, day, _ in _gex_eligible_expirations(option_expiration_dates(payload), max_dte):
 
             resource_key = self._chain_resource_key(
                 symbol,
@@ -885,7 +875,7 @@ def _background_client_factory(scope: dict[str, Any]) -> Callable[[], Any] | Non
         global_dte = int(state.get("global_dte", 45) or 45)
     except Exception:
         global_dte = 45
-    dte_by_symbol: dict[str, int] = {}
+    dte_by_symbol: dict[str, int | None] = {}
     for raw_symbol in state.get("tickers", []) or []:
         symbol = str(raw_symbol or "").strip().upper()
         if not symbol:
@@ -915,7 +905,7 @@ def _background_client_factory(scope: dict[str, Any]) -> Callable[[], Any] | Non
 
     def build_client(
         _cache_namespace: str = cache_namespace,
-        _dte_by_symbol: dict[str, int] = dte_by_symbol,
+        _dte_by_symbol: dict[str, int | None] = dte_by_symbol,
         _timezone_name: str = timezone_name,
     ) -> _GEXBackgroundCachedClient:
         return _GEXBackgroundCachedClient(

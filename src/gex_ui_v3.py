@@ -88,7 +88,7 @@ def _save_ticker_dte(client: Any, key: str, ticker: str, requested: int, touch: 
     state = _core._clean_state(st.session_state.get("_gex_state") or {})
     if ticker not in state["tickers"]:
         raise ValueError("This ticker is no longer in GEX.")
-    if state["gex_dte_mode"] in _core.GEX_DTE_MODES:
+    if state["gex_dte_mode"] != "CUSTOM":
         raise ValueError("Select Custom in GEX Settings before editing an individual ticker DTE.")
     if client is None:
         raise ValueError("Connect E*TRADE to load available expirations. Existing DTE was kept.")
@@ -100,8 +100,12 @@ def _save_ticker_dte(client: Any, key: str, ticker: str, requested: int, touch: 
     # overwrite the newly calculated DTE with the previous refresh snapshot.
     _proven._sync_background_results(key)
     payload = _core._call_api(client, "get_option_expirations", ticker, force_refresh=True)
-    today = datetime.now(ZoneInfo(state["timezone"])).date()
-    snapped, expiry = _nearest_expiration_dte(payload, requested, today)
+    today = _core._gex_market_now().date()
+    available = _core._gex_eligible_expirations(_core.option_expiration_dates(payload), None)
+    eligible_payload = {"OptionExpireDateResponse": {"ExpirationDate": [
+        {"year": year, "month": month, "day": day} for year, month, day, _ in available
+    ]}}
+    snapped, expiry = _nearest_expiration_dte(eligible_payload, requested, today)
     result = _core._build_gex(client, ticker, snapped, state["timezone"], state["wall_value_mode"], force_refresh=True)
     state["dte_overrides"][ticker] = snapped
     _core._save_state(key, state)
@@ -134,10 +138,10 @@ def _ticker_dte_dialog(client: Any, key: str, ticker: str, touch: Any):
     if ticker not in state["tickers"]:
         st.warning("This ticker is no longer in GEX.")
         return
-    preset_active = state["gex_dte_mode"] in _core.GEX_DTE_MODES
+    preset_active = state["gex_dte_mode"] != "CUSTOM"
     st.markdown(f"**{ticker} // MAX DTE**")
     requested = st.number_input("Days to expiration", min_value=0, max_value=3650,
-                               value=_core._effective_gex_dte(state, ticker),
+                               value=_core._effective_gex_dte(state, ticker) or 0,
                                step=1, key=f"gex_dte_input_{ticker}", disabled=preset_active)
     if preset_active:
         st.info("The selected mode applies to all E*TRADE tickers. Select Custom in Settings to edit individual DTEs.")
@@ -231,22 +235,28 @@ def _publish_etrade_master_a6(
         for ticker in (_core._normalize_ticker(value) for value in state.get("tickers", []))
         if ticker
     ]
-    failed = {_core._normalize_ticker(ticker) for ticker in (failures or {})}
-    failures = dict(failures or {})
+    publication = etrade_publication(vault_key)
+    failures = {_core._normalize_ticker(ticker): error for ticker, error in (failures or {}).items()}
+    # A single successful refresh cannot erase other tickers' failed batch reads.
+    for ticker, error in (publication.get("failures") or {}).items():
+        previous = (publication.get("failed_result_updates") or {}).get(ticker)
+        result = result_map.get(ticker) or {}
+        if ticker in tickers and (not result or result.get("updated") == previous):
+            failures.setdefault(ticker, error)
     current_results = {}
     for ticker in tickers:
         result = result_map.get(ticker)
         if _core._result_matches_gex_dte(state, ticker, result):
             current_results[ticker] = result
-        elif result:
-            failures[ticker] = "GEX mode/DTE changed. Refresh this ticker for the selected window."
+        else:
+            failures.setdefault(ticker, "Missing result or expiration coverage changed. Refresh this ticker.")
     result_map = current_results
-    publication = etrade_publication(vault_key)
-    if not any(result_map.get(ticker) and ticker not in failed for ticker in tickers):
-        publication.clear()
+    if failures or not tickers:
+        cached = _core._results(vault_key)
         publication.update(
-            status="ERROR", payload="",
-            error="No E*TRADE ticker refreshed. The last published TXT was retained.",
+            status="ERROR", refresh_required=True, failures=failures,
+            failed_result_updates={ticker: (result_map.get(ticker) or cached.get(ticker) or {}).get("updated") for ticker in failures},
+            error=f"Incomplete E*TRADE refresh: {len(failures)}/{len(tickers)} tickers need refresh. The last published TXT was retained.",
             completed_at=datetime.now().astimezone().isoformat(timespec="microseconds"),
         )
         _save_server_snapshot(vault_key)
@@ -280,7 +290,7 @@ def _publish_cached_etrade_payload(vault_key: str, state: dict[str, Any] | None 
     """Verify or retry the exact saved export without another option-chain scan."""
     publication = etrade_publication(vault_key)
     quoted = str(publication.get("payload") or "")
-    if not quoted:
+    if not quoted or publication.get("refresh_required"):
         return False
     if state is None:
         state = st.session_state.get("_gex_state")
@@ -316,8 +326,7 @@ def _render_etrade_publication_status(vault_key: str) -> None:
     state = st.session_state.get("_gex_state")
     if isinstance(state, dict):
         mode = state.get("gex_dte_mode", "CUSTOM")
-        st.caption("E*TRADE GEX MODE // " + _core.GEX_DTE_MODE_LABELS.get(mode, _core.GEX_DTE_MODE_LABELS["CUSTOM"]))
-        if publication and publication.get("status") != "REFRESHING" and (
+        if publication and publication.get("status") != "REFRESHING" and not publication.get("refresh_required") and (
             publication.get("dte_scope") != _core._gex_dte_scope(state)
             or publication.get("dte_mode", "CUSTOM") != mode
         ):
@@ -339,7 +348,7 @@ def _render_etrade_publication_status(vault_key: str) -> None:
         if publication.get("payload"):
             retry_col, download_col = st.columns(2)
             with retry_col:
-                if st.button("RETRY E*TRADE TXT", key="gexv3_etrade_retry_publish", disabled=status == "STALE"):
+                if st.button("RETRY E*TRADE TXT", key="gexv3_etrade_retry_publish", disabled=status == "STALE" or bool(publication.get("refresh_required"))):
                     _publish_cached_etrade_payload(vault_key)
                     st.rerun()
             with download_col:
@@ -348,6 +357,32 @@ def _render_etrade_publication_status(vault_key: str) -> None:
                     file_name="latest_gex.txt", mime="text/plain",
                     key="gexv3_etrade_cached_txt",
                 )
+    failures = publication.get("failures") or {}
+    if failures:
+        with st.expander(f"E*TRADE REFRESH ERRORS // {len(failures)}", expanded=False):
+            for ticker, error in failures.items():
+                st.caption(f"{ticker} // {error}")
+
+
+def _render_gex_coverage(vault_key: str, state: dict[str, Any]) -> None:
+    """Keep the actual saved coverage selectable beside the refresh workflow."""
+    mode = state["gex_dte_mode"]
+    key = f"gexv3_coverage_{vault_key}"
+    revision = (state.get("revision"), mode)
+    if st.session_state.get(key + "_revision") != revision:
+        st.session_state[key] = mode
+        st.session_state[key + "_revision"] = revision
+    busy = _etrade_export_busy(vault_key)
+    selected = st.selectbox(
+        "E*TRADE GEX PRESET // EXPIRATION COVERAGE",
+        list(_core.GEX_DTE_MODE_LABELS), key=key,
+        format_func=_core.GEX_DTE_MODE_LABELS.get, disabled=busy,
+        help="All expirations gives the broadest available positioning view. 90/120 DTE are optional cumulative windows, not trade-duration recommendations. Custom restores your saved ticker DTEs.",
+    )
+    if selected != mode and not busy:
+        state["gex_dte_mode"] = selected
+        _core._save_state(vault_key, state)
+        st.rerun()
 
 
 def _render_master_publication_status(vault_key: str) -> None:
@@ -357,6 +392,7 @@ def _render_master_publication_status(vault_key: str) -> None:
         _render_cboe_publication_status(vault_key)
     else:
         _render_etrade_publication_status(vault_key)
+    _render_gex_coverage(vault_key, state)
 
 
 def _run_background_refresh_with_master_export(
@@ -956,7 +992,7 @@ def _render_cboe_overview(
     # DTE editing and per-ticker refresh still address the original symbol.
     rendered = overview_renderer(display_state, result_map)
     markup = (
-        rendered if state.get("gex_dte_mode") in _core.GEX_DTE_MODES
+        rendered if state.get("gex_dte_mode", "CUSTOM") != "CUSTOM"
         else _inject_dte_editor_links(rendered)
     )
     _render_gex_exports(
@@ -1999,7 +2035,7 @@ def render_gex(
             current = _core._results(key)
             refresh_tickers = [
                 ticker for ticker in saved_tickers
-                if ticker in added_tickers or ticker not in current
+                if ticker in added_tickers or not _core._result_matches_gex_dte(state, ticker, current.get(ticker))
             ]
             failures: dict[str, str] = {}
             for ticker in refresh_tickers:

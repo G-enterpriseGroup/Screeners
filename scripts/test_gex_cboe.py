@@ -1227,20 +1227,22 @@ st.session_state["observed_master_source"] = state
             self.assertEqual(etrade.call_count, int(expected == "ETRADE"))
             self.assertEqual(cboe.call_count, int(expected == "CBOE"))
 
-    def test_background_completion_publishes_actual_job_results_through_canonical_export(self):
+    def test_partial_background_completion_keeps_previous_complete_txt_and_saves_successes(self):
         failures = {"QQQ": "chain unavailable"}
         state = {**self.state, "tickers": ["SPY", "QQQ"]}
         job = {"status": "DONE_WITH_ERRORS", "results": {"SPY": self.result}, "failures": failures}
+        self.path.write_text("previous-complete-published-file")
         with (patch.object(ui, "_ORIGINAL_RUN_BACKGROUND_REFRESH"),
               patch.dict(ui._proven._BACKGROUND_JOBS, {self.key: job}),
               patch.object(ui.st, "session_state", {})):
             ui._run_background_refresh_with_master_export(self.key, state, state["tickers"], lambda: None)
-        self.publish.assert_called_once()
-        payload = self.publish.call_args.args[1]
-        self.assertEqual(self.path.read_text(), payload)
-        self.assertIn("E*TRADE Exported:", payload)
-        self.assertIn("Ticker: QQQ\nERROR: chain unavailable", payload)
-        self.assertEqual(memory.etrade_publication(self.key)["failures"], failures)
+        self.publish.assert_not_called()
+        self.assertEqual(self.path.read_text(), "previous-complete-published-file")
+        self.assertEqual(core._results(self.key)["SPY"], self.result)
+        receipt = memory.etrade_publication(self.key)
+        self.assertEqual(receipt["status"], "ERROR")
+        self.assertTrue(receipt["refresh_required"])
+        self.assertIn("QQQ", receipt["failures"])
 
     def test_completed_job_keeps_polling_until_publication_finishes_then_rerenders(self):
         job = {"status": "DONE", "completed": 1, "total": 1, "updated": 1, "failures": {}}
@@ -1321,7 +1323,11 @@ class EtradeGexParityTests(unittest.TestCase):
             return copy.deepcopy(response)
 
     def setUp(self):
-        self.today = datetime.now(ZoneInfo("America/New_York")).date()
+        market_now = datetime.now(ZoneInfo("America/New_York")).replace(hour=12, minute=0, second=0, microsecond=0)
+        self.today = market_now.date()
+        clock = patch.object(core, "_gex_market_now", return_value=market_now)
+        clock.start()
+        self.addCleanup(clock.stop)
         # Every read below uses fixtures; even optional IV/HV must remain offline.
         hv = patch.object(core, "load_30d_historical_volatility", return_value={"status": "UNAVAILABLE"})
         hv.start()
@@ -1374,6 +1380,50 @@ class EtradeGexParityTests(unittest.TestCase):
             self.assertEqual(row["contractsUsed"], 250)
             self.assertEqual(row["strikeMin"], 50.0)
             self.assertEqual(row["strikeMax"], 174.0)
+
+    def test_same_day_expirations_remain_until_close_then_build_and_prefetch_exclude_them(self):
+        client, _ = self._fixture([-1, 0, 30, 90], [95, 100, 105])
+        dates = [(expiry.year, expiry.month, expiry.day) for expiry in client.expirations]
+        before = datetime.now(ZoneInfo("America/New_York")).replace(hour=16, minute=14, second=59, microsecond=0)
+        after = before.replace(hour=16, minute=15, second=0)
+        with patch.object(core, "_gex_market_now", return_value=before):
+            self.assertEqual([row[3] for row in core._gex_eligible_expirations(dates, 90)], [0, 30, 90])
+        today_key = (self.today.year, self.today.month, self.today.day)
+        client.chains[today_key] = RuntimeError("Closed 0DTE chain must not be requested")
+        scheduled = []
+        adapter = workspace._GEXBackgroundCachedClient(
+            client, "after-close-scope", lambda: client, {"SPY": 90}, "Pacific/Auckland",
+        )
+        with (patch.object(core, "_gex_market_now", return_value=after),
+              patch.object(workspace, "_schedule_gex_prefetch", side_effect=(
+                  lambda namespace, resource, key, loader: scheduled.append(key)
+              ))):
+            adapter._prefetch_eligible_chains("SPY", client.get_option_expirations("SPY"))
+            result = core._build_gex(client, "SPY", 90, "Pacific/Auckland", "NET_GEX", force_refresh=True)
+        self.assertEqual([row["dte"] for row in result["chainCoverage"]], [30, 90])
+        self.assertEqual(result["contractsUsed"], 12)
+        self.assertEqual(result["chainErrors"], [])
+        self.assertNotIn(today_key, [call[0] for call in client.calls])
+        self.assertEqual(scheduled, [
+            f"SPY:{(self.today + timedelta(days=dte)).isoformat()}:CALLPUT:ALL" for dte in (30, 90)
+        ])
+
+    def test_after_close_does_not_hide_empty_or_denied_future_expirations(self):
+        closed = datetime.now(ZoneInfo("America/New_York")).replace(hour=17, minute=0, second=0, microsecond=0)
+        for failure in ({"OptionChainResponse": {"OptionPair": []}}, RuntimeError("future chain denied")):
+            with self.subTest(failure=type(failure).__name__):
+                client, _ = self._fixture([0, 30, 90], [95, 100, 105])
+                expiry = self.today + timedelta(days=90)
+                client.chains[(expiry.year, expiry.month, expiry.day)] = failure
+                previous = {"maxDte": 90, "updated": "previous-success"}
+                results = {"SPY": previous}
+                state = {**core.DEFAULT_STATE, "tickers": ["SPY"], "global_dte": 90}
+                with (patch.object(core, "_gex_market_now", return_value=closed),
+                      patch.object(core, "_results", return_value=results)):
+                    with self.assertRaises(core._legacy.ETradeError):
+                        core._refresh_one(client, "future-chain-failure", state, "SPY", None)
+                self.assertIs(results["SPY"], previous)
+                self.assertEqual(results["SPY"]["updated"], "previous-success")
 
     def test_identical_source_inputs_match_cboe_walls_flip_and_packed_rows(self):
         for mode in ("NET_GEX", "COMPONENT_GEX"):
@@ -1692,9 +1742,28 @@ class EtradeDteModeTests(unittest.TestCase):
             self.assertEqual(job["status"], "DONE")
             self.assertEqual(job["results"], {"SPY": result})
 
+    def test_all_scope_bounds_ticker_workers_while_numeric_windows_keep_existing_concurrency(self):
+        tickers = [f"T{index}" for index in range(25)]
+        for mode, cutoff, expected in (("ALL_EXPIRATIONS", None, 4), ("A_FEW_WEEKS", 90, 20)):
+            key = f"worker-limit-{mode}"
+            state = self._state(mode, tickers)
+            with (self.subTest(mode=mode),
+                  patch.dict(ui._proven._BACKGROUND_JOBS, {}, clear=True)):
+                with patch.object(ui._proven.threading, "Thread") as thread:
+                    self.assertTrue(ui._proven._start_background_refresh(key, state, lambda: object()))
+                    thread.return_value.start.assert_called_once_with()
+                job = ui._proven._BACKGROUND_JOBS[key]
+                self.assertEqual(job["workers"], expected)
+                with patch.object(core, "_build_gex", return_value={"maxDte": cutoff}) as build:
+                    ui._ORIGINAL_RUN_BACKGROUND_REFRESH(key, state, tickers, lambda: object())
+                self.assertEqual(job["workers"], expected)
+                self.assertEqual(job["status"], "DONE")
+                self.assertEqual(build.call_count, len(tickers))
+                self.assertTrue(all(call.args[2] == cutoff for call in build.call_args_list))
+
     def test_background_factory_captures_mode_and_prefetch_matches_calculation_scope(self):
         dates = [-1, 0, 30, 89, 90, 91, 119, 120, 121]
-        for mode, cutoff in core.GEX_DTE_MODES.items():
+        for mode, cutoff in {**core.GEX_DTE_MODES, "ALL_EXPIRATIONS": None}.items():
             state = self._state(mode)
             session = {"_gex_state": state, "etrade_access_token": {
                 "oauth_token": "fixture-mode-token", "oauth_token_secret": "fixture-mode-secret",
@@ -1715,10 +1784,29 @@ class EtradeDteModeTests(unittest.TestCase):
                     lambda namespace, resource, key, loader: scheduled.append(key)
                 )):
                     adapter._prefetch_eligible_chains("SPY", client.get_option_expirations("SPY"))
-            eligible = [dte for dte in dates if 0 <= dte <= cutoff]
+            eligible = [dte for dte in dates if dte >= 0 and (cutoff is None or dte <= cutoff)]
             self.assertEqual(scheduled, [
                 f"SPY:{(self.today + timedelta(days=dte)).isoformat()}:CALLPUT:ALL" for dte in eligible
             ])
+
+    def test_all_available_expirations_have_no_artificial_dte_limit_and_match_only_all_scope(self):
+        state = self._state("ALL_EXPIRATIONS", ["SPY", "QQQ"])
+        state["dte_overrides"] = {"SPY": 60, "QQQ": 0}
+        restored = core._clean_state(copy.deepcopy(state))
+        self.assertEqual(restored["gex_dte_mode"], "ALL_EXPIRATIONS")
+        self.assertEqual(core._gex_dte_scope(restored), {"SPY": None, "QQQ": None})
+        self.assertEqual(restored["dte_overrides"], {"SPY": 60, "QQQ": 0})
+        client, _ = self._fixture([-1, 0, 30, 120, 365, 730], [95, 100, 105])
+        with patch.object(core, "_results", return_value={}):
+            result = core._refresh_one(client, "all-expirations", restored, "SPY", None)
+        self.assertTrue(result["allExpirations"])
+        self.assertEqual(result["maxDte"], 730)
+        self.assertEqual([row["dte"] for row in result["chainCoverage"]], [0, 30, 120, 365, 730])
+        self.assertEqual(result["contractsUsed"], 30)
+        self.assertTrue(core._result_matches_gex_dte(restored, "SPY", result))
+        self.assertFalse(core._result_matches_gex_dte(restored, "SPY", {"maxDte": 730}))
+        state["gex_dte_mode"] = "CUSTOM"
+        self.assertFalse(core._result_matches_gex_dte(state, "SPY", result))
 
     def test_failed_new_window_retains_old_result_timestamp_and_dte_editor_cannot_override_preset(self):
         state = self._state("SIX_EIGHT_WEEKS")
@@ -1741,7 +1829,26 @@ class EtradeDteModeTests(unittest.TestCase):
         save.assert_not_called()
         publish.assert_not_called()
 
-    def test_settings_mode_save_invalidates_old_results_preserves_custom_and_blocks_busy_change(self):
+    def test_after_close_dte_editor_snaps_to_next_unexpired_broker_date(self):
+        state = self._state()
+        client, _ = self._fixture([0, 7, 30], [95, 100, 105])
+        closed = datetime.now(ZoneInfo("America/New_York")).replace(hour=17, minute=0, second=0, microsecond=0)
+        refreshed = {"symbol": "SPY", "maxDte": 7, "updated": "fresh-after-close"}
+        with (patch.object(ui.st, "session_state", {"_gex_state": state}),
+              patch.object(core, "_gex_market_now", return_value=closed),
+              patch.object(core, "_call_api", return_value=client.get_option_expirations("SPY")),
+              patch.object(core, "_build_gex", return_value=refreshed) as build,
+              patch.object(core, "_results", return_value={}),
+              patch.object(ui._proven, "_background_job", return_value=None),
+              patch.object(ui._proven, "_sync_background_results"),
+              patch.object(ui, "_publish_current_etrade_master_a6") as publish):
+            snapped, expiry = ui._save_ticker_dte(object(), "after-close-editor", "SPY", 0, None)
+        self.assertEqual(snapped, 7)
+        self.assertEqual(expiry, self.today + timedelta(days=7))
+        self.assertEqual(build.call_args.args[2], 7)
+        publish.assert_called_once()
+
+    def test_settings_mode_save_preserves_recovery_cache_custom_and_blocks_busy_change(self):
         from streamlit.testing.v1 import AppTest
 
         state = self._state()
@@ -1757,21 +1864,21 @@ st.session_state["observed_mode_state"] = copy.deepcopy(state)
 '''
         app = AppTest.from_string(source).run()
         self.assertFalse(app.exception)
-        mode_box = next(item for item in app.selectbox if item.label == "E*TRADE GEX MODE")
-        self.assertTrue(any("few weeks" in value.lower() for value in mode_box.options))
+        mode_box = next(item for item in app.selectbox if item.label == "E*TRADE EXPIRATION COVERAGE")
+        self.assertTrue(any("90 DTE" in value for value in mode_box.options))
         mode_box.select("A_FEW_WEEKS")
         next(item for item in app.button if item.label == "SAVE GLOBAL SETTINGS").click().run()
         self.assertFalse(app.exception)
         self.assertEqual(app.session_state["observed_mode_state"]["gex_dte_mode"], "A_FEW_WEEKS")
         self.assertEqual(app.session_state["observed_mode_state"]["dte_overrides"], {"SPY": 60})
-        self.assertEqual(app.session_state["mode_results"], {})
+        self.assertEqual(app.session_state["mode_results"], {"SPY": {"maxDte": 60}})
         self.assertTrue(next(item for item in app.selectbox if item.label == "DTE OVERRIDE").disabled)
         self.assertTrue(next(item for item in app.button if item.label == "SAVE TICKER DTE").disabled)
         app.run()
-        self.assertEqual(next(item for item in app.selectbox if item.label == "E*TRADE GEX MODE").value, "A_FEW_WEEKS")
+        self.assertEqual(next(item for item in app.selectbox if item.label == "E*TRADE EXPIRATION COVERAGE").value, "A_FEW_WEEKS")
         app.session_state["mode_busy"] = True
         app.run()
-        mode_box = next(item for item in app.selectbox if item.label == "E*TRADE GEX MODE")
+        mode_box = next(item for item in app.selectbox if item.label == "E*TRADE EXPIRATION COVERAGE")
         self.assertTrue(mode_box.disabled)
         save_button = next(item for item in app.button if item.label == "SAVE GLOBAL SETTINGS")
         self.assertTrue(save_button.disabled)
@@ -1779,7 +1886,7 @@ st.session_state["observed_mode_state"] = copy.deepcopy(state)
         self.assertTrue(app.info)
         app.session_state["mode_busy"] = False
         app.run()
-        next(item for item in app.selectbox if item.label == "E*TRADE GEX MODE").select("CUSTOM")
+        next(item for item in app.selectbox if item.label == "E*TRADE EXPIRATION COVERAGE").select("CUSTOM")
         next(item for item in app.button if item.label == "SAVE GLOBAL SETTINGS").click().run()
         self.assertFalse(app.exception)
         restored = app.session_state["observed_mode_state"]
@@ -1791,7 +1898,7 @@ st.session_state["observed_mode_state"] = copy.deepcopy(state)
         }
         app.run()
         self.assertFalse(app.exception)
-        self.assertEqual(next(item for item in app.selectbox if item.label == "E*TRADE GEX MODE").value,
+        self.assertEqual(next(item for item in app.selectbox if item.label == "E*TRADE EXPIRATION COVERAGE").value,
                          "SIX_EIGHT_WEEKS")
 
 
@@ -1837,7 +1944,102 @@ class EtradeDteModePublicationTests(unittest.TestCase):
         self.assertEqual(self.path.read_text(), "previous-published-window")
         self.assertEqual(memory.etrade_publication(self.key)["status"], "ERROR")
 
-    def test_main_renderer_excludes_restored_wrong_window_before_showing_overview(self):
+    def test_incomplete_master_rejects_missing_empty_and_wrong_scope_tickers(self):
+        self.state["tickers"] = ["SPY", "QQQ"]
+        for other in (None, {}, {**self.result, "symbol": "QQQ", "maxDte": 90}):
+            with self.subTest(other=other):
+                results = {"SPY": self.result}
+                if other is not None:
+                    results["QQQ"] = other
+                self.path.write_text("previous-complete-txt")
+                with patch.object(ui.st, "session_state", {"_gex_state": self.state}):
+                    self.assertFalse(ui._publish_etrade_master_a6(self.key, self.state, results))
+                self.publish.assert_not_called()
+                self.assertEqual(self.path.read_text(), "previous-complete-txt")
+                receipt = memory.etrade_publication(self.key)
+                self.assertTrue(receipt["refresh_required"])
+                self.assertIn("QQQ", receipt["failures"])
+
+    def test_partial_batch_cannot_be_republished_by_one_manual_success_until_all_failures_recover(self):
+        self.state["tickers"] = ["SPY", "QQQ"]
+        results = core._results(self.key)
+        results["QQQ"] = {**self.result, "symbol": "QQQ"}
+        with patch.object(ui.st, "session_state", {"_gex_state": self.state}):
+            self.assertTrue(ui._publish_current_etrade_master_a6(self.key, self.state))
+        complete_payload = self.path.read_text()
+        self.publish.reset_mock()
+        refreshed = {**self.result, "spot": 101.0, "updated": "2026-12-04T12:01:00-05:00"}
+        job = {"status": "DONE_WITH_ERRORS", "results": {"SPY": refreshed},
+               "failures": {"QQQ": "future expiration unavailable"}}
+        with (patch.object(ui, "_ORIGINAL_RUN_BACKGROUND_REFRESH"),
+              patch.dict(ui._proven._BACKGROUND_JOBS, {self.key: job}),
+              patch.object(ui.st, "session_state", {"_gex_state": self.state})):
+            ui._run_background_refresh_with_master_export(self.key, self.state, self.state["tickers"], lambda: None)
+            self.assertEqual(results["SPY"]["updated"], refreshed["updated"])
+            self.assertEqual(self.path.read_text(), complete_payload)
+            # SPY succeeding again must not silently erase QQQ's failed read.
+            results["SPY"] = {**refreshed, "updated": "2026-12-04T12:02:00-05:00"}
+            self.assertFalse(ui._publish_current_etrade_master_a6(self.key, self.state))
+            self.assertFalse(ui._publish_cached_etrade_payload(self.key, self.state))
+            self.publish.assert_not_called()
+            self.assertEqual(self.path.read_text(), complete_payload)
+            receipt = memory.etrade_publication(self.key)
+            self.assertEqual(set(receipt["failures"]), {"QQQ"})
+            self.assertTrue(receipt["refresh_required"])
+            results["QQQ"] = {**results["QQQ"], "updated": "2026-12-04T12:03:00-05:00"}
+            self.assertTrue(ui._publish_current_etrade_master_a6(self.key, self.state))
+        self.publish.assert_called_once()
+        payload = self.publish.call_args.args[1]
+        self.assertEqual(self.path.read_text(), payload)
+        self.assertNotEqual(payload, complete_payload)
+        self.assertEqual(payload.count("Ticker: "), 2)
+        self.assertNotIn("ERROR:", payload)
+        self.assertEqual(receipt["status"], "OK")
+        self.assertFalse(receipt.get("refresh_required"))
+
+    def test_always_visible_coverage_picker_coexists_with_settings_and_preserves_recovered_cache(self):
+        from streamlit.testing.v1 import AppTest
+
+        observed = []
+        cached = copy.deepcopy(core._results(self.key))
+
+        def overview(client, key, touch, state, result_map):
+            observed.append(copy.deepcopy(result_map))
+            return state
+
+        source = f'from src import gex_ui_v3 as ui\nui.render_gex(None, {self.key!r}, None)'
+        with (patch.object(ui, "hydrate_gex_snapshots", return_value=True),
+              patch.object(ui, "persist_gex_snapshots"),
+              patch.object(base, "_render_overview", side_effect=overview),
+              patch.object(ui, "_render_cboe_overview"),
+              patch.object(ui, "_render_morningstar_gex")):
+            app = AppTest.from_string(source)
+            app.session_state["_gex_state"] = copy.deepcopy(self.state)
+            app.session_state["_gex_last_subtab"] = "SETTINGS"
+            app.run()
+            self.assertFalse(app.exception)
+            picker = next(item for item in app.selectbox if item.label == "E*TRADE GEX PRESET // EXPIRATION COVERAGE")
+            self.assertEqual(picker.value, "CUSTOM")
+            self.assertIn("All available expirations", picker.options)
+            self.assertFalse(any("few weeks" in option.lower() or "6–8 weeks" in option for option in picker.options))
+            self.assertTrue(any(item.label == "E*TRADE EXPIRATION COVERAGE" for item in app.selectbox))
+            picker.select("ALL_EXPIRATIONS").run()
+            self.assertFalse(app.exception)
+            self.assertEqual(app.session_state["_gex_state"]["gex_dte_mode"], "ALL_EXPIRATIONS")
+            self.assertEqual(observed[-1], {})
+            self.assertEqual(core._results(self.key), cached)
+            next(item for item in app.selectbox
+                 if item.label == "E*TRADE GEX PRESET // EXPIRATION COVERAGE").select("CUSTOM").run()
+            self.assertFalse(app.exception)
+            self.assertEqual(observed[-1], cached)
+            self.assertEqual(core._results(self.key), cached)
+            with patch.object(ui, "_etrade_export_busy", return_value=True):
+                app.run()
+                self.assertFalse(app.exception)
+                self.assertTrue(next(item for item in app.selectbox
+                                     if item.label == "E*TRADE GEX PRESET // EXPIRATION COVERAGE").disabled)
+
+    def test_main_renderer_filters_view_without_deleting_recovery_cache_across_hydration(self):
         from streamlit.testing.v1 import AppTest
 
         self.state.update(gex_dte_mode="A_FEW_WEEKS", tickers=["SPY", "QQQ"])
@@ -1860,10 +2062,16 @@ class EtradeDteModePublicationTests(unittest.TestCase):
               patch.object(base, "_render_settings", side_effect=lambda key, state, values: state),
               patch.object(base, "_render_notes", side_effect=lambda key, state: state)):
             app = AppTest.from_string(source).run()
+            self.assertFalse(app.exception)
+            self.assertTrue(observed)
+            self.assertEqual(set(observed[-1]), {"QQQ"})
+            self.assertEqual(set(results), {"SPY", "QQQ"})
+            self.assertEqual(results["SPY"]["maxDte"], 60)
+            self.state.update(gex_dte_mode="CUSTOM", dte_overrides={"SPY": 60, "QQQ": 90})
+            app.run()
         self.assertFalse(app.exception)
-        self.assertTrue(observed)
-        self.assertEqual(set(observed[-1]), {"QQQ"})
-        self.assertEqual(observed[-1]["QQQ"]["maxDte"], 90)
+        self.assertEqual(set(observed[-1]), {"SPY", "QQQ"})
+        self.assertEqual(observed[-1]["SPY"]["maxDte"], 60)
 
     def test_actual_published_txt_records_mode_and_scope_without_changing_pine_rows(self):
         for mode, cutoff in core.GEX_DTE_MODES.items():
@@ -1943,7 +2151,7 @@ class EtradeDteModePublicationTests(unittest.TestCase):
         self.assertEqual(receipt["status"], "OK")
         self.assertEqual(receipt["dte_mode"], "A_FEW_WEEKS")
         self.assertEqual(receipt["dte_scope"], old_scope)
-        self.assertIn("GEX Mode: A few weeks // 0–90 DTE", receipt["payload"])
+        self.assertIn(f"GEX Mode: {core.GEX_DTE_MODE_LABELS['A_FEW_WEEKS']}", receipt["payload"])
         self.assertNotEqual(receipt["payload"], old_payload)
         app.run()
         self.assertFalse(app.exception)
