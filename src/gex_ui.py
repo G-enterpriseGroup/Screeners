@@ -688,6 +688,33 @@ def _estimate_gamma_flip(
     return _estimate_apps_script_gamma_flip(contracts, spot)
 
 
+def _recover_profile_iv(
+    client: Any, symbol: str, report: dict[str, Any], *, force_refresh: bool = False,
+) -> dict[str, Any]:
+    """Retrieve missing reported IV for the unchanged nearest-strike contracts."""
+    if not _quality.profile_iv_missing_sides(report):
+        return report
+    expiry = date.fromisoformat(report["expiration"])
+    strike = report["profileIv"]["strike"]
+    for source, method in (("OPTION_QUOTE", "get_option_quotes"), ("TARGETED_CHAIN", "get_profile_iv_chain")):
+        sides = _quality.profile_iv_missing_sides(report)
+        if not sides:
+            break
+        payload, error = None, None
+        try:
+            kwargs = {"sides": tuple(sides)} if source == "OPTION_QUOTE" else {}
+            payload = _legacy._call_api(
+                client, method, symbol, expiry.year, expiry.month, expiry.day, strike,
+                force_refresh=force_refresh, **kwargs,
+            )
+        except Exception as exc:
+            error = " ".join(str(exc).split())[:500] or type(exc).__name__
+        report = _quality.apply_profile_iv_recovery(
+            report, payload, symbol=symbol, source=source, now=_gex_market_now(), error=error,
+        )
+    return report
+
+
 def _build_gex(
     client: Any,
     symbol: str,
@@ -805,6 +832,9 @@ def _build_gex(
                 parsed, quality_report = _quality.parse_chain(
                     chain, symbol=symbol, expiration=f"{year:04d}-{month:02d}-{day:02d}",
                     dte=dte, spot=spot, now=_gex_market_now(),
+                )
+                quality_report = _recover_profile_iv(
+                    client, symbol, quality_report, force_refresh=force_refresh,
                 )
                 quality_reports.append(quality_report)
             chain_coverage.append({

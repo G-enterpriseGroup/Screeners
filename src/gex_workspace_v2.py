@@ -36,8 +36,10 @@ import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime
+from decimal import Decimal
 from functools import wraps
 from typing import Any, Callable
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import streamlit as st
@@ -59,7 +61,7 @@ from src.gex_ui_v3 import (
 # ==============================
 # Increment this on every production GEX code push so the live Streamlit page
 # makes it obvious which build is actually deployed.
-GEX_BUILD_VERSION = "v2026.12.05.5"
+GEX_BUILD_VERSION = "v2026.12.06.1"
 GEX_ENGINE_LABEL = "E*TRADE // GAMMA WALLS // BARCHART CLIENT FLIP MODEL // FRESH BATCH // 20 FETCH // 3.7 RPS"
 
 
@@ -362,6 +364,8 @@ _GEX_BACKGROUND_TTLS = {
     "quote": 5 * 60,
     "option_expirations": 6 * 60 * 60,
     "option_chain": 5 * 60,
+    "option_iv_quote": 5 * 60,
+    "profile_iv_chain": 5 * 60,
 }
 _GEX_BACKGROUND_CACHE_RETENTION = 24 * 60 * 60
 _GEX_BACKGROUND_CACHE_LIMIT = 1200
@@ -606,11 +610,55 @@ def _schedule_gex_batch_quotes(
         return future
 
 
+def _gex_option_iv_request(
+    symbol: str, year: int, month: int, day: int, strike: float,
+    sides: tuple[str, ...] | None,
+) -> tuple[str, dict[str, Any]]:
+    """Request reported IV for the fixed contract, separately from equity quotes."""
+    symbol = str(symbol).strip().upper()
+    expiry = datetime(int(year), int(month), int(day))
+    strike_value = Decimal(str(strike))
+    if not symbol or not strike_value.is_finite() or strike_value <= 0:
+        raise ValueError("An exact underlying, expiry and positive strike are required for option IV.")
+    strike_text = format(strike_value.normalize(), "f")
+    if sides is not None:
+        if not sides or len(set(sides)) != len(sides) or any(side not in {"C", "P"} for side in sides):
+            raise ValueError("Option IV quotes require unique C/P sides.")
+        symbols = [
+            f"{symbol}:{expiry.year:04d}:{expiry.month:02d}:{expiry.day:02d}:"
+            f"{'CALL' if side == 'C' else 'PUT'}:{strike_text}"
+            for side in sides
+        ]
+        return "/v1/market/quote/" + quote(",".join(symbols), safe=""), {"detailFlag": "OPTIONS"}
+    return "/v1/market/optionchains", {
+        "symbol": symbol, "expiryYear": expiry.year, "expiryMonth": expiry.month,
+        "expiryDay": expiry.day, "strikePriceNear": strike_text, "noOfStrikes": 2,
+        "chainType": "CALLPUT", "includeWeekly": "true", "skipAdjusted": "true",
+        "optionCategory": "STANDARD", "priceType": "ALL",
+    }
+
+
 class _GEXForegroundMarketClient:
     """Use live reads and the shared MARKET gate for manual GEX refreshes."""
 
     def __init__(self, client: ETradeClient) -> None:
         self._client = client
+
+    def get_option_quotes(
+        self, symbol: str, year: int, month: int, day: int, strike: float,
+        *, sides: tuple[str, ...] = ("C", "P"), force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        path, params = _gex_option_iv_request(symbol, year, month, day, strike, sides)
+        _gex_market_rate_gate()
+        return self._client._get(path, params)
+
+    def get_profile_iv_chain(
+        self, symbol: str, year: int, month: int, day: int, strike: float,
+        *, force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        path, params = _gex_option_iv_request(symbol, year, month, day, strike, None)
+        _gex_market_rate_gate()
+        return self._client._get(path, params)
 
     def __getattr__(self, name: str) -> Any:
         target = getattr(self._client, name)
@@ -652,6 +700,30 @@ class _GEXBackgroundCachedClient:
         self._raw_client_factory = raw_client_factory
         self._dte_by_symbol = dict(dte_by_symbol)
         self._timezone_name = str(timezone_name or "America/New_York")
+
+    def _read_profile_iv(
+        self, symbol: str, year: int, month: int, day: int, strike: float,
+        sides: tuple[str, ...] | None,
+    ) -> dict[str, Any]:
+        path, params = _gex_option_iv_request(symbol, year, month, day, strike, sides)
+        kind = "option_iv_quote" if sides is not None else "profile_iv_chain"
+        resource_key = path + "?" + "&".join(f"{key}={value}" for key, value in sorted(params.items()))
+        return _gex_cached_market_read(
+            self._namespace, kind, resource_key,
+            lambda: self._client._get(path, params),
+        )
+
+    def get_option_quotes(
+        self, symbol: str, year: int, month: int, day: int, strike: float,
+        *, sides: tuple[str, ...] = ("C", "P"), force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        return self._read_profile_iv(symbol, year, month, day, strike, sides)
+
+    def get_profile_iv_chain(
+        self, symbol: str, year: int, month: int, day: int, strike: float,
+        *, force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        return self._read_profile_iv(symbol, year, month, day, strike, None)
 
     @staticmethod
     def _chain_resource_key(
