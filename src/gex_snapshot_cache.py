@@ -146,8 +146,8 @@ def _read_server_snapshot(vault_key: str) -> None:
 
 
 def _snapshot_state(vault_key: str) -> dict:
-    state = {"cboe": cboe_snapshot(vault_key), "etrade": gex_ui._results(vault_key)}
-    publication = etrade_publication(vault_key)
+    state = {"cboe": cboe_snapshot(vault_key), "etrade": gex_ui._results(vault_key).copy()}
+    publication = etrade_publication(vault_key).copy()
     if publication:
         state["etrade_publication"] = publication
     basket = cboe_snapshot(vault_key + ":morningstar")
