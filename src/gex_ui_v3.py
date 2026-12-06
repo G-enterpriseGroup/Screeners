@@ -35,8 +35,10 @@ import json
 import math
 import os
 import re
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime
+from functools import wraps
 from zoneinfo import ZoneInfo
 from urllib.parse import urlencode
 from pathlib import Path
@@ -172,6 +174,34 @@ _MASTER_A6_STATIC_PATH = (
     Path(__file__).resolve().parents[1] / "static" / "latest_gex.txt"
 )
 _ORIGINAL_RUN_BACKGROUND_REFRESH = _proven._run_background_refresh
+_ETRADE_PUBLICATION_LOCK = threading.RLock()
+_ETRADE_PUBLICATION_ATTEMPTS: dict[str, dict[str, Any]] = {}
+
+
+def _etrade_publication_active(vault_key: str) -> bool:
+    with _ETRADE_PUBLICATION_LOCK:
+        return bool(_ETRADE_PUBLICATION_ATTEMPTS.get(str(vault_key or "default")))
+
+
+def _guard_etrade_publication(publish):
+    """Keep one live publisher per vault; persisted PENDING is not a live lock."""
+    @wraps(publish)
+    def guarded(vault_key: str, *args: Any, **kwargs: Any) -> bool:
+        key = str(vault_key or "default")
+        with _ETRADE_PUBLICATION_LOCK:
+            attempt = _ETRADE_PUBLICATION_ATTEMPTS.setdefault(key, {"lock": threading.RLock(), "depth": 0})
+            if not attempt["lock"].acquire(blocking=False):
+                return False
+            attempt["depth"] += 1
+        try:
+            return publish(vault_key, *args, **kwargs)
+        finally:
+            with _ETRADE_PUBLICATION_LOCK:
+                attempt["depth"] -= 1
+                attempt["lock"].release()
+                if not attempt["depth"]:
+                    _ETRADE_PUBLICATION_ATTEMPTS.pop(key, None)
+    return guarded
 
 def _gex_github_token() -> str:
     """Resolve credentials at publish time, not at Streamlit module import."""
@@ -299,7 +329,7 @@ def _render_selected_quality(ticker: str, result: dict[str, Any]) -> None:
 
 def _etrade_export_busy(vault_key: str) -> bool:
     job = _proven._background_job(vault_key)
-    return bool(job and (
+    return _etrade_publication_active(vault_key) or bool(job and (
         job.get("status") in {"QUEUED", "RUNNING"}
         or etrade_publication(vault_key).get("status") in {"REFRESHING", "PENDING"}
     ))
@@ -341,6 +371,7 @@ def _publish_current_etrade_master_a6(
     return _publish_etrade_master_a6(key, state, _core._results(key), failures)
 
 
+@_guard_etrade_publication
 def _publish_etrade_master_a6(
     vault_key: str,
     state: dict[str, Any],
@@ -437,6 +468,7 @@ def _publish_etrade_master_a6(
     return _publish_cached_etrade_payload(vault_key, state)
 
 
+@_guard_etrade_publication
 def _publish_cached_etrade_payload(vault_key: str, state: dict[str, Any] | None = None) -> bool:
     """Verify or retry the exact saved export without another option-chain scan."""
     publication = etrade_publication(vault_key)
@@ -479,7 +511,7 @@ def _publish_cached_etrade_payload(vault_key: str, state: dict[str, Any] | None 
 
 
 def _render_etrade_publication_status(vault_key: str) -> None:
-    publication = copy.deepcopy(etrade_publication(vault_key))
+    publication = copy.deepcopy(etrade_publication(vault_key).copy())
     st.caption(
         "TRADINGVIEW DEFAULT // E*TRADE // "
         f"[RAW TXT ↗]({_cache_busted_txt_url(_etrade_raw_txt_url(vault_key))})"
@@ -519,7 +551,7 @@ def _render_etrade_publication_status(vault_key: str) -> None:
         if publication.get("payload"):
             retry_col, download_col = st.columns(2)
             with retry_col:
-                if st.button("RETRY E*TRADE TXT", key="gexv3_etrade_retry_publish", disabled=status == "STALE" or bool(publication.get("refresh_required"))):
+                if st.button("RETRY E*TRADE TXT", key="gexv3_etrade_retry_publish", disabled=status == "STALE" or bool(publication.get("refresh_required")) or _etrade_publication_active(vault_key)):
                     _publish_cached_etrade_payload(vault_key)
                     st.rerun()
             with download_col:
@@ -2054,6 +2086,8 @@ def _maybe_start_login_auto_refresh(
         # A manual Refresh All started first; treat it as satisfying this login.
         st.session_state[marker_key] = login_marker
         return False
+    if _etrade_export_busy(vault_key):
+        return False
 
     started = _proven._start_background_refresh(
         vault_key,
@@ -2147,11 +2181,14 @@ def render_gex(
     original_button = st.button
 
     def overview_with_iv_rank(state: dict[str, Any], result_map: dict[str, Any]) -> str:
-        saved_state = _core._apply_iv_rank_history(vault_key, state, result_map)
+        # IV Rank annotations belong to this render, not shared snapshot inputs.
+        display_results = {ticker: dict(result) if isinstance(result, dict) else result
+                           for ticker, result in result_map.copy().items()}
+        saved_state = _core._apply_iv_rank_history(vault_key, state, display_results)
         if saved_state is not state:
             state.clear()
             state.update(saved_state)
-        return _inject_dte_editor_links(original_overview(state, result_map))
+        return _inject_dte_editor_links(original_overview(state, display_results))
 
     def remove_with_iv_rank(
         key: str,

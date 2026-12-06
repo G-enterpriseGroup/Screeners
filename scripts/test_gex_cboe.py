@@ -1109,6 +1109,304 @@ class EtradePublicationTests(unittest.TestCase):
         self.state = core._clean_state({**core.DEFAULT_STATE, "tickers": ["SPY"]})
         core._results(self.key).update(SPY=copy.deepcopy(self.result))
 
+    def test_overview_iv_rank_metadata_uses_display_copies_preserving_cached_results(self):
+        cached = core._results(self.key)
+        cached["SPY"]["representativeIv"] = .3
+        original = copy.deepcopy(cached)
+        state = copy.deepcopy(self.state)
+        state["iv_history"] = {"SPY": [{"date": self.result["updated"][:10], "iv": .3}]}
+        displayed = []
+
+        def table(table_state, results):
+            displayed.append(results)
+            return "<table></table>"
+
+        def renderer(client, key, touch, **kwargs):
+            base._overview_html(state, cached)
+
+        with (GexRenderIsolationTests()._render_environment(renderer),
+              patch.object(base, "_overview_html", side_effect=table)):
+            ui.render_gex(None, self.key, None)
+        self.assertEqual(cached, original)
+        self.assertEqual(displayed[0]["SPY"]["ivRankDisplay"], "IV 30.0% | 1/10")
+        self.assertEqual(displayed[0]["SPY"]["ivRankHistoryCount"], 1)
+        self.assertIsNot(displayed[0]["SPY"], cached["SPY"])
+        self.assertIs(displayed[0]["SPY"]["dataQuality"], cached["SPY"]["dataQuality"])
+        self.assertEqual({name: value for name, value in displayed[0]["SPY"].items()
+                          if not name.startswith("ivRank")}, original["SPY"])
+
+    def test_prepublication_snapshot_survives_concurrent_production_overview_iv_rank(self):
+        fresh = dict(copy.deepcopy(self.result), representativeIv=.3)
+        state = copy.deepcopy(self.state)
+        state["iv_history"] = {"SPY": [{"date": fresh["updated"][:10], "iv": .3}]}
+        cached = core._results(self.key)
+        job = {"status": "DONE", "results": {"SPY": fresh}, "failures": {}}
+        receipt = memory.etrade_publication(self.key)
+        entered, release = threading.Event(), threading.Event()
+        outcome, saves, stopped_stack = [], [], []
+        save_snapshot = ui._save_server_snapshot
+
+        def save(*args, **kwargs):
+            saves.append(receipt.get("status"))
+            return save_snapshot(*args, **kwargs)
+
+        def trace(frame, event, arg):
+            if (event == "line" and frame.f_code is copy._deepcopy_dict.__code__
+                    and frame.f_locals.get("x") is cached.get("SPY")
+                    and "key" in frame.f_locals and receipt.get("status") == "PENDING"
+                    and not entered.is_set()):
+                caller = frame
+                while caller is not None:
+                    stopped_stack.append(caller.f_code.co_name)
+                    caller = caller.f_back
+                entered.set()
+                if not release.wait(5):
+                    raise RuntimeError("Snapshot scheduler barrier timed out")
+            return trace
+
+        def publish():
+            sys.settrace(trace)
+            try:
+                ui._run_background_refresh_with_master_export(self.key, state, ["SPY"], lambda: None)
+                outcome.append("completed")
+            except BaseException as exc:
+                outcome.append(exc)
+            finally:
+                sys.settrace(None)
+
+        def renderer(client, key, touch, **kwargs):
+            base._overview_html(state, cached)
+
+        with (patch.dict(ui._proven._BACKGROUND_JOBS, {self.key: job}),
+              patch.object(ui, "_ORIGINAL_RUN_BACKGROUND_REFRESH"),
+              patch.object(ui, "_save_server_snapshot", side_effect=save),
+              GexRenderIsolationTests()._render_environment(renderer)):
+            worker = threading.Thread(target=publish, name="snapshot-publication")
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(5), "Pretransport PENDING snapshot was not reached")
+                self.assertEqual(receipt["status"], "PENDING")
+                self.publish.assert_not_called()
+                self.assertTrue(ui._etrade_export_busy(self.key))
+                ui.render_gex(None, self.key, None)
+                release.set()
+                worker.join(5)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(outcome, ["completed"])
+                self.assertEqual(receipt["status"], "OK")
+                self.assertFalse(ui._etrade_export_busy(self.key))
+                self.assertEqual(saves, ["REFRESHING", "PENDING", "OK"])
+                self.assertTrue({"_run_background_refresh_with_master_export", "_publish_etrade_master_a6",
+                                 "_publish_cached_etrade_payload", "_save_server_snapshot"}.issubset(stopped_stack))
+                self.assertEqual(cached["SPY"], fresh)
+                self.publish.assert_called_once_with("fixture-token", self.path.read_text())
+                self.assertEqual(base._packed_gamma_lines(cached["SPY"]), base._packed_gamma_lines(fresh))
+            finally:
+                release.set()
+                worker.join(5)
+
+    def test_receipt_snapshot_and_status_readers_survive_actual_publisher_commit_handoff(self):
+        for reader in ("snapshot", "status"):
+            with self.subTest(reader=reader):
+                receipt = memory.etrade_publication(self.key)
+                entered, uploaded, finished = threading.Event(), threading.Event(), threading.Event()
+                outcome, shared = [], {}
+
+                def upload(token, payload):
+                    uploaded.set()
+                    if not entered.wait(5):
+                        raise RuntimeError("Receipt reader did not reach the scheduler barrier")
+                    return self.commit
+
+                def publish():
+                    try:
+                        outcome.append(ui._publish_etrade_master_a6(self.key, self.state, {"SPY": self.result}))
+                    except BaseException as exc:
+                        outcome.append(exc)
+                    finally:
+                        finished.set()
+
+                def trace(frame, event, arg):
+                    value = frame.f_locals.get("x")
+                    if (event == "line" and frame.f_code is copy._deepcopy_dict.__code__
+                            and isinstance(value, dict) and "key" in frame.f_locals
+                            and value.get("qualityAttestation") is shared.get("attestation")
+                            and "qualityAttestation" in value and not entered.is_set()):
+                        entered.set()
+                        if not finished.wait(5):
+                            raise RuntimeError("Publisher did not complete the commit handoff")
+                    return trace
+
+                self.publish.reset_mock()
+                self.publish.side_effect = upload
+                with (patch.object(ui.st, "session_state", {}), patch.object(ui.st, "caption"),
+                      patch.object(ui.st, "error"), patch.object(ui.st, "button", return_value=False),
+                      patch.object(ui.st, "download_button"),
+                      patch.object(ui.st, "columns", return_value=[ExitStack(), ExitStack()])):
+                    worker = threading.Thread(target=publish, name="receipt-commit-publisher")
+                    worker.start()
+                    try:
+                        self.assertTrue(uploaded.wait(5), "Actual publisher did not reach transport")
+                        self.assertEqual(receipt["status"], "PENDING")
+                        shared["attestation"] = receipt["qualityAttestation"]
+                        sys.settrace(trace)
+                        try:
+                            if reader == "snapshot":
+                                snapshot = memory._snapshot_state(self.key)
+                                self.assertEqual(snapshot["etrade_publication"]["status"], "PENDING")
+                                self.assertNotIn("commit", snapshot["etrade_publication"])
+                                self.assertEqual(snapshot["etrade_publication"]["payload"], receipt["payload"])
+                            else:
+                                ui._render_etrade_publication_status(self.key)
+                        finally:
+                            sys.settrace(None)
+                        self.assertTrue(entered.is_set(), "Receipt deepcopy was not interrupted")
+                        worker.join(5)
+                        self.assertFalse(worker.is_alive())
+                        self.assertEqual(outcome, [True])
+                        self.assertEqual(receipt["status"], "OK")
+                        self.assertFalse(ui._etrade_publication_active(self.key))
+                        self.publish.assert_called_once_with("fixture-token", self.path.read_text())
+                    finally:
+                        sys.settrace(None)
+                        entered.set()
+                        worker.join(5)
+
+    def test_etrade_snapshot_root_survives_actual_cache_writer_adding_ticker(self):
+        cached = core._results(self.key)
+        entered, finished = threading.Event(), threading.Event()
+        outcome = []
+        added = {"symbol": "QQQ", "updated": self.result["updated"]}
+
+        def write():
+            try:
+                if not entered.wait(5):
+                    raise RuntimeError("E*TRADE result reader did not reach the scheduler barrier")
+                outcome.append(memory._save_server_snapshot(self.key, etrade_results={"QQQ": added}))
+            except BaseException as exc:
+                outcome.append(exc)
+            finally:
+                finished.set()
+
+        def trace(frame, event, arg):
+            value = frame.f_locals.get("x")
+            if (event == "line" and frame.f_code is copy._deepcopy_dict.__code__
+                    and isinstance(value, dict) and "key" in frame.f_locals
+                    and value.get("SPY") is cached["SPY"] and not entered.is_set()):
+                entered.set()
+                if not finished.wait(5):
+                    raise RuntimeError("E*TRADE result writer did not finish")
+            return trace
+
+        worker = threading.Thread(target=write, name="snapshot-result-writer")
+        worker.start()
+        try:
+            sys.settrace(trace)
+            try:
+                snapshot = memory._snapshot_state(self.key)
+            finally:
+                sys.settrace(None)
+            self.assertTrue(entered.is_set(), "E*TRADE result deepcopy was not interrupted")
+            worker.join(5)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(outcome, [True])
+            self.assertEqual(set(snapshot["etrade"]), {"SPY"})
+            self.assertEqual(snapshot["etrade"]["SPY"], self.result)
+            self.assertEqual(set(cached), {"SPY", "QQQ"})
+            self.assertEqual(cached["QQQ"], added)
+        finally:
+            sys.settrace(None)
+            entered.set()
+            worker.join(5)
+
+    def test_active_publication_blocks_retry_new_receipt_and_fresh_login(self):
+        entered, release = threading.Event(), threading.Event()
+        uploads, outcome = [], []
+
+        def upload(token, payload):
+            uploads.append(payload)
+            if len(uploads) == 1:
+                entered.set()
+                if not release.wait(5):
+                    raise RuntimeError("Publication scheduler barrier timed out")
+            return self.commit
+
+        def publish():
+            outcome.append(ui._publish_etrade_master_a6(self.key, self.state, {"SPY": self.result}))
+
+        self.publish.side_effect = upload
+        with (patch.object(ui.st, "session_state", {}),
+              patch.object(ui._proven, "_background_job", return_value={"status": "DONE"}),
+              patch.object(ui._proven, "_start_background_refresh", return_value=True) as start):
+            worker = threading.Thread(target=publish, name="active-publication")
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                receipt = memory.etrade_publication(self.key)
+                pending = copy.deepcopy(receipt)
+                self.assertFalse(ui._publish_cached_etrade_payload(self.key, self.state))
+                newer = dict(self.result, netCurrent=self.result["netCurrent"] + 1)
+                self.assertFalse(ui._publish_etrade_master_a6(self.key, self.state, {"SPY": newer}))
+                self.assertEqual(receipt, pending)
+                self.assertEqual(len(uploads), 1)
+                other_key = self.key + "-independent"
+                self.assertTrue(ui._publish_etrade_master_a6(other_key, self.state, {"SPY": self.result}))
+                self.assertEqual(memory.etrade_publication(other_key)["status"], "OK")
+                self.assertEqual(receipt, pending)
+                self.assertTrue(ui._etrade_publication_active(self.key))
+                self.assertFalse(ui._etrade_publication_active(other_key))
+                self.assertFalse(ui._maybe_start_login_auto_refresh(
+                    self.key, self.state, object(), lambda: None, "new-login", None, rerun_on_start=False))
+                start.assert_not_called()
+                with (patch.object(ui.st, "caption"), patch.object(ui.st, "error"),
+                      patch.object(ui.st, "columns", return_value=[ExitStack(), ExitStack()]),
+                      patch.object(ui.st, "button", return_value=False) as button,
+                      patch.object(ui.st, "download_button")):
+                    ui._render_etrade_publication_status(self.key)
+                self.assertTrue(button.call_args.kwargs["disabled"])
+                release.set()
+                worker.join(5)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(outcome, [True])
+                self.assertEqual(receipt["status"], "OK")
+                self.assertEqual(receipt["commitPayloadSha256"], receipt["payloadSha256"])
+                self.assertFalse(ui._etrade_export_busy(self.key))
+            finally:
+                release.set()
+                worker.join(5)
+
+    def test_publication_guard_releases_on_exception_and_orphan_pending_remains_retryable(self):
+        with patch.object(ui.st, "session_state", {}):
+            self.assertTrue(ui._publish_etrade_master_a6(self.key, self.state, {"SPY": self.result}))
+            self.publish.reset_mock()
+            with patch.object(ui, "_save_server_snapshot", side_effect=RuntimeError("preflight interrupted")):
+                with self.assertRaisesRegex(RuntimeError, "preflight interrupted"):
+                    ui._publish_cached_etrade_payload(self.key, self.state)
+            self.publish.assert_not_called()
+            receipt = memory.etrade_publication(self.key)
+            self.assertEqual(receipt["status"], "PENDING")
+            self.assertFalse(ui._etrade_export_busy(self.key))
+            self.assertTrue(ui._publish_cached_etrade_payload(self.key, self.state))
+            self.assertEqual(receipt["status"], "OK")
+            self.publish.assert_called_once()
+
+    def test_login_auto_refresh_waits_for_done_jobs_pending_final_snapshot_or_export(self):
+        receipt = memory.etrade_publication(self.key)
+        with (patch.object(ui.st, "session_state", {}), patch.object(ui.st, "toast"),
+              patch.object(ui._proven, "_background_job", return_value={"status": "DONE"}),
+              patch.object(ui._proven, "_start_background_refresh", return_value=True) as start):
+            for status in ("REFRESHING", "PENDING"):
+                receipt.update(status=status)
+                with self.subTest(status=status):
+                    self.assertFalse(ui._maybe_start_login_auto_refresh(
+                        self.key, self.state, object(), lambda: None, "new-login", None, rerun_on_start=False))
+            start.assert_not_called()
+            # After a restart there is no live job/attempt; old PENDING is not a lock.
+            with patch.object(ui._proven, "_background_job", return_value=None):
+                self.assertTrue(ui._maybe_start_login_auto_refresh(
+                    self.key, self.state, object(), lambda: None, "new-login", None, rerun_on_start=False))
+            start.assert_called_once()
+
     def test_each_refresh_records_fresh_receipt_and_publishes_identical_compact_market_bytes(self):
         original = copy.deepcopy(self.result)
         cboe = {"status": "OK", "payload": "separate-cboe-file"}
