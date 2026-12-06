@@ -13,7 +13,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -2370,6 +2370,240 @@ base._render_overview(None, "overview-fixture", None, state, {"SPY": result})
             "chainType": "CALLPUT", "includeWeekly": "true", "skipAdjusted": "true",
             "optionCategory": "STANDARD", "priceType": "ALL",
         })
+
+
+class EtradeProfileIvAcquisitionTests(unittest.TestCase):
+    Client = EtradeGexParityTests.Client
+    _fixture = EtradeGexParityTests._fixture
+    _build = EtradeGexParityTests._build
+
+    def setUp(self):
+        EtradeGexParityTests.setUp(self)
+        market_now = datetime(2026, 12, 6, 12, tzinfo=ZoneInfo("America/New_York"))
+        self.today = market_now.date()
+        clock = patch.object(core, "_gex_market_now", return_value=market_now)
+        clock.start()
+        self.addCleanup(clock.stop)
+        network = patch("requests.sessions.Session.request", side_effect=AssertionError("Real HTTP is forbidden"))
+        network.start()
+        self.addCleanup(network.stop)
+
+    def _option_quotes(self, symbol, expiry, strike, sides=("C", "P"), ivs=(.2, .4)):
+        epoch = int(core._gex_market_now().timestamp())
+        return {"QuoteResponse": {"QuoteData": [{
+            "Product": {"symbol": symbol, "securityType": "OPTN", "callPut": "CALL" if cp == "C" else "PUT",
+                        "expiryYear": expiry.year, "expiryMonth": expiry.month, "expiryDay": expiry.day,
+                        "strikePrice": strike},
+            "Option": {"osiKey": occ(symbol, expiry, cp, strike), "contractSize": 100,
+                       "optionMultiplier": 100, "adjustedFlag": False,
+                       "optionGreeks": {"iv": iv, "currentValue": True}},
+            "dateTimeUTC": epoch, "quoteStatus": "REALTIME",
+        } for cp, iv in zip(sides, ivs)]}}
+
+    def _targeted_chain(self, symbol, expiry, strike, ivs=(.26, .34)):
+        return {"OptionChainResponse": {
+            "SelectedED": {"year": expiry.year, "month": expiry.month, "day": expiry.day},
+            "quoteType": "REALTIME", "timeStamp": int(core._gex_market_now().timestamp()),
+            "OptionPair": [{side: {
+                "symbol": symbol, "optionType": "CALL" if cp == "C" else "PUT", "strikePrice": strike,
+                "osiKey": occ(symbol, expiry, cp, strike), "optionCategory": "STANDARD",
+                "adjustedFlag": False, "contractSize": 100, "OptionGreeks": {"iv": iv, "currentValue": True},
+            } for cp, side, iv in zip(("C", "P"), ("Call", "Put"), ivs)}],
+        }}
+
+    def _missing_atm_fixture(self, missing=("C", "P")):
+        client, _ = self._fixture([30], [90, 100, 110])
+        expiry = self.today + timedelta(days=30)
+        pairs = client.chains[(expiry.year, expiry.month, expiry.day)]["OptionChainResponse"]["OptionPair"]
+        for pair in pairs:
+            strike = pair["Call"]["strikePrice"]
+            for cp, side in (("C", "Call"), ("P", "Put")):
+                option = pair[side]
+                option["OptionGreeks"]["iv"] = .2 if cp == "C" else .4
+                option["openInterest"] = ({"C": 40, "P": 1} if strike == 90 else {"C": 1, "P": 60})[cp]
+                if strike == 100:
+                    option["openInterest"] = 0
+                    if cp in missing:
+                        option["OptionGreeks"].pop("iv")
+        client.get_option_quotes = Mock(return_value=self._option_quotes("SPY", expiry, 100))
+        client.get_profile_iv_chain = Mock(side_effect=AssertionError("Targeted chain was not expected"))
+        return client, expiry
+
+    def test_all_15_original_missing_pairs_request_both_exact_contracts_without_changing_strike(self):
+        targets = [
+            ("TQQQ", 24, 49.5), ("LMT", 18, 627.5), ("LMT", 24, 627.5),
+            ("TSM", 18, 357.5), ("TSM", 24, 357.5), ("APA", 24, 45.5),
+            ("XOM", 24, 162.5), ("NVDA", 24, 139), ("MU", 18, 727.5),
+            ("MU", 24, 727.5), ("CVX", 24, 212.5), ("CAT", 18, 587.5),
+            ("CAT", 24, 587.5), ("RTX", 24, 207.5), ("AVGO", 24, 317.5),
+        ]
+        for symbol, day, strike in targets:
+            with self.subTest(symbol=symbol, day=day, strike=strike):
+                expiry = datetime(2026, 12, day).date()
+                chain = self._targeted_chain(symbol, expiry, strike)
+                for option in chain["OptionChainResponse"]["OptionPair"][0].values():
+                    option.update(openInterest=1, timeStamp=int(core._gex_market_now().timestamp()))
+                    option["OptionGreeks"] = {"gamma": .02, "currentValue": True}
+                _, report = gex_quality.parse_chain(chain, symbol=symbol, expiration=expiry.isoformat(),
+                                                    dte=(expiry - self.today).days, spot=strike,
+                                                    now=core._gex_market_now())
+                original = copy.deepcopy(report)
+                client = Mock()
+                client.get_option_quotes.return_value = self._option_quotes(symbol, expiry, strike)
+                recovered = core._recover_profile_iv(client, symbol, report, force_refresh=True)
+                client.get_option_quotes.assert_called_once_with(
+                    symbol, 2026, 12, day, strike, sides=("C", "P"), force_refresh=True,
+                )
+                client.get_profile_iv_chain.assert_not_called()
+                self.assertEqual(report, original)
+                self.assertEqual(recovered["profileIv"]["strike"], strike)
+                self.assertAlmostEqual(recovered["profileIv"]["value"], .3)
+                for side in ("C", "P"):
+                    attempt = recovered["profileIv"]["recovery"][side][-1]
+                    self.assertTrue(attempt["accepted"])
+                    self.assertEqual(attempt["source"], "OPTION_QUOTE")
+
+    def test_same_contract_quote_recovers_real_profile_and_packed_flip_without_changing_feed_gex(self):
+        client, expiry = self._missing_atm_fixture()
+        original = copy.deepcopy(client.chains)
+        result = self._build(client)
+        complete, _ = self._missing_atm_fixture(missing=())
+        reference = self._build(complete)
+        self.assertEqual(result["rawRows"], reference["rawRows"])
+        self.assertEqual(result["callWall"], reference["callWall"])
+        self.assertEqual(result["putWall"], reference["putWall"])
+        self.assertEqual(result["netCurrent"], reference["netCurrent"])
+        self.assertEqual(result["dataQuality"]["flipStatus"], "AVAILABLE")
+        self.assertEqual(result["gammaFlip"], reference["gammaFlip"])
+        self.assertIn("GFLIP,", result["packed"])
+        self.assertEqual(gex_quality.quality_error(result, now=core._gex_market_now()), "")
+        self.assertEqual(result["contractsUsed"], 4)
+        self.assertEqual(client.chains, original)
+        client.get_option_quotes.assert_called_once_with(
+            "SPY", expiry.year, expiry.month, expiry.day, 100, sides=("C", "P"), force_refresh=True,
+        )
+        client.get_profile_iv_chain.assert_not_called()
+        complete.get_option_quotes.assert_not_called()
+
+    def test_invalid_quote_identity_falls_back_to_exact_strike_chain_without_selecting_neighbor(self):
+        client, expiry = self._missing_atm_fixture()
+        client.get_option_quotes.return_value = self._option_quotes("SPY", expiry, 101)
+        targeted = self._targeted_chain("SPY", expiry, 100)
+        neighbor = self._targeted_chain("SPY", expiry, 99, (5.0, 5.0))
+        targeted["OptionChainResponse"]["OptionPair"].insert(0, neighbor["OptionChainResponse"]["OptionPair"][0])
+        client.get_profile_iv_chain = Mock(return_value=targeted)
+        result = self._build(client)
+        report = result["dataQuality"]["chains"][0]
+        self.assertEqual(report["profileIv"]["strike"], 100)
+        self.assertAlmostEqual(report["profileIv"]["value"], .3)
+        self.assertEqual(result["dataQuality"]["flipStatus"], "AVAILABLE")
+        client.get_profile_iv_chain.assert_called_once_with(
+            "SPY", expiry.year, expiry.month, expiry.day, 100, force_refresh=True,
+        )
+        for side in ("C", "P"):
+            attempts = report["profileIv"]["recovery"][side]
+            self.assertEqual([attempt["source"] for attempt in attempts], ["OPTION_QUOTE", "TARGETED_CHAIN"])
+            self.assertFalse(attempts[0]["accepted"])
+            self.assertTrue(attempts[1]["accepted"])
+
+    def test_failed_recovery_keeps_explicit_missing_flip_and_original_current_exposure(self):
+        client, _ = self._missing_atm_fixture()
+        client.get_option_quotes.side_effect = RuntimeError("option quote unavailable")
+        client.get_profile_iv_chain.side_effect = RuntimeError("targeted chain unavailable")
+        result = self._build(client)
+        complete, _ = self._missing_atm_fixture(missing=())
+        reference = self._build(complete)
+        for key in ("rawRows", "callWall", "putWall", "netCurrent", "contractsUsed"):
+            self.assertEqual(result[key], reference[key])
+        self.assertEqual(result["dataQuality"]["flipStatus"], "INPUTS_MISSING")
+        self.assertIsNone(result["gammaFlip"])
+        self.assertNotIn("GFLIP,", result["packed"])
+        self.assertEqual(gex_quality.quality_error(result, now=core._gex_market_now()), "")
+        for side in ("C", "P"):
+            attempts = result["dataQuality"]["chains"][0]["profileIv"]["recovery"][side]
+            self.assertEqual(len(attempts), 2)
+            self.assertTrue(all(not attempt["accepted"] for attempt in attempts))
+            self.assertIn("unavailable", attempts[0]["reason"])
+            self.assertIn("unavailable", attempts[1]["reason"])
+
+    def test_only_missing_side_is_requested_and_existing_call_iv_is_preserved(self):
+        client, expiry = self._missing_atm_fixture(missing=("P",))
+        client.get_option_quotes.return_value = self._option_quotes("SPY", expiry, 100, ("P",), (.6,))
+        result = self._build(client)
+        pair = result["dataQuality"]["chains"][0]["profileIv"]
+        self.assertEqual(pair["callIv"], .2)
+        self.assertEqual(pair["putIv"], .6)
+        self.assertAlmostEqual(pair["value"], .4)
+        client.get_option_quotes.assert_called_once_with(
+            "SPY", expiry.year, expiry.month, expiry.day, 100, sides=("P",), force_refresh=True,
+        )
+        client.get_profile_iv_chain.assert_not_called()
+
+    def test_complete_iv_zero_oi_only_expiry_and_yfinance_never_fetch_recovery(self):
+        client, _ = self._fixture([15, 30], [90, 100, 110])
+        expiry = self.today + timedelta(days=15)
+        for pair in client.chains[(expiry.year, expiry.month, expiry.day)]["OptionChainResponse"]["OptionPair"]:
+            for option in pair.values():
+                option["openInterest"] = 0
+                option["OptionGreeks"].pop("iv")
+        client.get_option_quotes = Mock(side_effect=AssertionError("No recovery was needed"))
+        client.get_profile_iv_chain = Mock(side_effect=AssertionError("No recovery was needed"))
+        result = self._build(client)
+        self.assertEqual(result["dataQuality"]["chains"][0]["contractsUsed"], 0)
+        self.assertEqual(result["dataQuality"]["chains"][1]["contractsUsed"], 6)
+        client.get_option_quotes.assert_not_called()
+        client.get_profile_iv_chain.assert_not_called()
+        fallback, _ = self._missing_atm_fixture()
+        fallback.is_yfinance_options_fallback = True
+        result = self._build(fallback)
+        self.assertIsNone(result["dataQuality"])
+        self.assertIn("yfinance", result["sourceUrl"])
+        fallback.get_option_quotes.assert_not_called()
+        fallback.get_profile_iv_chain.assert_not_called()
+
+    def test_foreground_iv_transport_gates_actual_requests_and_uses_exact_documented_params(self):
+        from urllib.parse import unquote
+
+        raw = Mock()
+        raw._get.side_effect = [{"quote": True}, {"chain": True}]
+        client = workspace._GEXForegroundMarketClient(raw)
+        with patch.object(workspace, "_gex_market_rate_gate") as gate:
+            self.assertEqual(client.get_option_quotes(" spy ", 2026, 12, 24, 627.5,
+                                                     sides=("P",), force_refresh=True), {"quote": True})
+            self.assertEqual(client.get_profile_iv_chain("spy", 2026, 12, 24, 627.5,
+                                                        force_refresh=True), {"chain": True})
+        self.assertEqual(gate.call_count, 2)
+        quote_call, chain_call = raw._get.call_args_list
+        self.assertEqual(unquote(quote_call.args[0]), "/v1/market/quote/SPY:2026:12:24:PUT:627.5")
+        self.assertEqual(quote_call.args[1], {"detailFlag": "OPTIONS"})
+        self.assertEqual(chain_call.args, ("/v1/market/optionchains", {
+            "symbol": "SPY", "expiryYear": 2026, "expiryMonth": 12, "expiryDay": 24,
+            "strikePriceNear": "627.5", "noOfStrikes": 2, "chainType": "CALLPUT",
+            "includeWeekly": "true", "skipAdjusted": "true", "optionCategory": "STANDARD", "priceType": "ALL",
+        }))
+        self.assertTrue(all(not call.kwargs for call in raw._get.call_args_list))
+
+    def test_background_iv_cache_deduplicates_only_within_batch_without_equity_quote_poisoning(self):
+        raw = Mock()
+        raw._get.side_effect = [{"iv": "first"}, {"chain": "first"}, {"iv": "new-batch"}]
+        first = workspace._GEXBackgroundCachedClient(raw, "iv-batch-a", lambda: raw, {"SPY": 45}, "America/New_York")
+        same = workspace._GEXBackgroundCachedClient(raw, "iv-batch-a", lambda: raw, {"SPY": 45}, "America/New_York")
+        fresh = workspace._GEXBackgroundCachedClient(raw, "iv-batch-b", lambda: raw, {"SPY": 45}, "America/New_York")
+        equity = {"QuoteData": {"Product": {"symbol": "SPY"}, "All": {"lastTrade": 100}}}
+        cache = {("iv-batch-a", "quote", "SPY"): {"loaded_at": 1000.0, "value": equity}}
+        with (patch.object(workspace, "_GEX_BACKGROUND_CACHE", cache),
+              patch.object(workspace.time, "time", return_value=1001.0),
+              patch.object(workspace, "_schedule_gex_batch_quotes") as batch,
+              patch.object(workspace, "_gex_market_rate_gate") as gate):
+            first_value = first.get_option_quotes("SPY", 2026, 12, 24, 100, force_refresh=True)
+            self.assertIs(same.get_option_quotes("SPY", 2026, 12, 24, 100, force_refresh=True), first_value)
+            self.assertEqual(first.get_profile_iv_chain("SPY", 2026, 12, 24, 100), {"chain": "first"})
+            self.assertEqual(fresh.get_option_quotes("SPY", 2026, 12, 24, 100), {"iv": "new-batch"})
+        self.assertEqual(raw._get.call_count, 3)
+        self.assertEqual(gate.call_count, 3)
+        batch.assert_not_called()
+        self.assertIs(cache[("iv-batch-a", "quote", "SPY")]["value"], equity)
+        self.assertEqual({key[1] for key in cache}, {"quote", "option_iv_quote", "profile_iv_chain"})
 
 
 class EtradeDteModeTests(unittest.TestCase):

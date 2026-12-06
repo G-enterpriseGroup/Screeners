@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import math
+import re
 from datetime import date, datetime, timezone
 from typing import Any
 
@@ -24,6 +25,7 @@ ASSUMPTIONS = (
     "Call wall selects maximum call GEX at/above spot; put wall selects maximum put-GEX magnitude at/below spot. If that side has no candidates, use all strikes on that side. Ties use the lowest strike; max OI is separate.",
     "Flip follows the inspected Barchart public client: zero rate/dividend, DTE/365 (0DTE uses 1/262), exponential moneyness damping 25, returned-strike grid and linear nearest crossing. These are disclosed vendor model constants, not observed rates or dividends.",
     "E*TRADE profile IV is the mean reported call/put IV at the nearest returned strike per expiry; calendar DTE uses New York dates. Barchart supplies its own expiry-average IV/DTE, so identical vendor values are not asserted.",
+    "Missing nearest-contract IV may be recovered only from the same option's OPTIONS quote or targeted chain, with identity/timestamp/source evidence; no rescaling, farther strike or IV default is used.",
     "Open interest is the broker-reported outstanding position count, not intraday options volume.",
     "Quote and chain reads are separate observations; simultaneous Greek valuation is not verified.",
     "The 300-second age/skew budget and 60-second future-clock allowance are application policies.",
@@ -35,6 +37,7 @@ _COUNTERS = (
 )
 _CLOSED_TYPES = {"CLOSING", "EH_CLOSED", "EH_BEFORE_OPEN"}
 _REALTIME_TYPES = {"REALTIME", "EH_REALTIME"}
+_IV_QUOTE_TYPES = _CLOSED_TYPES | _REALTIME_TYPES | {"DELAYED", "INDICATIVE_REALTIME"}
 
 
 def _field(value: Any, *names: str) -> Any:
@@ -203,6 +206,7 @@ def parse_chain(chain: dict, *, symbol: str, expiration: str, dte: int, spot: fl
     identities: set[tuple[str, float]] = set()
     strike_grid: set[float] = set()
     iv_by_strike: dict[float, dict[str, float]] = {}
+    osi_by_strike: dict[float, dict[str, str]] = {}
     for index, pair in enumerate(pairs):
         if not isinstance(pair, dict):
             raise ValueError(f"{symbol} {expiration}: invalid option pair {index + 1}")
@@ -218,6 +222,9 @@ def parse_chain(chain: dict, *, symbol: str, expiration: str, dte: int, spot: fl
             if strike is None or strike <= 0:
                 raise ValueError(f"{label}: missing or invalid positive strike")
             strike_grid.add(strike)
+            osi = _field(option, "osiKey")
+            if osi is not None:
+                osi_by_strike.setdefault(strike, {})[cp] = str(osi).strip()
             label += f" strike {strike:g}"
             identity = (cp, strike)
             if identity in identities:
@@ -278,9 +285,11 @@ def parse_chain(chain: dict, *, symbol: str, expiration: str, dte: int, spot: fl
     report["profileIv"] = {
         "basis": "ETRADE_NEAREST_STRIKE_CALL_PUT_MEAN", "strike": nearest,
         "callIv": call_iv, "putIv": put_iv, "value": average,
+        "chainIv": {"C": call_iv, "P": put_iv}, "osiKeys": osi_by_strike.get(nearest, {}),
         "vendorEquivalent": False,
         "reason": "Mean of reported call/put IV at the nearest returned strike; no alternate strike or IV default." if average is not None else "The nearest returned strike needs both reported call and put IV; no IV default or farther-strike substitution.",
     }
+    report["symbol"] = str(symbol).strip().upper()
     if option_times:
         report["optionAsOfMin"], report["optionAsOfMax"] = min(option_times), max(option_times)
     for counter, message in (
@@ -291,6 +300,232 @@ def parse_chain(chain: dict, *, symbol: str, expiration: str, dte: int, spot: fl
         if report[counter]:
             _issue(issues, message)
     return contracts, report
+
+
+def profile_iv_missing_sides(report: dict) -> list[str]:
+    """Keep the fixed nearest strike; only request absent IV for used expiries."""
+    if not report.get("contractsUsed"):
+        return []
+    profile = report.get("profileIv") or {}
+    return [cp for cp, name in (("C", "callIv"), ("P", "putIv"))
+            if (value := _number(profile.get(name))) is None or value <= 0]
+
+
+def _iv_identity(symbol: str, expiration: str, strike: Any, cp: str) -> dict:
+    return {"symbol": str(symbol).strip().upper(), "securityType": "OPTN",
+            "callPut": "CALL" if cp == "C" else "PUT", "expiration": expiration,
+            "strike": _number(strike)}
+
+
+def _iv_expiration(value: Any) -> str | None:
+    parts = [_number(_field(value, name)) for name in ("expiryYear", "expiryMonth", "expiryDay")]
+    if any(part is None or not part.is_integer() for part in parts):
+        return None
+    try:
+        return date(*(int(part) for part in parts)).isoformat()
+    except ValueError:
+        return None
+
+
+def _osi_identity(value: Any) -> Any:
+    text = str(value or "").strip().upper()
+    match = re.fullmatch(r"(.+?)(\d{6})([CP])(\d{8})", text)
+    return (match[1].rstrip(" -"), *match.groups()[1:]) if match else text
+
+
+def _iv_endpoint(identity: dict, source: str) -> str:
+    return ("/v1/market/quote/" + ":".join((identity["symbol"], *identity["expiration"].split("-"),
+                                          identity["callPut"], str(identity["strike"])))
+            if source == "OPTION_QUOTE" else "/v1/market/optionchains")
+
+
+def _iv_evidence_error(evidence: dict, expected: dict, original_osi: Any) -> str:
+    if evidence.get("identity") != expected:
+        return "The response does not identify the exact requested option contract."
+    if type(evidence["identity"].get("strike")) not in (int, float):
+        return "The IV source strike identity is invalid."
+    if evidence.get("source") not in {"OPTION_QUOTE", "TARGETED_CHAIN"}:
+        return "The IV source is not an approved exact-contract read."
+    expected_field = "Option.OptionGreeks.iv" if evidence["source"] == "OPTION_QUOTE" else "OptionPair." + expected["callPut"].title() + ".OptionGreeks.iv"
+    if evidence.get("field") != expected_field or evidence.get("endpoint") != _iv_endpoint(expected, evidence["source"]):
+        return "The reported IV field or endpoint is missing."
+    raw_iv = _number(evidence.get("rawIv"))
+    if raw_iv is None or raw_iv <= 0 or type(evidence.get("iv")) not in (int, float) or evidence["iv"] != raw_iv:
+        return "The exact contract has no finite positive reported decimal IV."
+    if original_osi and _osi_identity(original_osi) != _osi_identity(evidence.get("osiKey")):
+        return "The response OSI key does not match the original selected contract."
+    if evidence.get("osiKey"):
+        osi = _osi_identity(evidence["osiKey"])
+        if not isinstance(osi, tuple) or osi[1] != expected["expiration"].replace("-", "")[2:] or osi[2] != expected["callPut"][0] or not math.isclose(int(osi[3]), expected["strike"] * 1000, rel_tol=0, abs_tol=1e-7):
+            return "The response OSI key conflicts with the requested date, side or strike."
+    optional = evidence.get("reportedIdentity")
+    if not isinstance(optional, list) or any(not isinstance(row, dict) for row in optional):
+        return "The IV source optional identity evidence is invalid."
+    year, month, day = (int(value) for value in expected["expiration"].split("-"))
+    for row in optional:
+        for name in ("symbol", "optionUnderlier"):
+            if name in row and str(row[name]).strip().upper() != expected["symbol"]:
+                return "An optional IV response underlying conflicts with the requested contract."
+        for name in ("optionType", "callPut"):
+            if name in row and str(row[name]).upper() != expected["callPut"]:
+                return "An optional IV response side conflicts with the requested contract."
+        for name, value in (("strikePrice", expected["strike"]), ("expiryYear", year), ("expiryMonth", month), ("expiryDay", day)):
+            if name in row and _number(row[name]) != value:
+                return "An optional IV response strike or expiration conflicts with the requested contract."
+    if not isinstance(evidence.get("scope"), dict) or not isinstance(evidence.get("issues"), list) or any(not isinstance(issue, str) for issue in evidence["issues"]):
+        return "The IV source scope or issue metadata is invalid."
+    try:
+        _scope(evidence["scope"], "Recovered profile IV", [])
+    except ValueError as exc:
+        return str(exc)
+    as_of, observed = _timestamp(evidence.get("asOf")), _timestamp(evidence.get("observedAt"))
+    if as_of is None or observed is None:
+        return "The IV source has no valid response or observation timestamp."
+    if (datetime.fromisoformat(as_of) - datetime.fromisoformat(observed)).total_seconds() > _FUTURE_TOLERANCE_SECONDS:
+        return "The IV source timestamp exceeds the 60-second future-clock allowance."
+    if evidence.get("quoteType") not in _IV_QUOTE_TYPES:
+        return "The IV source quote type is missing, invalid or unrecognized."
+    return ""
+
+
+def apply_profile_iv_recovery(report: dict, payload: Any, *, symbol: str, source: str,
+                              now: datetime | None = None, error: Any = None) -> dict:
+    """Fill missing nearest-contract IV only, retaining every recovery attempt."""
+    if source not in {"OPTION_QUOTE", "TARGETED_CHAIN"}:
+        raise ValueError("Unsupported exact-contract IV recovery source")
+    result = copy.deepcopy(report)
+    missing = profile_iv_missing_sides(result)
+    if not missing:
+        return result
+    observed = _now(now).isoformat()
+    profile = result["profileIv"]
+    profile.setdefault("chainIv", {"C": profile.get("callIv"), "P": profile.get("putIv")})
+    recovery = profile.setdefault("recovery", {})
+    expiry, strike = str(result.get("expiration") or ""), profile.get("strike")
+    outer = _field(payload, "QuoteResponse" if source == "OPTION_QUOTE" else "OptionChainResponse") or payload
+    records = _items(_field(outer, "QuoteData")) if source == "OPTION_QUOTE" else []
+    messages = _items(_field(_field(outer, "Messages"), "Message"))
+    response_error = "Broker IV response contains an explicit error message." if any(
+        str(_field(message, "type") or "").upper() in {"ERROR", "FATAL"} for message in messages
+    ) else ""
+    selected_error = ""
+    if source == "TARGETED_CHAIN":
+        selected = _field(outer, "SelectedED")
+        selected_date = _iv_expiration({"expiry" + name.title(): _field(selected, name) for name in ("year", "month", "day")})
+        if selected_date != expiry:
+            selected_error = "Targeted chain SelectedED does not match the requested expiration."
+    for cp in missing:
+        expected = _iv_identity(symbol, expiry, strike, cp)
+        candidates = []
+        if source == "OPTION_QUOTE":
+            candidates = [record for record in records if str(_field(_field(record, "Product"), "callPut") or "").upper() == expected["callPut"]]
+        else:
+            for pair in _items(_field(outer, "OptionPair", "optionPairs")):
+                option = _field(pair, expected["callPut"].title())
+                if isinstance(option, dict) and _number(_field(option, "strikePrice")) == _number(strike):
+                    candidates.append(option)
+        record = candidates[0] if len(candidates) == 1 else {}
+        option = (_field(record, "Option") or {}) if source == "OPTION_QUOTE" else record
+        product = _field(record, "Product") or {}
+        identity = {"symbol": str(_field(product if source == "OPTION_QUOTE" else option, "symbol") or "").strip().upper(),
+                    "securityType": str(_field(product, "securityType") or "").upper() if source == "OPTION_QUOTE" else "OPTN",
+                    "callPut": str(_field(product, "callPut") or "").upper() if source == "OPTION_QUOTE" else str(_field(option, "optionType") or "").upper(),
+                    "expiration": _iv_expiration(product) if source == "OPTION_QUOTE" else (expiry if not selected_error else None),
+                    "strike": _number(_field(product if source == "OPTION_QUOTE" else option, "strikePrice"))}
+        greeks = _field(option, "OptionGreeks") or {}
+        raw = _field(greeks, "iv")
+        raw_safe = raw if isinstance(raw, (str, int, float, bool)) or raw is None else repr(raw)
+        if isinstance(raw_safe, float) and not math.isfinite(raw_safe):
+            raw_safe = str(raw_safe)
+        scope, scope_error, optional_identity = {}, "", []
+        for container in (product, _field(record, "All"), option):
+            identity_fields = {}
+            for name in ("symbol", "optionUnderlier", "optionType", "callPut", "strikePrice", "expiryYear", "expiryMonth", "expiryDay"):
+                value = _field(container, name)
+                if value is not None:
+                    identity_fields[name] = value if isinstance(value, (str, int, float, bool)) and not (isinstance(value, float) and not math.isfinite(value)) else str(value)
+            if identity_fields:
+                optional_identity.append(identity_fields)
+            for name in ("optionCategory", "adjustedFlag", "optionMultiplier", "multiplier", "contractSize"):
+                value = _field(container, name)
+                if value is not None:
+                    if not isinstance(value, (str, int, float, bool)) or isinstance(value, float) and not math.isfinite(value):
+                        value = str(value)
+                    if name in scope and scope[name] != value:
+                        scope_error = "Conflicting option scope metadata in the IV response."
+                    scope[name] = value
+        issues = []
+        try:
+            _scope(scope, "Recovered profile IV", issues)
+        except ValueError as exc:
+            scope_error = str(exc)
+        current = _field(greeks, "currentValue")
+        if current is not True:
+            _issue(issues, "PROFILE_IV_GREEKS_CURRENT_UNVERIFIED: broker Greek valuation time is not verified")
+        evidence = {"source": source, "accepted": False, "identity": identity,
+                    "endpoint": _iv_endpoint(expected, source),
+                    "field": "Option.OptionGreeks.iv" if source == "OPTION_QUOTE" else "OptionPair." + expected["callPut"].title() + ".OptionGreeks.iv",
+                    "rawIv": raw_safe, "iv": _number(raw), "scope": scope, "reportedIdentity": optional_identity,
+                    "asOf": _timestamp(_field(record, "dateTimeUTC") if source == "OPTION_QUOTE" else _field(outer, "timeStamp")),
+                    "quoteType": str(_field(record, "quoteStatus") if source == "OPTION_QUOTE" else _field(outer, "quoteType") or "UNKNOWN").strip().upper(),
+                    "observedAt": observed, "currentValue": current if isinstance(current, bool) else None,
+                    "osiKey": str(_field(option, "osiKey")) if _field(option, "osiKey") is not None else None, "issues": issues}
+        reason = str(error) if error is not None else response_error or selected_error or scope_error
+        if not reason and _field(record, "errorMessage"):
+            reason = "Exact option quote contains an explicit error message."
+        if not reason and len(candidates) != 1:
+            reason = "Exact contract IV response is missing or ambiguous (duplicate records)."
+        reason = reason or _iv_evidence_error(evidence, expected, (profile.get("osiKeys") or {}).get(cp))
+        evidence.update(accepted=not bool(reason), reason=reason or "Reported decimal IV from the exact selected contract; no substitution.")
+        recovery.setdefault(cp, []).append(evidence)
+        if evidence["accepted"]:
+            profile["callIv" if cp == "C" else "putIv"] = evidence["iv"]
+    call, put = _number(profile.get("callIv")), _number(profile.get("putIv"))
+    profile["value"] = call / 2 + put / 2 if call is not None and call > 0 and put is not None and put > 0 else None
+    profile["reason"] = ("Mean of reported call/put IV at the fixed nearest returned strike, including validated exact-contract recovery; no alternate strike or default."
+                         if profile["value"] is not None else "The fixed nearest returned strike still lacks validated call/put IV; see per-side recovery attempts. No alternate strike or default.")
+    return result
+
+
+def _profile_iv_recovery_error(report: dict, spot: float) -> str:
+    profile = report.get("profileIv") or {}
+    if not isinstance(profile, dict):
+        return "Profile IV metadata is invalid."
+    if "recovery" not in profile:
+        return ""
+    recovery, original = profile.get("recovery"), profile.get("chainIv")
+    grid = report.get("strikeGrid")
+    if not isinstance(recovery, dict) or set(recovery) - {"C", "P"} or not isinstance(original, dict) or not isinstance(profile.get("osiKeys", {}), dict) or not isinstance(grid, list) or not grid:
+        return "Recovered profile IV has invalid original-input or recovery metadata."
+    if any(type(strike) not in (int, float) or _number(strike) is None or strike <= 0 for strike in grid):
+        return "Recovered profile IV has an invalid original strike grid."
+    nearest = min(grid, key=lambda strike: (abs(strike - spot), strike))
+    if profile.get("strike") != nearest or not report.get("symbol") or profile.get("basis") != "ETRADE_NEAREST_STRIKE_CALL_PUT_MEAN" or profile.get("vendorEquivalent") is not False:
+        return "Recovered profile IV changed the fixed nearest contract."
+    for cp, name in (("C", "callIv"), ("P", "putIv")):
+        value = original.get(cp)
+        if value is not None and (type(value) not in (int, float) or _number(value) is None or value <= 0):
+            return "Recovered profile IV has an invalid original side IV."
+        attempts = recovery.get(cp, [])
+        if not isinstance(attempts, list):
+            return "Recovered profile IV has invalid attempt records."
+        for evidence in attempts:
+            if not isinstance(evidence, dict) or type(evidence.get("accepted")) is not bool or not evidence.get("reason"):
+                return "Recovered profile IV has incomplete per-side evidence."
+            if evidence["accepted"]:
+                if value is not None:
+                    return "Recovered profile IV overwrote an already reported side."
+                error = _iv_evidence_error(evidence, _iv_identity(report["symbol"], report["expiration"], nearest, cp), (profile.get("osiKeys") or {}).get(cp))
+                if error:
+                    return "Recovered profile IV evidence is invalid: " + error
+                value = evidence["iv"]
+        if profile.get(name) != value:
+            return "Recovered profile IV does not match its original and accepted source evidence."
+    call, put = profile.get("callIv"), profile.get("putIv")
+    average = call / 2 + put / 2 if call is not None and put is not None else None
+    if profile.get("value") != average:
+        return "Recovered profile IV mean does not match its validated sides."
+    return ""
 
 
 def make_quality(quote: dict, reports: list[dict], contracts: list[dict], *,
@@ -322,8 +557,19 @@ def review_quality(quality: dict, *, now: datetime | None = None) -> dict:
     as_of_snapshot = False
     quote = result.get("quote") if isinstance(result.get("quote"), dict) else {}
     chains = result.get("chains") if isinstance(result.get("chains"), list) else []
+    iv_sources = []
+    for row in chains:
+        profile_iv = row.get("profileIv") if isinstance(row, dict) else None
+        recovery = profile_iv.get("recovery") if isinstance(profile_iv, dict) else None
+        if isinstance(recovery, dict):
+            for cp, attempts in recovery.items():
+                if isinstance(attempts, list):
+                    iv_sources.extend((f"PROFILE_IV {row.get('expiration', '')} {cp}", evidence)
+                                      for evidence in attempts if isinstance(evidence, dict) and evidence.get("accepted") is True)
     source_times: list[float] = []
-    for label, source in [("QUOTE", quote), *[(f"CHAIN {row.get('expiration', '')}", row) for row in chains if isinstance(row, dict)]]:
+    iv_times: list[float] = []
+    for label, source in [("QUOTE", quote), *[(f"CHAIN {row.get('expiration', '')}", row) for row in chains if isinstance(row, dict)], *iv_sources]:
+        is_iv_source = label.startswith("PROFILE_IV ")
         source_issues = source.get("issues") or []
         if not isinstance(source_issues, list) or any(not isinstance(issue, str) for issue in source_issues):
             source_issues = [f"{label}_METADATA_UNVERIFIED: invalid source issue list"]
@@ -331,6 +577,17 @@ def review_quality(quality: dict, *, now: datetime | None = None) -> dict:
             _issue(issues, issue)
         if source_issues:
             unverified = True
+        if is_iv_source:
+            scope_issues: list[str] = []
+            try:
+                _scope(source.get("scope") or {}, label, scope_issues)
+            except ValueError as exc:
+                scope_issues.append(str(exc))
+            if source.get("currentValue") is not True:
+                scope_issues.append("PROFILE_IV_GREEKS_CURRENT_UNVERIFIED: broker Greek valuation time is not verified")
+            for issue in scope_issues:
+                _issue(issues, issue)
+                unverified = True
         stamp = _timestamp(source.get("asOf"))
         kind = str(source.get("quoteType") or "UNKNOWN").upper()
         source["ageSeconds"] = None
@@ -339,13 +596,13 @@ def review_quality(quality: dict, *, now: datetime | None = None) -> dict:
             unverified = True
         else:
             seconds = datetime.fromisoformat(stamp).timestamp()
-            source_times.append(seconds)
+            (iv_times if is_iv_source else source_times).append(seconds)
             age = current.timestamp() - seconds
             source["ageSeconds"] = age
             if age < -_FUTURE_TOLERANCE_SECONDS:
                 _issue(issues, f"{label}_FUTURE_TIMESTAMP: exceeds the application's 60-second clock allowance")
                 unverified = True
-            if kind in _REALTIME_TYPES and age > FRESHNESS_BUDGET_SECONDS:
+            if (kind in _REALTIME_TYPES or is_iv_source) and age > FRESHNESS_BUDGET_SECONDS:
                 _issue(issues, f"{label}_AGE_EXCEEDED: exceeds the application's 300-second budget")
                 unverified = True
         if kind in _CLOSED_TYPES:
@@ -372,6 +629,12 @@ def review_quality(quality: dict, *, now: datetime | None = None) -> dict:
     if skew is not None and skew > FRESHNESS_BUDGET_SECONDS:
         _issue(issues, "SOURCE_SKEW_EXCEEDED: quote/chain response times span more than the application's 300-second budget; Greek valuation synchronization is not verified")
         unverified = True
+    if iv_times:
+        all_times = source_times + iv_times
+        result["profileIvSourceSkewSeconds"] = max(all_times) - min(all_times)
+        if result["profileIvSourceSkewSeconds"] > FRESHNESS_BUDGET_SECONDS:
+            _issue(issues, "PROFILE_IV_SOURCE_SKEW_EXCEEDED: IV and quote/chain response times span more than the application's 300-second budget")
+            unverified = True
     if not chains:
         _issue(issues, "CHAIN_PROVENANCE_UNVERIFIED: no chain reports")
         unverified = True
@@ -409,6 +672,10 @@ def quality_error(result: dict, *, now: datetime | None = None) -> str:
         if any(type(value) is not int or value < 0 for value in values) or sum(values) != quality[name]:
             return f"Refresh E*TRADE GEX: inconsistent chain count {name}."
     used = quality["contractsUsed"]
+    for report in chains:
+        error = _profile_iv_recovery_error(report, spot)
+        if error:
+            return "Refresh E*TRADE GEX: " + error
     if used <= 0 or type(result.get("contractsUsed")) is not int or result["contractsUsed"] != used or quality["optionRowsReceived"] != used + quality["zeroOpenInterestContracts"]:
         return "Refresh E*TRADE GEX: incomplete contract coverage counts."
     if any(quality[name] > used for name in _COUNTERS[3:]):
@@ -440,6 +707,26 @@ def quality_error(result: dict, *, now: datetime | None = None) -> str:
     status = profile.get("status")
     if status not in {"AVAILABLE", "NO_SIGN_CHANGE", "INPUTS_MISSING"}:
         return "Refresh E*TRADE GEX: gamma-profile status is invalid."
+    recovered_reports = [row for row in chains if (row.get("profileIv") or {}).get("recovery")]
+    if recovered_reports and (status != "INPUTS_MISSING" or "expiryInputs" in profile):
+        inputs = profile.get("expiryInputs")
+        if not isinstance(inputs, list) or any(not isinstance(row, dict) for row in inputs):
+            return "Refresh E*TRADE GEX: recovered IV model-input provenance is missing."
+        for report in recovered_reports:
+            expected_input = {"expiration": report["expiration"], "dte": report["dte"], **report["profileIv"]}
+            matching = [row for row in inputs if row.get("expiration") == report["expiration"]]
+            compared = copy.deepcopy([expected_input, *matching])
+            for row in compared:
+                recorded_recovery = row.get("recovery")
+                if not isinstance(recorded_recovery, dict) or any(not isinstance(attempts, list) for attempts in recorded_recovery.values()):
+                    return "Refresh E*TRADE GEX: recovered IV model-input evidence is invalid."
+                for attempts in recorded_recovery.values():
+                    for evidence in attempts:
+                        if not isinstance(evidence, dict):
+                            return "Refresh E*TRADE GEX: recovered IV model-input evidence is invalid."
+                        evidence.pop("ageSeconds", None)  # Recomputed review age is not a model input.
+            if len(matching) != 1 or compared[0] != compared[1]:
+                return "Refresh E*TRADE GEX: recovered IV disagrees with gamma-profile expiry inputs."
     if status == "INPUTS_MISSING":
         if result.get("gammaFlip") is not None or profile.get("gammaFlip") is not None:
             return "Refresh E*TRADE GEX: missing profile inputs cannot produce a numeric flip."

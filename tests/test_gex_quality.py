@@ -54,7 +54,209 @@ def valid_result():
             "topGex": [{"strike": 100.0, "net_gex": 2400.0}]}
 
 
+def missing_profile_report(call_iv=None, put_iv=None):
+    chain = chain_payload()
+    for side, iv in (("Call", call_iv), ("Put", put_iv)):
+        chain["OptionChainResponse"]["OptionPair"][0][side]["OptionGreeks"]["iv"] = iv
+    return quality.parse_chain(chain, symbol="SPY", expiration="2027-01-15", dte=42, spot=100, now=NOW)
+
+
+def option_iv_payload():
+    records = []
+    for side, iv in (("CALL", .2), ("PUT", .4)):
+        records.append({"Product": {"symbol": "SPY", "securityType": "OPTN", "callPut": side,
+                                    "expiryYear": 2027, "expiryMonth": 1, "expiryDay": 15, "strikePrice": 100},
+                        "Option": {"adjustedFlag": False, "optionCategory": "STANDARD", "optionMultiplier": 100,
+                                   "optionGreeks": {"iv": iv, "currentValue": True}},
+                        "quoteStatus": "REALTIME", "dateTimeUTC": int(NOW.timestamp())})
+    return {"QuoteResponse": {"QuoteData": records}}
+
+
 class GexQualityTests(unittest.TestCase):
+    def test_exact_option_quotes_recover_reordered_sides_without_changing_exposure_inputs(self):
+        contracts, report = missing_profile_report()
+        original = copy.deepcopy(report)
+        payload = option_iv_payload()
+        payload["QuoteResponse"]["QuoteData"].reverse()
+        recovered = quality.apply_profile_iv_recovery(report, payload, symbol="SPY", source="OPTION_QUOTE", now=NOW)
+        self.assertEqual(quality.profile_iv_missing_sides(report), ["C", "P"])
+        self.assertEqual(quality.profile_iv_missing_sides(recovered), [])
+        self.assertAlmostEqual(recovered["profileIv"]["value"], .3)
+        self.assertEqual(report, original)
+        self.assertEqual({key: value for key, value in recovered.items() if key != "profileIv"},
+                         {key: value for key, value in original.items() if key != "profileIv"})
+        self.assertEqual([contract["iv"] for contract in contracts], [None, None])
+        for cp, expected in (("C", .2), ("P", .4)):
+            evidence = recovered["profileIv"]["recovery"][cp][0]
+            self.assertTrue(evidence["accepted"])
+            self.assertEqual(evidence["rawIv"], expected)
+            self.assertEqual(evidence["asOf"], NOW.isoformat())
+            self.assertEqual(evidence["field"], "Option.OptionGreeks.iv")
+
+    def test_recovery_preserves_good_original_side_and_decimal_six_without_rescaling(self):
+        _, report = missing_profile_report(.25, None)
+        payload = option_iv_payload()
+        payload["QuoteResponse"]["QuoteData"][0]["Option"]["optionGreeks"]["iv"] = 9
+        payload["QuoteResponse"]["QuoteData"][1]["Option"]["optionGreeks"]["iv"] = 6.0
+        recovered = quality.apply_profile_iv_recovery(report, payload, symbol="SPY", source="OPTION_QUOTE", now=NOW)
+        self.assertEqual(quality.profile_iv_missing_sides(report), ["P"])
+        self.assertEqual(recovered["profileIv"]["callIv"], .25)
+        self.assertEqual(recovered["profileIv"]["putIv"], 6.0)
+        self.assertEqual(set(recovered["profileIv"]["recovery"]), {"P"})
+        empty = dict(report, contractsUsed=0)
+        self.assertEqual(quality.profile_iv_missing_sides(empty), [])
+        self.assertEqual(quality.apply_profile_iv_recovery(empty, payload, symbol="SPY", source="OPTION_QUOTE", now=NOW), empty)
+
+    def test_exact_quote_rejects_wrong_or_ambiguous_identity_and_nonstandard_scope(self):
+        changes = [("symbol", "QQQ"), ("securityType", "EQ"), ("expiryYear", 2026),
+                   ("expiryMonth", 2), ("expiryDay", 16), ("strikePrice", 101), ("callPut", None)]
+        for field, value in changes:
+            payload = option_iv_payload()
+            payload["QuoteResponse"]["QuoteData"][0]["Product"][field] = value
+            _, report = missing_profile_report()
+            recovered = quality.apply_profile_iv_recovery(report, payload, symbol="SPY", source="OPTION_QUOTE", now=NOW)
+            with self.subTest(field=field):
+                self.assertIsNone(recovered["profileIv"]["callIv"])
+                self.assertEqual(recovered["profileIv"]["putIv"], .4)
+        for field, value in (("adjustedFlag", True), ("optionCategory", "MINI"), ("optionMultiplier", 10), ("contractSize", 1)):
+            payload = option_iv_payload()
+            payload["QuoteResponse"]["QuoteData"][0]["Option"][field] = value
+            _, report = missing_profile_report()
+            recovered = quality.apply_profile_iv_recovery(report, payload, symbol="SPY", source="OPTION_QUOTE", now=NOW)
+            with self.subTest(scope=field):
+                self.assertIsNone(recovered["profileIv"]["callIv"])
+                self.assertFalse(recovered["profileIv"]["recovery"]["C"][0]["accepted"])
+        payload = option_iv_payload()
+        payload["QuoteResponse"]["QuoteData"].append(copy.deepcopy(payload["QuoteResponse"]["QuoteData"][0]))
+        _, report = missing_profile_report()
+        recovered = quality.apply_profile_iv_recovery(report, payload, symbol="SPY", source="OPTION_QUOTE", now=NOW)
+        self.assertIsNone(recovered["profileIv"]["callIv"])
+        self.assertEqual(recovered["profileIv"]["putIv"], .4)
+        for field, value in (("optionUnderlier", "QQQ"), ("optionType", "PUT"),
+                             ("strikePrice", 101), ("expiryDay", 16), ("osiKey", "SPY---270115C00101000")):
+            payload = option_iv_payload()
+            payload["QuoteResponse"]["QuoteData"][0]["Option"][field] = value
+            recovered = quality.apply_profile_iv_recovery(report, payload, symbol="SPY", source="OPTION_QUOTE", now=NOW)
+            with self.subTest(optional_identity=field):
+                self.assertIsNone(recovered["profileIv"]["callIv"])
+
+    def test_missing_invalid_or_unsourced_quote_iv_stays_missing_with_serializable_attempt(self):
+        cases = [("iv", value) for value in (None, 0, -1, True, float("nan"), float("inf"))]
+        cases += [("dateTimeUTC", None), ("dateTimeUTC", int(NOW.timestamp()) + 61),
+                  ("dateTimeUTC", int(NOW.timestamp()) * 1000), ("quoteStatus", None), ("quoteStatus", "INVALID")]
+        for field, value in cases:
+            payload = option_iv_payload()
+            record = payload["QuoteResponse"]["QuoteData"][0]
+            if field == "iv":
+                record["Option"]["optionGreeks"]["iv"] = value
+            else:
+                record[field] = value
+            _, report = missing_profile_report()
+            recovered = quality.apply_profile_iv_recovery(report, payload, symbol="SPY", source="OPTION_QUOTE", now=NOW)
+            with self.subTest(field=field, value=value):
+                self.assertIsNone(recovered["profileIv"]["callIv"])
+                self.assertFalse(recovered["profileIv"]["recovery"]["C"][0]["accepted"])
+                json.dumps(recovered, allow_nan=False)
+        payload = option_iv_payload()
+        record = payload["QuoteResponse"]["QuoteData"][0]
+        record["All"] = {"OptionGreeks": {"iv": .9}}
+        record["Option"]["optionGreeks"].pop("iv")
+        _, report = missing_profile_report()
+        recovered = quality.apply_profile_iv_recovery(report, payload, symbol="SPY", source="OPTION_QUOTE", now=NOW)
+        self.assertIsNone(recovered["profileIv"]["callIv"])
+        for response_error in (False, True):
+            payload = option_iv_payload()
+            if response_error:
+                payload["QuoteResponse"]["Messages"] = {"Message": [{"type": "ERROR", "description": "unavailable"}]}
+            else:
+                payload["QuoteResponse"]["QuoteData"][0]["errorMessage"] = "invalid quote"
+            rejected = quality.apply_profile_iv_recovery(report, payload, symbol="SPY", source="OPTION_QUOTE", now=NOW)
+            self.assertIsNone(rejected["profileIv"]["callIv"])
+
+    def test_quote_failure_then_exact_targeted_chain_recovers_only_remaining_sides(self):
+        _, report = missing_profile_report(.25, None)
+        failed = quality.apply_profile_iv_recovery(report, None, symbol="SPY", source="OPTION_QUOTE", now=NOW, error="broker unavailable")
+        target = chain_payload()
+        pair = target["OptionChainResponse"]["OptionPair"][0]
+        for side in ("Call", "Put"):
+            pair[side].update(symbol="SPY", optionType=side.upper())
+            pair[side].pop("openInterest")
+            pair[side]["OptionGreeks"].pop("gamma")
+        pair["Put"]["OptionGreeks"]["iv"] = .45
+        recovered = quality.apply_profile_iv_recovery(failed, target, symbol="SPY", source="TARGETED_CHAIN", now=NOW)
+        self.assertEqual(recovered["profileIv"]["callIv"], .25)
+        self.assertEqual(recovered["profileIv"]["putIv"], .45)
+        self.assertEqual([attempt["accepted"] for attempt in recovered["profileIv"]["recovery"]["P"]], [False, True])
+        for mutation in ("wrong_expiry", "missing_expiry", "neighbor", "wrong_side", "missing_symbol"):
+            changed = copy.deepcopy(target)
+            option = changed["OptionChainResponse"]["OptionPair"][0]["Put"]
+            if mutation == "wrong_expiry": changed["OptionChainResponse"]["SelectedED"]["day"] = 16
+            elif mutation == "missing_expiry": changed["OptionChainResponse"].pop("SelectedED")
+            elif mutation == "neighbor": option["strikePrice"] = 101
+            elif mutation == "wrong_side": option["optionType"] = "CALL"
+            else: option.pop("symbol")
+            with self.subTest(mutation=mutation):
+                rejected = quality.apply_profile_iv_recovery(failed, changed, symbol="SPY", source="TARGETED_CHAIN", now=NOW)
+                self.assertIsNone(rejected["profileIv"]["putIv"])
+
+    def test_recovery_osi_must_match_original_contract_even_with_padding_variation(self):
+        chain = chain_payload()
+        option = chain["OptionChainResponse"]["OptionPair"][0]["Call"]
+        option["OptionGreeks"]["iv"] = None
+        option["osiKey"] = "SPY---270115C00100000"
+        _, report = quality.parse_chain(chain, symbol="SPY", expiration="2027-01-15", dte=42, spot=100, now=NOW)
+        for osi, accepted in (("SPY   270115C00100000", True), ("SPY---270115C00101000", False), (None, False)):
+            payload = option_iv_payload()
+            payload["QuoteResponse"]["QuoteData"][0]["Option"]["osiKey"] = osi
+            recovered = quality.apply_profile_iv_recovery(report, payload, symbol="SPY", source="OPTION_QUOTE", now=NOW)
+            with self.subTest(osi=osi):
+                self.assertEqual(recovered["profileIv"]["recovery"]["C"][0]["accepted"], accepted)
+
+    def test_recovered_iv_source_age_skew_and_greek_flags_are_reassessed(self):
+        contracts, report = missing_profile_report()
+        payload = option_iv_payload()
+        for record in payload["QuoteResponse"]["QuoteData"]:
+            record.update(quoteStatus="CLOSING", dateTimeUTC=int((NOW - timedelta(days=2)).timestamp()))
+            record["Option"]["optionGreeks"]["currentValue"] = False
+        recovered = quality.apply_profile_iv_recovery(report, payload, symbol="SPY", source="OPTION_QUOTE", now=NOW)
+        self.assertAlmostEqual(recovered["profileIv"]["value"], .3)
+        q = quality.make_quality(quality.read_quote(quote_payload(), symbol="SPY", now=NOW), [recovered], contracts, now=NOW)
+        self.assertEqual(q["status"], "UNVERIFIED")
+        self.assertEqual(q["profileIvSourceSkewSeconds"], 2 * 86400)
+        self.assertTrue(any("PROFILE_IV" in issue and "AGE_EXCEEDED" in issue for issue in q["issues"]))
+        self.assertTrue(any("PROFILE_IV_SOURCE_SKEW_EXCEEDED" in issue for issue in q["issues"]))
+        self.assertTrue(any("PROFILE_IV_GREEKS_CURRENT_UNVERIFIED" in issue for issue in q["issues"]))
+
+    def test_export_rejects_recovery_evidence_tampering_and_preserves_current_gex(self):
+        contracts, report = missing_profile_report()
+        recovered = quality.apply_profile_iv_recovery(report, option_iv_payload(), symbol="SPY", source="OPTION_QUOTE", now=NOW)
+        result = valid_result()
+        q = quality.make_quality(quality.read_quote(quote_payload(), symbol="SPY", now=NOW), [recovered], contracts, now=NOW)
+        q["wallSelection"] = result["dataQuality"]["wallSelection"]
+        result["dataQuality"] = q
+        self.assertEqual(quality.quality_error(result, now=NOW), "")
+        q["gammaProfile"]["expiryInputs"] = [{"expiration": recovered["expiration"], "dte": recovered["dte"], **copy.deepcopy(recovered["profileIv"])}]
+        self.assertEqual(quality.quality_error(result, now=NOW), "")
+        wrong_profile = copy.deepcopy(result)
+        wrong_profile["dataQuality"]["gammaProfile"]["expiryInputs"][0]["value"] = .9
+        self.assertIn("expiry inputs", quality.quality_error(wrong_profile, now=NOW))
+        for mutation in ("raw_iv", "identity", "endpoint", "future", "scope", "mean", "nearest", "overwrite_original", "accepted_as_text"):
+            changed = copy.deepcopy(result)
+            profile = changed["dataQuality"]["chains"][0]["profileIv"]
+            evidence = profile["recovery"]["C"][0]
+            if mutation == "raw_iv": evidence["rawIv"] = .9
+            elif mutation == "identity": evidence["identity"]["strike"] = 101
+            elif mutation == "endpoint": evidence["endpoint"] = "/wrong"
+            elif mutation == "future": evidence["asOf"] = (NOW + timedelta(seconds=61)).isoformat()
+            elif mutation == "scope": evidence["scope"]["adjustedFlag"] = True
+            elif mutation == "mean": profile["value"] = .9
+            elif mutation == "nearest": profile["strike"] = 101
+            elif mutation == "overwrite_original": profile["chainIv"]["C"] = .1
+            else: evidence["accepted"] = "true"
+            with self.subTest(mutation=mutation):
+                self.assertTrue(quality.quality_error(changed, now=NOW))
+                self.assertEqual(changed["netCurrent"], result["netCurrent"])
+
     def test_direct_broker_last_never_silently_substitutes_midpoint_or_previous_close(self):
         for bad in (None, True, False, float("nan"), float("inf"), -1, 0, "bad"):
             payload = quote_payload(All={"lastTrade": bad, "bid": 99, "ask": 101, "previousClose": 100})
