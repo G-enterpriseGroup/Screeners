@@ -172,6 +172,7 @@ class GexRenderIsolationTests(unittest.TestCase):
         interruption = {"error": None}
 
         def render(client, key, touch, **kwargs):
+            self.assertIs(base._render_cboe_refresh_all_control, ui._render_etrade_gex_flow_control)
             base._render_settings(key, {"revision": 0, "auto_refresh_on_login": True}, {})
             if interruption["error"] is not None:
                 raise interruption["error"]
@@ -1039,8 +1040,11 @@ ui._render_gex_exports(
         )
         self.assertIsInstance(subtabs.value, ast.BinOp)
         self.assertEqual(ast.literal_eval(subtabs.value.right), [
-            "CBOE OVERVIEW", "MORNINGSTAR GEX", "SETTINGS", "NOTES",
+            "MORNINGSTAR GEX", "SETTINGS", "NOTES",
         ])
+        self.assertIn('(["CBOE OVERVIEW"] if CBOE_UI_ENABLED else [])', source)
+        self.assertIn('if CBOE_UI_ENABLED:\n        with tabs["CBOE OVERVIEW"]:', source)
+        self.assertFalse(base.CBOE_UI_ENABLED)
         toggle = next(
             node for node in ast.walk(render)
             if isinstance(node, ast.Assign)
@@ -1108,6 +1112,97 @@ class EtradePublicationTests(unittest.TestCase):
         })
         self.state = core._clean_state({**core.DEFAULT_STATE, "tickers": ["SPY"]})
         core._results(self.key).update(SPY=copy.deepcopy(self.result))
+
+    @contextmanager
+    def _flow_ui_environment(self):
+        state = copy.deepcopy(self.state)
+        state["auto_refresh_on_login"] = False
+        spies = {}
+        with ExitStack() as patches:
+            for owner, name, value in (
+                (ui, "hydrate_gex_snapshots", True), (ui, "persist_gex_snapshots", None),
+                (core, "_load_state", state), (core, "_sync_browser_state", None),
+                (ui, "_render_cboe_overview", None), (ui, "_render_morningstar_gex", None),
+                (core, "_build_gex", None), (ui, "build_cboe_gex", None),
+                (ui, "publish_latest_gex_cboe", None),
+            ):
+                spies[name] = patches.enter_context(patch.object(owner, name, return_value=value))
+            patches.enter_context(patch.object(base, "_seed_default_tickers", side_effect=lambda key, value: value))
+            patches.enter_context(patch.object(base, "_render_overview", side_effect=lambda client, key, touch, value, results: value))
+            patches.enter_context(patch.object(base, "_render_settings", side_effect=lambda key, value, results: value))
+            patches.enter_context(patch.object(base, "_render_notes", side_effect=lambda key, value: value))
+            yield state, spies
+
+    def test_hidden_cboe_ui_uses_flow_slot_and_stale_selection_falls_back(self):
+        from streamlit.testing.v1 import AppTest
+
+        source = f'from src import gex_ui_v3 as ui\nui.render_gex(None, {self.key!r}, None)'
+        with self._flow_ui_environment() as (state, spies):
+            app = AppTest.from_string(source)
+            app.session_state["_gex_state"] = state
+            app.session_state["_gex_last_subtab"] = "CBOE OVERVIEW"
+            app.session_state["gexv3_active_subtab"] = "CBOE OVERVIEW"
+            app.run()
+            self.assertFalse(app.exception)
+            self.assertEqual([tab.label for tab in app.tabs],
+                             ["E*TRADE OVERVIEW", "MORNINGSTAR GEX", "SETTINGS", "NOTES"])
+            self.assertEqual(app.session_state["_gex_last_subtab"], "E*TRADE OVERVIEW")
+            buttons = [item.label for item in app.button]
+            self.assertNotIn("REFRESH CBOE GEX", buttons)
+            self.assertIn("REFRESH E*TRADE GEX", buttons)
+            self.assertFalse(next(item for item in app.button if item.label == "E*TRADE GEX FLOW").disabled)
+            self.assertTrue({"E*TRADE TXT ↗", "CBOE TXT ↗"}.issubset({item.value for item in app.link_button}))
+            spies["_render_cboe_overview"].assert_not_called()
+            spies["_render_morningstar_gex"].assert_called_once()
+            spies["_build_gex"].assert_not_called()
+            spies["build_cboe_gex"].assert_not_called()
+            self.publish.assert_not_called()
+
+    def test_cboe_ui_flag_restores_existing_overview_and_refresh_control(self):
+        from streamlit.testing.v1 import AppTest
+
+        source = f'from src import gex_ui_v3 as ui\nui.render_gex(None, {self.key!r}, None)'
+        with self._flow_ui_environment() as (state, spies), patch.object(base, "CBOE_UI_ENABLED", True):
+            app = AppTest.from_string(source)
+            app.session_state["_gex_state"] = state
+            app.session_state["_gex_last_subtab"] = "CBOE OVERVIEW"
+            app.run()
+            self.assertFalse(app.exception)
+            self.assertIn("CBOE OVERVIEW", [tab.label for tab in app.tabs])
+            self.assertEqual(app.session_state["_gex_last_subtab"], "CBOE OVERVIEW")
+            self.assertIn("REFRESH CBOE GEX", [item.label for item in app.button])
+            self.assertNotIn("E*TRADE GEX FLOW", [item.label for item in app.button])
+            spies["_render_cboe_overview"].assert_called_once()
+            spies["build_cboe_gex"].assert_not_called()
+            self.publish.assert_not_called()
+
+    def test_flow_popup_click_renders_static_diagram_without_market_or_publish_actions(self):
+        import base64
+        from streamlit.testing.v1 import AppTest
+
+        source = f'from src import gex_ui_v3 as ui\nui.render_gex(None, {self.key!r}, None)'
+        with self._flow_ui_environment() as (state, spies):
+            app = AppTest.from_string(source)
+            app.session_state["_gex_state"] = state
+            app.run()
+            self.assertFalse(app.exception)
+            next(item for item in app.button if item.label == "E*TRADE GEX FLOW").click().run()
+            self.assertFalse(app.exception)
+            images = [image for element in app.image for image in element.proto.imgs]
+            svg_sources = [base64.b64decode(image.url.split(",", 1)[1]).decode("utf-8")
+                           for image in images if image.url.startswith("data:image/svg+xml;base64,")]
+            self.assertIn(ui._ETRADE_GEX_FLOW_SVG, svg_sources)
+            self.assertTrue({"What is requested from E*TRADE?", "How the levels are calculated",
+                             "Missing data, timing and raw TXT updates"}.issubset({item.label for item in app.expander}))
+            self.assertTrue(any("detailFlag=OPTIONS" in item.value and "noOfStrikes=2" in item.value
+                                for item in app.code))
+            for name in ("_build_gex", "build_cboe_gex", "publish_latest_gex_cboe"):
+                spies[name].assert_not_called()
+            self.publish.assert_not_called()
+        with patch.object(ui.st, "button", return_value=True) as button, patch.object(ui, "_etrade_gex_flow_dialog") as dialog:
+            self.assertFalse(ui._render_etrade_gex_flow_control(self.key, {"tickers": []}))
+            self.assertFalse(button.call_args.kwargs.get("disabled", False))
+            dialog.assert_called_once_with()
 
     def test_overview_iv_rank_metadata_uses_display_copies_preserving_cached_results(self):
         cached = core._results(self.key)

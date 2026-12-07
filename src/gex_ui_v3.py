@@ -1080,6 +1080,156 @@ def _render_cboe_refresh_all_control(
     )
 
 
+_ETRADE_GEX_FLOW_SVG = """
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 724"
+     role="img" aria-labelledby="etrade-gex-flow-title etrade-gex-flow-desc"
+     style="display:block;width:100%;height:auto">
+  <title id="etrade-gex-flow-title">How E*TRADE data becomes GEX levels</title>
+  <desc id="etrade-gex-flow-desc">Saved tickers and DTE select broker quotes and standard option chains.
+  Validated broker gamma produces current GEX and walls. Reported IV feeds a separate modeled gamma
+  flip. Results and quality flags appear in the table; a validated full watchlist is published as TXT.</desc>
+  <defs>
+    <marker id="etrade-gex-flow-arrow" viewBox="0 0 10 10" refX="9" refY="5"
+            markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#fb8b1e"/>
+    </marker>
+  </defs>
+  <rect width="1000" height="724" rx="8" fill="#030303"/>
+  <g fill="none" stroke="#fb8b1e" stroke-width="2" marker-end="url(#etrade-gex-flow-arrow)">
+    <path d="M500 67 V91"/><path d="M500 168 V192"/><path d="M500 269 V293"/>
+    <path d="M500 363 V377 H250 V397"/><path d="M500 377 H750 V397"/>
+    <path d="M250 513 V534 H500 V553"/><path d="M750 513 V534 H500"/>
+    <path d="M500 617 V641"/>
+  </g>
+  <g stroke="#9b641c" stroke-width="1.5" fill="#0d0d0d">
+    <rect x="80" y="10" width="840" height="57" rx="5"/>
+    <rect x="80" y="91" width="840" height="77" rx="5"/>
+    <rect x="80" y="192" width="840" height="77" rx="5"/>
+    <rect x="80" y="293" width="840" height="70" rx="5"/>
+    <rect x="15" y="397" width="470" height="116" rx="5"/>
+    <rect x="515" y="397" width="470" height="116" rx="5"/>
+    <rect x="80" y="553" width="840" height="64" rx="5"/>
+    <rect x="80" y="641" width="840" height="73" rx="5"/>
+  </g>
+  <g text-anchor="middle" font-family="Courier New,monospace" font-size="18" font-weight="bold" fill="#fb8b1e">
+    <text x="500" y="34">1 / YOUR SAVED TICKERS + DTE MODE</text>
+    <text x="500" y="117">2 / ASK E*TRADE FOR SPOT + EXPIRATIONS</text>
+    <text x="500" y="218">3 / PULL ELIGIBLE CALL + PUT CHAINS</text>
+    <text x="500" y="318">4 / VALIDATE CONTRACTS + INPUTS</text>
+    <text x="250" y="423">5A / CURRENT GEX + WALLS</text>
+    <text x="750" y="423">5B / MODELED GAMMA FLIP</text>
+    <text x="500" y="578">6 / SHOW LEVELS + DATA QUALITY</text>
+    <text x="500" y="667">7 / PUBLISH THE COMPACT RAW TXT</text>
+  </g>
+  <g text-anchor="middle" font-family="Courier New,monospace" font-size="15" fill="#e8e8e8">
+    <text x="500" y="55">Today through 90 / 120 DTE, a Custom cap, or All available expirations</text>
+    <text x="500" y="141">Quote: reported underlying price | Expiry list: all returned dates</text>
+    <text x="500" y="159">Use New York dates to apply your selected expiration window</text>
+    <text x="500" y="242">Each selected expiry: standard calls + puts, including weeklies</text>
+    <text x="500" y="260">All returned strikes; no application strike-count cap</text>
+    <text x="500" y="342">Check identity, OI, gamma, multiplier and source-time evidence</text>
+    <text x="500" y="358">Missing nearest-strike IV? Request that exact option's reported IV</text>
+    <text x="250" y="449">Broker gamma × OI × 100 × spot² × 1%</text>
+    <text x="250" y="469">Calls + / puts −; sum by strike</text>
+    <text x="250" y="489">Gross-side walls + separate max-OI levels</text>
+    <text x="250" y="505" fill="#4af6c3">Uses reported gamma, no IV substitution</text>
+    <text x="750" y="449">Reported nearest-strike IV for each expiry</text>
+    <text x="750" y="469">Reprice gamma over a hypothetical spot grid</text>
+    <text x="750" y="489">Nearest signed zero crossing → interpolate</text>
+    <text x="750" y="505" fill="#4af6c3">Barchart public-client model; see assumptions</text>
+    <text x="500" y="600">Spot, walls, max OI, net GEX, flip + quality/status evidence</text>
+    <text x="500" y="691">Validate the full watchlist → GitHub → verify the exact saved bytes</text>
+    <text x="500" y="707">Raw links use the verified commit; export time uses AM/PM ET</text>
+  </g>
+</svg>
+"""
+
+
+@st.dialog("E*TRADE GEX // DATA FLOW", width="large")
+def _etrade_gex_flow_dialog() -> None:
+    st.html("""
+        <style>
+        [role="dialog"]:has(.st-key-gexv3_flow_dialog) [data-testid="stMarkdownContainer"] *,
+        [role="dialog"]:has(.st-key-gexv3_flow_dialog) [data-testid="stCaptionContainer"] *,
+        [role="dialog"]:has(.st-key-gexv3_flow_dialog) [data-testid="stCode"] * {
+            color:#e8e8e8!important;-webkit-text-fill-color:#e8e8e8!important;
+        }
+        [role="dialog"]:has(.st-key-gexv3_flow_dialog) h2 *,
+        [role="dialog"]:has(.st-key-gexv3_flow_dialog) summary *,
+        [role="dialog"]:has(.st-key-gexv3_flow_dialog) button[aria-label="Close"] {
+            color:#fb8b1e!important;-webkit-text-fill-color:#fb8b1e!important;
+        }
+        </style>
+    """)
+    with st.container(key="gexv3_flow_dialog", gap="small"):
+        st.image(_ETRADE_GEX_FLOW_SVG, width="stretch")
+        with st.expander("What is requested from E*TRADE?"):
+            st.code(
+                "GET /v1/market/quote/{symbol}                 detailFlag=ALL\n"
+                "GET /v1/market/optionexpiredate              symbol=..., expiryType=ALL\n"
+                "GET /v1/market/optionchains                  one selected expiry at a time\n"
+                "    symbol=..., expiryYear/expiryMonth/expiryDay=selected date\n"
+                "    chainType=CALLPUT, includeWeekly=true, skipAdjusted=true\n"
+                "    optionCategory=STANDARD, priceType=ALL; no noOfStrikes cap\n\n"
+                "If the fixed nearest-strike call/put IV is missing:\n"
+                "GET /v1/market/quote/{exact option symbol}    detailFlag=OPTIONS\n"
+                "Then, if still missing: same-expiry optionchains request\n"
+                "    strikePriceNear=that strike, noOfStrikes=2",
+                language="text",
+            )
+            st.caption(
+                "Refresh All batches up to the first 50 underlying quotes; missing/remaining "
+                "quotes are fetched individually. Chains use shared pacing and bounded workers. "
+                "Each Refresh All starts a fresh request namespace; duplicate reads within it share "
+                "a cache. All means all returned eligible standard chains, not independently "
+                "verified exchange-wide completeness. This popup makes no market-data requests."
+            )
+        with st.expander("How the levels are calculated"):
+            st.markdown(
+                "**Current GEX:** signed broker gamma × open interest × 100 × spot² × 0.01, "
+                "summed by strike. Calls contribute positively; puts negatively. Net Current GEX "
+                "sums all included strikes, in dollars per 1% underlying move.\n\n"
+                "**Call wall:** largest gross call GEX at/above spot. **Put wall:** largest "
+                "gross put-GEX magnitude at/below spot. If the eligible side has no candidates, "
+                "use all its strikes; ties select the lowest strike. Max-call/put OI are separate "
+                "levels. The saved wall-value setting controls whether the TXT wall annotation "
+                "is the net strike GEX or that side's component.\n\n"
+                "**Gamma flip:** per expiry, average the reported call/put IV at the fixed "
+                "nearest returned strike (lower strike on a tie, including zero-OI strikes). "
+                "Use the inspected Barchart public-client model: Black–Scholes gamma with "
+                "rate = dividend yield = 0, calendar DTE/365 (0DTE uses 1/262), and moneyness "
+                "damping exp[−25 × ((scenario spot − strike)/scenario spot)²]. Sum signed "
+                "scenario GEX over the returned-strike grid, then linearly interpolate the "
+                "nearest strict sign crossing to spot. These are disclosed model constants; "
+                "E*TRADE IV/DTE inputs can differ from Barchart's inputs."
+            )
+        with st.expander("Missing data, timing and raw TXT updates"):
+            st.markdown(
+                "Positive-OI contracts require valid reported gamma. Standard-contract GEX uses a 100 multiplier; "
+                "explicit unsupported contracts are rejected. Missing nearest-contract IV is recovered only from the exact matching option; "
+                "there is no default IV or farther-strike substitution. Invalid inputs are flagged. "
+                "A flip can show INPUT ERROR or NO CROSSING while current GEX remains available.\n\n"
+                "Quality evidence retains source timestamps and REPORTED / ASOF / UNVERIFIED "
+                "status. Delayed/closing observations are not proof of synchronized current Greeks. "
+                "Open interest is outstanding positions, not intraday volume or observed dealer "
+                "inventory; call-positive/put-negative is a positioning assumption.\n\n"
+                "A successful refresh updates calculated results. Publication validates all saved "
+                "tickers against the selected scope and quality requirements, writes compact TXT, "
+                "then verifies GitHub readback. Validation failure retains the last published TXT. "
+                "Upload/readback failures are reported until verification succeeds. Upload retry reuses "
+                "the exact cached bytes and original export time. Model levels are estimates, "
+                "not guaranteed turning prices."
+            )
+
+
+def _render_etrade_gex_flow_control(vault_key: str, state: dict[str, Any]) -> bool:
+    """Explain the existing pipeline without refreshing data or publishing TXT."""
+    del vault_key, state
+    if st.button("E*TRADE GEX FLOW", key="gexv3_etrade_gex_flow", width="stretch"):
+        _etrade_gex_flow_dialog()
+    return False
+
+
 def _run_cboe_refresh_all(
     vault_key: str,
     state: dict[str, Any],
@@ -2417,7 +2567,10 @@ def render_gex(
         "CBOE",
         _cache_busted_txt_url(_CBOE_BRIDGE_URL),
     )
-    _proven._base._render_cboe_refresh_all_control = _render_cboe_refresh_all_control
+    _proven._base._render_cboe_refresh_all_control = (
+        _render_cboe_refresh_all_control
+        if _proven._base.CBOE_UI_ENABLED else _render_etrade_gex_flow_control
+    )
     _proven._base._run_cboe_refresh_all = _run_cboe_refresh_all
     _proven._base._render_cboe_overview = render_cboe_overview_production
     _proven._base._render_morningstar_gex = lambda key, value: _render_morningstar_gex(key, value, original_overview)
