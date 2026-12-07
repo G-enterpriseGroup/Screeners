@@ -69,3 +69,4 @@ webauthn>=2.2,<3
 # clean rebuild marker: 2026-12-05 etrade-txt-completion-poll-handoff
 # clean rebuild marker: 2026-12-06 etrade-exact-contract-profile-iv
 # clean rebuild marker: 2026-12-06 gex-display-snapshot-publication-race
+# clean rebuild marker: 2026-12-07 gex-etrade-flow-cboe-ui-pause

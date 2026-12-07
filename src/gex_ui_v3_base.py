@@ -37,6 +37,10 @@ import src.gex_ui as core
 from src.gex_quality import review_quality
 
 
+# Temporarily pause the CBOE refresh/Overview UI; retain its implementation.
+CBOE_UI_ENABLED = False
+
+
 # ==============================
 # DEFAULT GEX WATCHLIST
 # ==============================
@@ -1336,7 +1340,8 @@ def render_gex(client: Any, vault_key: str, touch_session: Any) -> None:
     # Same switch restores E*TRADE Overview and its refresh button together.
     subtab_names = (
         (["E*TRADE OVERVIEW"] if show_etrade_overview else [])
-        + ["CBOE OVERVIEW", "MORNINGSTAR GEX", "SETTINGS", "NOTES"]
+        + (["CBOE OVERVIEW"] if CBOE_UI_ENABLED else [])
+        + ["MORNINGSTAR GEX", "SETTINGS", "NOTES"]
     )
     last_subtab = st.session_state.get("_gex_last_subtab", subtab_names[0])
     if last_subtab not in subtab_names:
@@ -1357,8 +1362,9 @@ def render_gex(client: Any, vault_key: str, touch_session: Any) -> None:
         with tabs["E*TRADE OVERVIEW"]:
             state = _render_overview(client, vault_key, touch_session, state, visible_results)
 
-    with tabs["CBOE OVERVIEW"]:
-        _render_cboe_overview(vault_key, state)
+    if CBOE_UI_ENABLED:
+        with tabs["CBOE OVERVIEW"]:
+            _render_cboe_overview(vault_key, state)
 
     with tabs["MORNINGSTAR GEX"]:
         _render_morningstar_gex(vault_key, state)
