@@ -52,6 +52,7 @@ PRODUCTION_PYTHON_FILES = [
     SRC / "networth_ui.py",
     SRC / "networth.py",
     SRC / "networth_store.py",
+    SRC / "networth_email.py",
     SRC / "protective_puts.py",
     SRC / "protective_puts_sources.py",
     SRC / "protective_puts_ui.py",

@@ -56,3 +56,26 @@ GitHub schedules are best effort: jobs can be delayed or dropped under load, and
 If a sync is already running, wait and reload the saved balances instead of starting another pull. Failed syncs keep the last saved statement visible. During a storage outage, an existing browser session can show its last verified balances in read-only mode; reconnecting accounts is unnecessary. The last attempt time does not imply every account refreshed successfully; check the warnings and account update times.
 
 Current balances remain signed, missing values stay unavailable, investment balances use total current value rather than withdrawable cash, and currencies are never combined without exchange rates. Some institutions supply cached balances; their update timestamp is retained when provided. Historical captures record observations, not official bank statements or guaranteed closing balances. State and each day's captures are separate authenticated encrypted documents; no access tokens or account data enter workflow logs or browser storage.
+
+## Balance-sheet email
+
+In Networth → **Email balance sheet**, enter recipients separated by lines, commas or semicolons, choose **Email after each successful scheduled pull**, and save. **SEND SNAPSHOT** emails the saved current statement on demand without another Plaid request. Scheduled email uses that slot's complete archived capture, including its original classifications. An incomplete pull does not send email; manual workflow dispatch does not send automatically. Recipient settings and delivery receipts stay in the existing encrypted ledger. Recipients cannot see the other recipient addresses.
+
+For a Gmail sender, add these settings inside the existing Streamlit `[networth]` section. Use the Gmail address that owns the app password. Enter the password directly in the secret editor, without its display spaces; never paste it into chat or source control.
+
+```toml
+email_from = "YOUR_ADDRESS@gmail.com"
+email_smtp_password = "YOUR_GOOGLE_APP_PASSWORD"
+```
+
+Create a dedicated [Google App Password](https://support.google.com/accounts/answer/185833) with 2-Step Verification enabled. This is separate from your normal Google password. Set matching repository secrets `NETWORTH_EMAIL_FROM` and `NETWORTH_EMAIL_SMTP_PASSWORD` in Screeners for scheduled delivery. Both runtimes must be configured and able to reach Gmail SMTP over TLS before delivery works. Saving recipients alone does not activate the sender. Reboot through Community Cloud after secret changes, then send one snapshot to an address you control and verify receipt.
+
+Alternatively, a sender on a domain verified with Resend can use `email_from` and `email_api_key` in Streamlit, with `NETWORTH_EMAIL_FROM` and `NETWORTH_EMAIL_API_KEY` in Actions. Resend cannot send from a Gmail address; use the Gmail configuration above for that address. If both credentials are supplied, Gmail takes precedence.
+
+Successful submission means the mail server accepted the email, not that every mailbox delivered it. Scheduled retries reuse the saved delivery record, so a completed slot does not send twice. If Gmail submission is uncertain or partially refused, automatic resend is stopped to avoid duplicates; verify the recipient mailboxes before initiating another send. A balance capture remains saved even when email fails. No email credentials, bank access tokens or statement content are printed in workflow logs.
+
+## Plaid pull cost
+
+Open **Plaid pull cost** and save the actual USD rate per successful Balance request from your Plaid plan. The estimate is `linked connections × rate` per full pull, and four times that per scheduled day. One connection can contain multiple accounts; hiding or excluding an account does not stop that connection's balance request. An unset rate remains unknown; zero means you explicitly confirmed a free rate. The estimate does not infer pricing from production approval.
+
+For five linked connections, a normal full pull makes five Balance requests and the four daily pulls make twenty. Manual pulls and retries can add requests. The estimate covers Balance only; Transactions, Investments and Liabilities can have separate subscription charges. Plaid bills Balance per successful request, and the applicable rate depends on your agreement. Confirm your current plan/rate in the [Plaid Dashboard billing area](https://dashboard.plaid.com/billing) and [official pricing guidance](https://plaid.com/docs/account/billing/).

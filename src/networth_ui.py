@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import hashlib
 import html
 import json
@@ -21,6 +22,7 @@ from src.networth import (
     sync_networth,
 )
 from src.networth_store import GitHubNetworthStore, NetworthError, StoreConfig
+from src.networth_email import EmailConfig, parse_recipients, send_email_snapshot
 
 
 _networth_buckets = components.declare_component(
@@ -134,11 +136,11 @@ def _balance_status_html(accounts: list[dict], currency: str) -> str:
     status = _balance_status(accounts, currency)
     labels = {"balanced": "✓ BALANCED", "calculated": "EQUITY CALCULATED", "incomplete": "CHECK INCOMPLETE"}
     if status["state"] == "unbalanced":
-        label = "OUT OF BALANCE · " + html.escape(currency) + f' {status["gap"]:+,.2f} equity allocation gap'
+        label = ("UNALLOCATED EQUITY · " if status["gap"] > 0 else "EQUITY ALLOCATION GAP · ") + html.escape(currency) + f' {status["gap"]:+,.2f}'
     else:
         label = labels[status["state"]]
     note = " · saved balances" if status["stale"] else ""
-    title = "Assets = Liabilities + Equity. Checks classified equity before the automatic unallocated remainder."
+    title = "Total Equity is Assets minus Liabilities, including the unallocated remainder. This check compares named Equity allocations with that total."
     return '<div class="nw-balance-check nw-check-' + status["state"] + '" role="status" title="' + title + '"><span class="nw-check-dot" aria-hidden="true"></span>' + label + ' · A = L + E' + note + '</div>'
 
 
@@ -318,7 +320,7 @@ def _render_statement(accounts: list[dict], preferences: dict, *, key: str) -> N
     if any(row.get("stale") for row in accounts):
         st.caption("* Previous saved balance; the latest refresh failed for this institution.")
     if any(row.get("classification") == "Equity" for row in accounts):
-        st.caption("Equity = Assets − Liabilities. Named equity accounts are allocations within equity; the remainder is unallocated.")
+        st.caption("Equity = Assets − Liabilities. Brokerage and stock accounts belong in Assets. Named Equity accounts allocate that equity; the remainder is shown as Unallocated equity.")
 
 
 def _setup() -> None:
@@ -706,6 +708,101 @@ def _connections(store, client, state: dict) -> None:
                 st.rerun()
 
 
+def _pull_cost_summary(state: dict) -> str:
+    count = len(state.get("items", {}))
+    rate = (state.get("pricing") or {}).get("balance_request_usd")
+    if isinstance(rate, bool) or not isinstance(rate, (int, float)) or not math.isfinite(rate) or rate < 0:
+        return f"{count} Balance requests per full pull · rate not configured"
+    unit = Decimal(str(rate))
+    return f"Estimated full pull: ${count * unit:,.4f} · {count} requests × ${unit:,.4f} · ${4 * count * unit:,.2f}/day at four pulls"
+
+
+def _pull_cost_controls(store, state: dict) -> None:
+    with st.expander("Plaid pull cost"):
+        st.caption(_pull_cost_summary(state))
+        st.caption("One Balance request per linked connection, including excluded accounts. Enter your actual rate from Plaid billing; use zero only if your plan is free.")
+        rate = (state.get("pricing") or {}).get("balance_request_usd")
+        valid = not isinstance(rate, bool) and isinstance(rate, (int, float)) and math.isfinite(rate) and rate >= 0
+        with st.form("networth_pull_cost_form", border=False):
+            price_col, save_col = st.columns([2, 1], vertical_alignment="bottom")
+            price = price_col.number_input("Balance request rate (USD)", min_value=0.0,
+                                          value=float(rate) if valid else None, step=0.01,
+                                          format="%.4f", placeholder="Your Plaid price per request")
+            if save_col.form_submit_button("SAVE RATE", width="stretch"):
+                def save(latest):
+                    latest.setdefault("pricing", {})["balance_request_usd"] = price
+                store.update_state(save)
+                st.rerun()
+        st.caption("Estimate covers Balance calls only. Manual pulls and retries can add requests; Transactions, Investments and Liabilities subscriptions are separate. [Plaid billing](https://plaid.com/docs/account/billing/)")
+
+
+def _email_controls(store, state: dict) -> None:
+    with st.expander("Email balance sheet"):
+        settings = state.get("email_settings") or {}
+        recipients = settings.get("recipients") or []
+        try:
+            config = EmailConfig.from_runtime()
+        except NetworthError as exc:
+            config = None
+            st.warning(str(exc))
+        if config is None:
+            st.info("Save recipients below. The sender needs to be configured before email delivery is available.")
+        else:
+            st.caption("Sender: " + config.from_email)
+        with st.form("networth_email_settings_form", border=False):
+            raw = st.text_area("Recipients", value="\n".join(recipients), height=88,
+                               placeholder="One email address per line; commas also work")
+            scheduled = st.checkbox("Email after each successful scheduled pull", value=bool(settings.get("scheduled_enabled")))
+            if st.form_submit_button("SAVE EMAIL SETTINGS"):
+                try:
+                    parsed = parse_recipients(raw)
+                    if scheduled and not parsed:
+                        raise NetworthError("Add at least one recipient before enabling scheduled emails.")
+                    def save(latest):
+                        latest["email_settings"] = {"recipients": parsed, "scheduled_enabled": scheduled}
+                    state = store.update_state(save)
+                    settings = state["email_settings"]
+                    recipients = parsed
+                    st.success("Email settings saved.")
+                except NetworthError as exc:
+                    st.warning(str(exc))
+        st.caption("Sends the saved balance sheet, with currencies kept separate and stale or incomplete balances labeled. Sending does not request new Plaid balances.")
+        if settings.get("scheduled_enabled") and config is None:
+            st.warning("Scheduled email delivery needs sender configuration in both Streamlit and GitHub Actions.")
+        if st.button("SEND SNAPSHOT", key="networth_email_send", disabled=config is None or not recipients or not state.get("accounts")):
+            request_id = st.session_state.setdefault("_networth_email_send_id", uuid.uuid4().hex)
+            st.session_state.pop("networth_email_new_confirm_" + request_id, None)
+            try:
+                with st.spinner("Sending balance sheet…"):
+                    result = send_email_snapshot(store, config, manual_id=request_id,
+                                                 expected_recipients=recipients)
+                if result.get("status") in ("sent", "already_sent"):
+                    st.session_state.pop("_networth_email_send_id", None)
+                    st.session_state.pop("_networth_email_retry_review", None)
+                    st.success("Email accepted for " + str(result.get("count", len(recipients))) + " recipient(s).")
+                elif result.get("status") == "unconfirmed":
+                    st.session_state["_networth_email_retry_review"] = True
+                    st.warning("Email submission is unconfirmed. Check sent mail before trying a new send.")
+                elif result.get("status") == "in_progress":
+                    st.session_state.pop("_networth_email_retry_review", None)
+                    st.info("Email delivery is already in progress. Retry the same delivery after it finishes.")
+                else:
+                    st.session_state["_networth_email_retry_review"] = True
+                    st.warning("Email was not sent. Check the sender and saved recipients.")
+            except NetworthError as exc:
+                st.session_state["_networth_email_retry_review"] = True
+                st.warning(str(exc))
+        pending_id = st.session_state.get("_networth_email_send_id")
+        if pending_id and st.session_state.get("_networth_email_retry_review"):
+            st.caption("Retrying SEND SNAPSHOT keeps the previous delivery request. A new email may send another copy; check delivery status first.")
+            checked = st.checkbox("I checked delivery status and want to start a new email",
+                                  key="networth_email_new_confirm_" + pending_id)
+            if st.button("START NEW EMAIL", key="networth_email_new", disabled=not checked):
+                st.session_state.pop("_networth_email_send_id", None)
+                st.session_state.pop("_networth_email_retry_review", None)
+                st.rerun()
+
+
 def _render_networth_content() -> None:
     try:
         plaid_config = PlaidConfig.from_runtime()
@@ -740,6 +837,7 @@ def _render_networth_content() -> None:
         status_col, sync_col, reload_col = st.columns([6, 1, 1], gap="small", vertical_alignment="center")
         status_col.caption("PLAID " + plaid_config.environment.upper() + " // Last attempt: " + _timestamp(state.get("last_sync")))
         status_col.caption("Schedule: 9 AM · noon · 5 PM · 10 PM · Indianapolis")
+        status_col.caption(_pull_cost_summary(state))
         if syncing:
             status_col.caption("Syncing balances · updates appear automatically")
         if reload_col.button("RELOAD", key="networth_reload", width="stretch", help="Reload saved settings and balances without another Plaid pull"):
@@ -791,6 +889,8 @@ def _render_networth_content() -> None:
                 st.info("Scheduled syncing is not yet verified. Configure matching GitHub Actions secrets and verify the first scheduled run.")
         with st.expander("Daily history & CSV"):
             _daily_sheet(store, state)
+        _email_controls(store, state)
+        _pull_cost_controls(store, state)
         _pending_links(store, client, _refresh_revision(state), cache_key)
     except NetworthError as exc:
         st.error(str(exc))
