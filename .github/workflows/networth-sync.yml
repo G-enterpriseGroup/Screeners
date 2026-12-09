@@ -5,6 +5,9 @@ on:
     # Later attempts recover missed/failed runs; completed slots skip Plaid.
     - cron: '0,10,20 12 * * *'
       timezone: 'America/New_York'
+    # Saved-balance emails only; this tick never pulls Plaid balances.
+    - cron: '5-59/10 * * * *'
+      timezone: 'America/New_York'
   workflow_dispatch:
 
 permissions:
@@ -20,6 +23,7 @@ jobs:
     timeout-minutes: 15
     env:
       NETWORTH_TRIGGER: ${{ github.event_name }}
+      NETWORTH_EMAIL_ONLY: ${{ github.event.schedule == '5-59/10 * * * *' }}
       NETWORTH_PLAID_CLIENT_ID: ${{ secrets.NETWORTH_PLAID_CLIENT_ID }}
       NETWORTH_PLAID_SECRET: ${{ secrets.NETWORTH_PLAID_SECRET }}
       NETWORTH_PLAID_ENVIRONMENT: ${{ vars.NETWORTH_PLAID_ENVIRONMENT || 'production' }}

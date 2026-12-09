@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from email.message import EmailMessage
 from email.utils import format_datetime, parseaddr
@@ -16,6 +16,7 @@ import re
 import smtplib
 import ssl
 import uuid
+from zoneinfo import ZoneInfo
 
 import requests
 
@@ -26,6 +27,7 @@ from src.networth_store import NetworthError
 _ADDRESS = re.compile(r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+\Z")
 _LEASE = timedelta(minutes=2)
 _KEY_LIFETIME = timedelta(hours=24) - timedelta(minutes=5)
+_EMAIL_TIMEZONE = ZoneInfo("America/New_York")
 
 
 def parse_recipients(raw):
@@ -120,6 +122,110 @@ def _now(value=None):
 
 def _iso(value):
     return _now(value).isoformat().replace("+00:00", "Z")
+
+
+def normalize_email_schedule(raw):
+    """Validate saved email timing independently of the paid balance schedule."""
+    if raw is None:
+        return {"mode": "after_pull"}
+    if not isinstance(raw, Mapping):
+        raise NetworthError("Networth email schedule invalid.")
+    mode = raw.get("mode", "after_pull")
+    if mode not in ("after_pull", "once", "interval", "weekly"):
+        raise NetworthError("Choose a valid email schedule mode.")
+    if mode == "after_pull":
+        return {"mode": mode}
+    start, clock = raw.get("start_date"), raw.get("time")
+    try:
+        if not isinstance(start, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", start):
+            raise ValueError
+        date.fromisoformat(start)
+        if not isinstance(clock, str) or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", clock):
+            raise ValueError
+    except ValueError:
+        raise NetworthError("Choose a valid email start date and a time in HH:MM format.") from None
+    result = {"mode": mode, "start_date": start, "time": clock}
+    if mode == "interval":
+        days = raw.get("interval_days")
+        if type(days) is not int or not 1 <= days <= 365:
+            raise NetworthError("Email interval must be a whole number from 1 to 365 days.")
+        result["interval_days"] = days
+    if mode == "weekly":
+        weekdays = raw.get("weekdays")
+        if (not isinstance(weekdays, list) or not weekdays
+                or any(type(day) is not int or not 0 <= day <= 6 for day in weekdays)):
+            raise NetworthError("Select at least one valid email weekday.")
+        result["weekdays"] = sorted(set(weekdays))
+    if "active_from" in raw:
+        try:
+            active = raw["active_from"]
+            if not isinstance(active, str):
+                raise ValueError
+            result["active_from"] = _iso(datetime.fromisoformat(active.replace("Z", "+00:00")))
+        except (ValueError, TypeError, NetworthError):
+            raise NetworthError("Networth email schedule activation time invalid.") from None
+    return result
+
+
+def _email_occurrences(schedule, first, last):
+    start = date.fromisoformat(schedule["start_date"])
+    first = max(first, start)
+    if first > last:
+        return
+    mode = schedule["mode"]
+    if mode == "once":
+        days = [start] if first <= start <= last else []
+    else:
+        step = schedule.get("interval_days", 1)
+        if mode == "interval":
+            ordinal = start.toordinal() + ((first - start).days + step - 1) // step * step
+            if ordinal > last.toordinal():
+                return
+            first = date.fromordinal(ordinal)
+        days = (date.fromordinal(ordinal) for ordinal in range(first.toordinal(), last.toordinal() + 1, step))
+    for day in days:
+        if mode == "weekly" and day.weekday() not in schedule["weekdays"]:
+            continue
+        local = datetime.combine(day, time.fromisoformat(schedule["time"]), _EMAIL_TIMEZONE).replace(fold=0)
+        # Fold 0 chooses the first repeated time. A spring gap moves forward by
+        # its DST gap through UTC round-trip (02:30 becomes 03:30 Eastern).
+        try:
+            yield local.astimezone(timezone.utc)
+        except OverflowError:
+            continue
+
+
+def email_schedule_slot(settings, now=None):
+    """Return the latest due custom slot, with at most 24 hours of recovery."""
+    now = _now(now)
+    if not settings.get("scheduled_enabled", False) or not parse_recipients(settings.get("recipients", [])):
+        return None
+    schedule = normalize_email_schedule(settings.get("schedule"))
+    if schedule["mode"] == "after_pull" or "active_from" not in schedule:
+        return None
+    active = datetime.fromisoformat(schedule["active_from"].replace("Z", "+00:00"))
+    earliest = max(now - timedelta(hours=24), active)
+    if earliest > now:
+        return None
+    candidates = [slot for slot in _email_occurrences(schedule, earliest.astimezone(_EMAIL_TIMEZONE).date(), now.astimezone(_EMAIL_TIMEZONE).date())
+                  if earliest <= slot <= now]
+    return _iso(max(candidates)) if candidates else None
+
+
+def next_email_send(settings, now=None):
+    """Preview the next strictly future custom send in an aware UTC datetime."""
+    now = _now(now)
+    if not settings.get("scheduled_enabled", False):
+        return None
+    schedule = normalize_email_schedule(settings.get("schedule"))
+    if schedule["mode"] == "after_pull":
+        return None
+    active = datetime.fromisoformat(schedule.get("active_from", _iso(now)).replace("Z", "+00:00"))
+    earliest = max(now, active)
+    first = max(earliest.astimezone(_EMAIL_TIMEZONE).date(), date.fromisoformat(schedule["start_date"]))
+    last = date.fromordinal(min(date.max.toordinal(), first.toordinal() + 366))
+    candidates = [slot for slot in _email_occurrences(schedule, first, last) if slot > now and slot >= active]
+    return min(candidates) if candidates else None
 
 
 def _time(value):
@@ -275,12 +381,17 @@ def _gmail_send(config, job, session=None):
                 pass
 
 
-def send_email_snapshot(store, config, *, scheduled_slot=None, manual_id=None,
+def send_email_snapshot(store, config, *, scheduled_slot=None, manual_id=None, email_slot=None,
                         expected_recipients=None, session=None, now=None):
     """Prepare encrypted mail before sending; retry only the same frozen batch/key."""
     now = _now(now)
-    if bool(scheduled_slot) == bool(manual_id):
-        raise NetworthError("Choose either a scheduled email slot or a manual send ID.")
+    if sum(bool(value) for value in (scheduled_slot, manual_id, email_slot)) != 1:
+        raise NetworthError("Choose one balance slot, email slot or manual send ID.")
+    if email_slot:
+        try:
+            email_slot = _iso(datetime.fromisoformat(email_slot.replace("Z", "+00:00")))
+        except (ValueError, TypeError, AttributeError, NetworthError):
+            raise NetworthError("Networth email slot invalid.") from None
     if manual_id:
         try:
             manual_id = str(uuid.UUID(str(manual_id)))
@@ -289,15 +400,23 @@ def send_email_snapshot(store, config, *, scheduled_slot=None, manual_id=None,
         if expected_recipients is None:
             raise NetworthError("Verify and save the email recipients before sending.")
         expected_recipients = parse_recipients(expected_recipients)
-    identity = "scheduled:" + scheduled_slot if scheduled_slot else "manual:" + manual_id
+    identity = ("scheduled:" + scheduled_slot if scheduled_slot else
+                "email:" + email_slot if email_slot else "manual:" + manual_id)
     key = hashlib.sha256((str(store.scope) + ":" + identity).encode()).hexdigest()
     owner = uuid.uuid4().hex
     capture = None
     # Read the immutable archive before the CAS callback; no provider or Plaid reads.
     initial = store.read_state()
     settings = initial.get("email_settings", {})
-    if scheduled_slot and not settings.get("scheduled_enabled", False):
+    schedule = normalize_email_schedule(settings.get("schedule")) if scheduled_slot or email_slot else None
+    if (scheduled_slot or email_slot) and not settings.get("scheduled_enabled", False):
         return _result("disabled")
+    if scheduled_slot and schedule["mode"] != "after_pull":
+        return _result("not_due")
+    if email_slot and email_schedule_slot(settings, now) != email_slot:
+        return _result("not_due")
+    if email_slot and not initial.get("accounts"):
+        return _result("no_accounts")
     if not parse_recipients(settings.get("recipients", [])):
         return _result("no_recipients")
     if not isinstance(config, EmailConfig):
@@ -308,9 +427,14 @@ def send_email_snapshot(store, config, *, scheduled_slot=None, manual_id=None,
     def prepare(latest):
         prefs = latest.get("email_settings", {})
         recipients = parse_recipients(prefs.get("recipients", []))
-        if scheduled_slot and not prefs.get("scheduled_enabled", False):
+        if (scheduled_slot or email_slot) and not prefs.get("scheduled_enabled", False):
             return
-        if not scheduled_slot and recipients != expected_recipients:
+        if scheduled_slot and normalize_email_schedule(prefs.get("schedule"))["mode"] != "after_pull":
+            return
+        if email_slot and (normalize_email_schedule(prefs.get("schedule")) != schedule
+                           or email_schedule_slot(prefs, now) != email_slot or not latest.get("accounts")):
+            return
+        if manual_id and recipients != expected_recipients:
             raise NetworthError("Email recipients changed. Review the saved list and send again.")
         if not recipients:
             return
@@ -323,9 +447,13 @@ def send_email_snapshot(store, config, *, scheduled_slot=None, manual_id=None,
             job = {"status": "pending", "created_at": _iso(now), "recipients": recipients,
                    "from": config.from_email, "snapshot": snapshot, "idempotency_key": "networth-" + key,
                    "scheduled_slot": scheduled_slot, "provider": config.provider}
+            if email_slot:
+                job.update(email_slot=email_slot, email_schedule=schedule)
             deliveries[key] = job
         if job.get("status") == "sent":
             return
+        if email_slot and job.get("email_schedule") != schedule:
+            raise NetworthError("This email slot was prepared under a different schedule. Review delivery status before starting another send.")
         if job.get("recipients") != recipients:
             raise NetworthError("Email recipients changed after this delivery was prepared. Review before starting a new send.")
         if job.get("provider") != config.provider or job.get("from") != config.from_email:
@@ -353,8 +481,15 @@ def send_email_snapshot(store, config, *, scheduled_slot=None, manual_id=None,
 
     prepared = store.update_state(prepare)
     settings = prepared.get("email_settings", {})
-    if scheduled_slot and not settings.get("scheduled_enabled", False):
+    if (scheduled_slot or email_slot) and not settings.get("scheduled_enabled", False):
         return _result("disabled")
+    if scheduled_slot and normalize_email_schedule(settings.get("schedule"))["mode"] != "after_pull":
+        return _result("not_due")
+    if email_slot and (normalize_email_schedule(settings.get("schedule")) != schedule
+                       or email_schedule_slot(settings, now) != email_slot):
+        return _result("not_due")
+    if email_slot and not prepared.get("accounts"):
+        return _result("no_accounts")
     if not parse_recipients(settings.get("recipients", [])):
         return _result("no_recipients")
     job = prepared.get("email_deliveries", {}).get(key)
