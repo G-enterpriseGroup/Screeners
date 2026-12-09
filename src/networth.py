@@ -18,8 +18,9 @@ from src.networth_store import NetworthError
 
 
 TIMEZONE = ZoneInfo("America/Indiana/Indianapolis")
+SCHEDULE_TIMEZONE = ZoneInfo("America/New_York")
 CLASSES = ("Asset", "Liability", "Equity", "Excluded", "Unclassified")
-SYNC_HOURS = (9, 12, 17, 22)
+SYNC_HOURS = (12,)
 _SYNC_LEASE_TTL = timedelta(minutes=15)
 _PRODUCTS = {"transactions", "investments", "liabilities", "auth", "identity", "assets"}
 
@@ -293,9 +294,8 @@ def balance_sheet(accounts):
 
 
 def scheduled_slot(now=None):
-    local = _now(now).astimezone(TIMEZONE)
-    due = [hour for hour in SYNC_HOURS if hour <= local.hour]
-    return local.replace(hour=due[-1], minute=0, second=0, microsecond=0).isoformat() if due else None
+    local = _now(now).astimezone(SCHEDULE_TIMEZONE)
+    return local.replace(minute=0, second=0, microsecond=0).isoformat() if local.hour in SYNC_HOURS else None
 
 
 def _sync_time():
@@ -315,21 +315,24 @@ def sync_networth(store, client, now=None, scheduled_slot=None):
     """Claim paid balance reads across workers; archive before checkpointing."""
     now = _now(now)
     initial = store.read_state()
+    if scheduled_slot and initial.get("schedule_enabled", True) is False:
+        return initial
     environment = getattr(getattr(client, "config", None), "environment", None)
     if environment and initial.get("plaid_environment") not in (None, "", environment):
         raise NetworthError("PLAID_LEDGER_ENVIRONMENT_MISMATCH")
-    if scheduled_slot and scheduled_slot in initial.get("completed_slots", {}):
-        return initial
     slot_time = None
     if scheduled_slot:
         try:
             slot_time = datetime.fromisoformat(scheduled_slot)
-            local_slot = _now(slot_time).astimezone(TIMEZONE)
-            if (local_slot.date() != now.astimezone(TIMEZONE).date() or local_slot.hour not in SYNC_HOURS
+            local_slot = _now(slot_time).astimezone(SCHEDULE_TIMEZONE)
+            local_now = now.astimezone(SCHEDULE_TIMEZONE)
+            if (local_now.hour not in SYNC_HOURS or local_slot.date() != local_now.date() or local_slot.hour not in SYNC_HOURS
                     or any((local_slot.minute, local_slot.second, local_slot.microsecond)) or slot_time > now):
                 raise ValueError
         except (ValueError, TypeError, NetworthError):
             raise NetworthError("NETWORTH_SCHEDULE_SLOT_INVALID") from None
+    if scheduled_slot and scheduled_slot in initial.get("completed_slots", {}):
+        return initial
 
     owner = uuid.uuid4().hex
     claimed = False
@@ -337,6 +340,8 @@ def sync_networth(store, client, now=None, scheduled_slot=None):
 
     def claim(latest):
         nonlocal claimed
+        if scheduled_slot and latest.get("schedule_enabled", True) is False:
+            return latest
         if environment and latest.get("plaid_environment") not in (None, "", environment):
             raise NetworthError("PLAID_LEDGER_ENVIRONMENT_MISMATCH")
         if not latest.get("items") or (scheduled_slot and scheduled_slot in latest.get("completed_slots", {})):
@@ -418,6 +423,14 @@ def _sync_networth_owned(store, client, now, scheduled_slot, slot_time, initial,
     fetched = {}
     for item_id, item in initial.get("items", {}).items():
         _require_sync_lease(initial, owner)
+        if scheduled_slot:
+            current = store.read_state()
+            _require_sync_lease(current, owner)
+            if current.get("schedule_enabled", True) is False:
+                def stop(latest):
+                    if (latest.get("sync_lease") or {}).get("owner") == owner:
+                        latest.pop("sync_lease", None)
+                return store.update_state(stop)
         try:
             fetched[item_id] = {"accounts": normalize_accounts(client.balances(item["access_token"], now=now), item_id, now)}
         except NetworthError as exc:

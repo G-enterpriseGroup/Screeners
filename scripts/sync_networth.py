@@ -17,21 +17,31 @@ from src.networth_store import GitHubNetworthStore, NetworthError, StoreConfig
 def main() -> int:
     try:
         # Explicit empty secrets prevents a headless worker importing Streamlit.
-        plaid = PlaidConfig.from_runtime({})
         storage = StoreConfig.from_runtime({})
-        if plaid is None or storage is None:
+        if storage is None:
             raise NetworthError("Configure Networth Plaid and encrypted-storage Actions secrets first.")
         now = datetime.now(timezone.utc)
         scheduled = os.environ.get("NETWORTH_TRIGGER", "schedule") != "workflow_dispatch"
         slot = scheduled_slot(now) if scheduled else None
         if scheduled and slot is None:
-            print("Networth: no scheduled capture is due yet today.")
+            print("Networth: no scheduled capture is due in the noon Eastern window.")
             return 0
         store = GitHubNetworthStore(storage)
-        if not store.read_state().get("items"):
+        initial = store.read_state()
+        if scheduled and initial.get("schedule_enabled") is False:
+            print("Networth: automatic balance pulls are OFF.")
+            return 0
+        plaid = PlaidConfig.from_runtime({})
+        if plaid is None:
+            raise NetworthError("Configure Networth Plaid and encrypted-storage Actions secrets first.")
+        if not initial.get("items"):
             print("Networth: no linked institutions. Complete Plaid linking in the Networth tab first.")
             return 0
         state = sync_networth(store, PlaidClient(plaid), now=now, scheduled_slot=slot)
+        if scheduled and (state.get("schedule_enabled") is False
+                          or store.read_state().get("schedule_enabled") is False):
+            print("Networth: automatic balance pulls are OFF; scheduled email skipped.")
+            return 0
         if (state.get("last_errors") or state.get("last_capture_complete") is False
                 or (slot is not None and slot not in state.get("completed_slots", {}))):
             print("Networth: capture incomplete. Review connection and balance status in the Networth tab.")

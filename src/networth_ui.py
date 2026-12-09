@@ -23,6 +23,7 @@ from src.networth import (
 )
 from src.networth_store import GitHubNetworthStore, NetworthError, StoreConfig
 from src.networth_email import EmailConfig, parse_recipients, send_email_snapshot
+from src.theme import install_native_switch_theme
 
 
 _networth_buckets = components.declare_component(
@@ -503,7 +504,7 @@ def _refresh_revision(state: dict) -> str:
     visible["syncing"] = _sync_active(state)
     visible["pending_links"] = {key: {field: entry.get(field) for field in ("item_id", "expiration", "completed_at")}
                                 for key, entry in state.get("pending_links", {}).items()}
-    for field in ("last_capture_complete", "last_scheduled_at"):
+    for field in ("last_capture_complete", "last_scheduled_at", "schedule_enabled"):
         visible[field] = state.get(field)
     return hashlib.sha256(json.dumps(visible, sort_keys=True).encode()).hexdigest()
 
@@ -708,13 +709,37 @@ def _connections(store, client, state: dict) -> None:
                 st.rerun()
 
 
+def _schedule_controls(store, state: dict) -> None:
+    key = "networth_auto_pull"
+    install_native_switch_theme(key)
+    st.session_state[key] = state.get("schedule_enabled") is not False
+
+    def save():
+        enabled = bool(st.session_state[key])
+        try:
+            def update(latest):
+                latest["schedule_enabled"] = enabled
+            store.update_state(update)
+        except Exception:
+            st.session_state["_networth_schedule_save_error"] = True
+
+    off, switch, automatic = st.columns([2, 1, 3], gap="small", vertical_alignment="center")
+    off.caption("OFF · Manual sync only")
+    switch.toggle("Automatic balance pulls", key=key, on_change=save, label_visibility="collapsed",
+                  help="On: one automatic pull daily at 12 noon Eastern. Off: use SYNC NOW. A pull already in progress may finish.")
+    automatic.caption("AUTO PULL · 12 noon ET daily")
+    if st.session_state.pop("_networth_schedule_save_error", False):
+        st.warning("Could not save the pull schedule. The switch shows the saved setting; retry when storage recovers.")
+
+
 def _pull_cost_summary(state: dict) -> str:
     count = len(state.get("items", {}))
     rate = (state.get("pricing") or {}).get("balance_request_usd")
     if isinstance(rate, bool) or not isinstance(rate, (int, float)) or not math.isfinite(rate) or rate < 0:
-        return f"{count} Balance requests per full pull · rate not configured"
+        return f"{count} Balance requests per full pull · rate not configured" + (" · auto pull off" if state.get("schedule_enabled") is False else "")
     unit = Decimal(str(rate))
-    return f"Estimated full pull: ${count * unit:,.4f} · {count} requests × ${unit:,.4f} · ${4 * count * unit:,.2f}/day at four pulls"
+    daily = f"${count * unit:,.2f}/day at 12 noon ET" if state.get("schedule_enabled") is not False else "$0.00/day automatically · auto pull off"
+    return f"Estimated full pull: ${count * unit:,.4f} · {count} requests × ${unit:,.4f} · {daily}"
 
 
 def _pull_cost_controls(store, state: dict) -> None:
@@ -836,7 +861,8 @@ def _render_networth_content() -> None:
         syncing = _sync_active(state)
         status_col, sync_col, reload_col = st.columns([6, 1, 1], gap="small", vertical_alignment="center")
         status_col.caption("PLAID " + plaid_config.environment.upper() + " // Last attempt: " + _timestamp(state.get("last_sync")))
-        status_col.caption("Schedule: 9 AM · noon · 5 PM · 10 PM · Indianapolis")
+        with status_col:
+            _schedule_controls(store, state)
         status_col.caption(_pull_cost_summary(state))
         if syncing:
             status_col.caption("Syncing balances · updates appear automatically")

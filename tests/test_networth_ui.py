@@ -1368,7 +1368,7 @@ class NetworthPullCostTests(unittest.TestCase):
             "preferences": {str(index): {"classification": "Excluded"} for index in range(5)},
             "selected_accounts": [], "pricing": {"balance_request_usd": .05},
         }
-        expected = "Estimated full pull: $0.1000 · 2 requests × $0.0500 · $0.40/day at four pulls"
+        expected = "Estimated full pull: $0.1000 · 2 requests × $0.0500 · $0.10/day at 12 noon ET"
         self.assertEqual(networth_ui._pull_cost_summary(state), expected)
         state["accounts"] = {}
         self.assertEqual(networth_ui._pull_cost_summary(state), expected)
@@ -1385,10 +1385,10 @@ class NetworthPullCostTests(unittest.TestCase):
     def test_explicit_zero_and_fractional_rates_keep_their_precision(self):
         state = {"items": {"first": {}, "second": {}}, "pricing": {"balance_request_usd": 0}}
         self.assertEqual(networth_ui._pull_cost_summary(state),
-                         "Estimated full pull: $0.0000 · 2 requests × $0.0000 · $0.00/day at four pulls")
+                         "Estimated full pull: $0.0000 · 2 requests × $0.0000 · $0.00/day at 12 noon ET")
         state["pricing"]["balance_request_usd"] = .0149
         self.assertEqual(networth_ui._pull_cost_summary(state),
-                         "Estimated full pull: $0.0298 · 2 requests × $0.0149 · $0.12/day at four pulls")
+                         "Estimated full pull: $0.0298 · 2 requests × $0.0149 · $0.03/day at 12 noon ET")
 
 
 class NetworthEmailAndCostUITests(unittest.TestCase):
@@ -1569,6 +1569,89 @@ class NetworthEmailAndCostUITests(unittest.TestCase):
             self.assertEqual(app.session_state["_networth_email_send_id"], original_id)
             self.assertFalse(any(button.label == "START NEW EMAIL" for button in app.button))
             self.assertTrue(any("already in progress" in message.value for message in app.info))
+
+
+class NetworthScheduleSwitchTests(unittest.TestCase):
+    configured = NetworthResilienceTests.configured
+
+    def setUp(self):
+        NetworthResilienceTests.setUp(self)
+        self.store.state["selected_accounts"] = ["a"]
+
+    def test_existing_ledger_defaults_on_without_writing_or_pulling(self):
+        with self.configured() as app, patch.object(self.store, "update_state", wraps=self.store.update_state) as write, patch(
+            "src.networth_ui.sync_networth"
+        ) as sync:
+            app.run()
+            self.assertFalse(app.exception)
+            self.assertTrue(app.toggle(key="networth_auto_pull").value)
+            captions = " ".join(value.value for value in app.caption)
+            self.assertIn("OFF · Manual sync only", captions)
+            self.assertIn("AUTO PULL · 12 noon ET daily", captions)
+            self.assertNotIn("9 AM", captions)
+            self.assertNotIn("10 PM", captions)
+            write.assert_not_called()
+            sync.assert_not_called()
+
+    def test_off_and_on_persist_across_visits_without_changing_accounts(self):
+        before = self.store.read_state()
+        with self.configured() as app, patch("src.networth_ui.sync_networth") as sync:
+            app.run()
+            app.toggle(key="networth_auto_pull").set_value(False).run()
+            self.assertFalse(app.exception)
+            self.assertEqual(self.store.state, {**before, "schedule_enabled": False})
+            self.assertFalse(next(button for button in app.button if button.label == "SYNC NOW").disabled)
+            sync.assert_not_called()
+        with self.configured() as reopened, patch("src.networth_ui.sync_networth") as sync:
+            reopened.run()
+            self.assertFalse(reopened.toggle(key="networth_auto_pull").value)
+            reopened.toggle(key="networth_auto_pull").set_value(True).run()
+            self.assertTrue(self.store.state["schedule_enabled"])
+            self.assertEqual(self.store.state["accounts"], before["accounts"])
+            self.assertEqual(self.store.state["preferences"], before["preferences"])
+            sync.assert_not_called()
+
+    def test_manual_sync_remains_available_while_automatic_pulls_are_off(self):
+        self.store.state["schedule_enabled"] = False
+        with self.configured() as app, patch("src.networth_ui.sync_networth", return_value=self.store.read_state()) as sync:
+            app.run()
+            next(button for button in app.button if button.label == "SYNC NOW").click().run()
+            self.assertFalse(app.exception)
+            sync.assert_called_once()
+            self.assertNotIn("scheduled_slot", sync.call_args.kwargs)
+            self.assertFalse(self.store.state["schedule_enabled"])
+
+    def test_failed_save_restores_persisted_switch_without_losing_preferences(self):
+        before = self.store.read_state()
+        with self.configured() as app, patch("src.networth_ui.sync_networth") as sync:
+            app.run()
+            self.store.fail_next_save = True
+            app.toggle(key="networth_auto_pull").set_value(False).run()
+            self.assertFalse(app.exception)
+            self.assertEqual(self.store.state, before)
+            self.assertTrue(app.toggle(key="networth_auto_pull").value)
+            self.assertTrue(any("Could not save the pull schedule" in value.value for value in app.warning))
+            sync.assert_not_called()
+
+    def test_rerender_uses_other_sessions_saved_setting_without_overwriting_it(self):
+        revision = networth_ui._refresh_revision(self.store.state)
+        with self.configured() as app, patch.object(self.store, "update_state", wraps=self.store.update_state) as write:
+            app.run()
+            self.store.state["schedule_enabled"] = False
+            self.assertNotEqual(networth_ui._refresh_revision(self.store.state), revision)
+            app.run()
+            self.assertFalse(app.toggle(key="networth_auto_pull").value)
+            self.assertFalse(self.store.state["schedule_enabled"])
+            write.assert_not_called()
+
+    def test_off_has_zero_scheduled_cost_but_retains_manual_pull_estimate(self):
+        state = {"items": {"one": {}, "two": {}}, "schedule_enabled": False,
+                 "pricing": {"balance_request_usd": .05}}
+        self.assertEqual(networth_ui._pull_cost_summary(state),
+                         "Estimated full pull: $0.1000 · 2 requests × $0.0500 · $0.00/day automatically · auto pull off")
+        state.pop("pricing")
+        self.assertEqual(networth_ui._pull_cost_summary(state),
+                         "2 Balance requests per full pull · rate not configured · auto pull off")
 
 
 if __name__ == "__main__":
