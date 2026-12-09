@@ -1,6 +1,7 @@
 """Offline Networth UI, durable link recovery and saved-tab migration checks."""
 
 from copy import deepcopy
+from datetime import date, datetime, time, timezone
 from pathlib import Path
 from contextlib import contextmanager, redirect_stdout, redirect_stderr
 from html.parser import HTMLParser
@@ -254,7 +255,7 @@ class NetworthUITests(unittest.TestCase):
             restored.run()
             self.assertFalse(restored.exception)
             self.assertEqual(restored.text_input(key="networth_nickname_a").value, "Household Cash")
-            self.assertTrue(any(expander.label == "Accounts & connections" for expander in restored.expander))
+            self.assertTrue(any(expander.label == "Account nicknames & connections" for expander in restored.expander))
             restored.text_input(key="networth_nickname_a").input("")
             next(button for button in restored.button if button.label == "SAVE NICKNAME").click().run()
             self.assertFalse(restored.exception)
@@ -262,6 +263,44 @@ class NetworthUITests(unittest.TestCase):
             self.assertEqual(self.store.state["preferences"]["a"]["classification"], "Equity")
             sync.assert_not_called()
         self.assertEqual(self.store.days, before_history)
+
+    def test_multiple_selected_accounts_each_have_an_independent_nickname_editor(self):
+        self.store.state["items"]["i"] = {"label": "Synthetic Bank", "access_token": "PRIVATE"}
+        self.store.state["accounts"] = {
+            "a": {**statement_account("a", "Checking", 1200, "Asset", mask="5474"), "item_id": "i"},
+            "b": {**statement_account("b", "Card", 100, "Liability", mask="7777"), "item_id": "i"},
+        }
+        self.store.state["selected_accounts"] = ["a", "b"]
+        self.store.state["preferences"] = {
+            "a": {"classification": "Asset", "nickname": "Saved Cash"},
+            "b": {"classification": "Liability", "custom": "preserved"},
+        }
+        before_accounts = deepcopy(self.store.state["accounts"])
+        app = AppTest.from_string("from src.networth_ui import render_networth\nrender_networth()")
+        with patch("src.networth_ui.PlaidConfig.from_runtime", return_value=self.plaid.config), patch(
+            "src.networth_ui.StoreConfig.from_runtime", return_value=object()
+        ), patch("src.networth_ui.GitHubNetworthStore", return_value=self.store), patch(
+            "src.networth_ui.sync_networth"
+        ) as sync:
+            app.run()
+            self.assertFalse(app.exception)
+            self.assertEqual(app.text_input(key="networth_nickname_a").value, "Saved Cash")
+            self.assertIn("7777", app.text_input(key="networth_nickname_b").label)
+            app.text_input(key="networth_nickname_b").input("Household Card")
+            app.button(key="FormSubmitter:networth_nickname_form_b-SAVE NICKNAME").click().run()
+            self.assertFalse(app.exception)
+            self.assertFalse(app.error)
+            self.assertEqual(self.store.state["preferences"]["a"], {"classification": "Asset", "nickname": "Saved Cash"})
+            self.assertEqual(self.store.state["preferences"]["b"], {
+                "classification": "Liability", "custom": "preserved", "nickname": "Household Card"})
+            restored = AppTest.from_string("from src.networth_ui import render_networth\nrender_networth()")
+            restored.run()
+            self.assertFalse(restored.exception)
+            self.assertEqual(restored.multiselect[0].value, ["a", "b"])
+            self.assertEqual(restored.text_input(key="networth_nickname_b").value, "Household Card")
+            sync.assert_not_called()
+        self.assertEqual(self.store.state["accounts"], before_accounts)
+        self.assertEqual(self.plaid.calls, [])
 
     def test_legacy_string_preferences_render_and_edit_only_the_selected_account(self):
         self.store.state["items"]["i"] = {"label": "Synthetic Bank", "access_token": "PRIVATE"}
@@ -1417,7 +1456,7 @@ class NetworthEmailAndCostUITests(unittest.TestCase):
         ) as send:
             app.run()
             next(field for field in app.text_area if field.label == "Recipients").set_value(raw)
-            next(field for field in app.checkbox if field.label == "Email after each successful scheduled pull").check()
+            next(field for field in app.checkbox if field.label == "Automatic email delivery").check()
             next(button for button in app.button if button.label == "SAVE EMAIL SETTINGS").click().run()
             self.assertFalse(app.exception)
             self.assertEqual(self.store.state["email_settings"], expected)
@@ -1428,7 +1467,7 @@ class NetworthEmailAndCostUITests(unittest.TestCase):
             reopened.run()
             self.assertEqual(next(field for field in reopened.text_area if field.label == "Recipients").value,
                              "First@example.test\nsecond@example.test")
-            self.assertTrue(next(field for field in reopened.checkbox if field.label == "Email after each successful scheduled pull").value)
+            self.assertTrue(next(field for field in reopened.checkbox if field.label == "Automatic email delivery").value)
 
     def test_invalid_recipient_or_enabled_empty_list_does_not_replace_saved_settings(self):
         for raw, automatic in (("not-an-address", False), ("", True)):
@@ -1441,7 +1480,7 @@ class NetworthEmailAndCostUITests(unittest.TestCase):
                 ) as send:
                     app.run()
                     next(field for field in app.text_area if field.label == "Recipients").set_value(raw)
-                    next(field for field in app.checkbox if field.label == "Email after each successful scheduled pull").set_value(automatic)
+                    next(field for field in app.checkbox if field.label == "Automatic email delivery").set_value(automatic)
                     next(button for button in app.button if button.label == "SAVE EMAIL SETTINGS").click().run()
                     self.assertFalse(app.exception)
                     self.assertEqual(self.store.state["email_settings"], original)
@@ -1455,7 +1494,7 @@ class NetworthEmailAndCostUITests(unittest.TestCase):
         ) as send:
             app.run()
             next(field for field in app.text_area if field.label == "Recipients").set_value("")
-            next(field for field in app.checkbox if field.label == "Email after each successful scheduled pull").uncheck()
+            next(field for field in app.checkbox if field.label == "Automatic email delivery").uncheck()
             next(button for button in app.button if button.label == "SAVE EMAIL SETTINGS").click().run()
             self.assertEqual(self.store.state["email_settings"], {"recipients": [], "scheduled_enabled": False})
             self.assertTrue(next(button for button in app.button if button.label == "SEND SNAPSHOT").disabled)
@@ -1569,6 +1608,175 @@ class NetworthEmailAndCostUITests(unittest.TestCase):
             self.assertEqual(app.session_state["_networth_email_send_id"], original_id)
             self.assertFalse(any(button.label == "START NEW EMAIL" for button in app.button))
             self.assertTrue(any("already in progress" in message.value for message in app.info))
+
+
+class NetworthCustomEmailScheduleTests(unittest.TestCase):
+    configured = NetworthResilienceTests.configured
+
+    def setUp(self):
+        NetworthResilienceTests.setUp(self)
+        self.store.state["selected_accounts"] = ["a"]
+
+    def save_button(self, app):
+        return next(button for button in app.button if button.label == "SAVE EMAIL SETTINGS")
+
+    def test_once_date_and_minute_save_explicitly_and_restore_after_reopen(self):
+        before = self.store.read_state()
+        with self.configured() as app, patch("src.networth_ui.EmailConfig.from_runtime", return_value=None), patch(
+            "src.networth_ui.sync_networth"
+        ) as sync, patch("src.networth_ui.send_email_snapshot") as send:
+            app.run()
+            app.selectbox(key="networth_email_mode").select("Once").run()
+            self.assertNotIn("email_settings", self.store.state)
+            app.text_area(key="networth_email_recipients").set_value("reader@example.test")
+            app.checkbox(key="networth_email_enabled").check()
+            app.date_input(key="networth_email_start_date").set_value(date(2030, 1, 2))
+            app.time_input(key="networth_email_time").set_value(time(9, 17))
+            self.save_button(app).click().run()
+            self.assertFalse(app.exception)
+            settings = self.store.state["email_settings"]
+            self.assertEqual(settings["recipients"], ["reader@example.test"])
+            self.assertTrue(settings["scheduled_enabled"])
+            self.assertEqual({key: value for key, value in settings["schedule"].items() if key != "active_from"},
+                             {"mode": "once", "start_date": "2030-01-02", "time": "09:17"})
+            self.assertIsNotNone(datetime.fromisoformat(settings["schedule"]["active_from"].replace("Z", "+00:00")).tzinfo)
+            self.assertEqual(app.time_input(key="networth_email_time").value, time(9, 17))
+            self.assertTrue(any("Next email (ET):" in value.value and "09:17 AM EST" in value.value for value in app.caption))
+            self.assertTrue(any("every 10 minutes" in value.value and "GitHub" in value.value for value in app.caption))
+            self.assertEqual(self.store.state["accounts"], before["accounts"])
+            self.assertEqual(self.store.state["preferences"], before["preferences"])
+            sync.assert_not_called()
+            send.assert_not_called()
+        with self.configured() as reopened, patch("src.networth_ui.EmailConfig.from_runtime", return_value=None):
+            reopened.run()
+            self.assertEqual(reopened.selectbox(key="networth_email_mode").value, "Once")
+            self.assertEqual(reopened.date_input(key="networth_email_start_date").value, date(2030, 1, 2))
+            self.assertEqual(reopened.time_input(key="networth_email_time").value, time(9, 17))
+
+    def test_interval_controls_save_days_without_irrelevant_weekdays(self):
+        with self.configured() as app, patch("src.networth_ui.EmailConfig.from_runtime", return_value=None):
+            app.run()
+            app.selectbox(key="networth_email_mode").select("Every N days").run()
+            app.text_area(key="networth_email_recipients").set_value("reader@example.test")
+            app.checkbox(key="networth_email_enabled").check()
+            app.date_input(key="networth_email_start_date").set_value(date(2030, 1, 2))
+            app.time_input(key="networth_email_time").set_value(time(18, 43))
+            app.number_input(key="networth_email_interval").set_value(3)
+            self.save_button(app).click().run()
+            self.assertFalse(app.exception)
+            schedule = self.store.state["email_settings"]["schedule"]
+            self.assertEqual(schedule["interval_days"], 3)
+            self.assertEqual(schedule["time"], "18:43")
+            self.assertNotIn("weekdays", schedule)
+            self.assertFalse(any(field.label == "Days of week" for field in app.multiselect))
+
+    def test_weekday_schedule_rejects_empty_days_then_saves_selected_days(self):
+        original = {"recipients": ["saved@example.test"], "scheduled_enabled": True}
+        self.store.state["email_settings"] = deepcopy(original)
+        with self.configured() as app, patch("src.networth_ui.EmailConfig.from_runtime", return_value=None):
+            app.run()
+            app.selectbox(key="networth_email_mode").select("Selected weekdays").run()
+            app.date_input(key="networth_email_start_date").set_value(date(2030, 1, 2))
+            app.time_input(key="networth_email_time").set_value(time(7, 26))
+            app.multiselect(key="networth_email_weekdays").set_value([])
+            self.save_button(app).click().run()
+            self.assertFalse(app.exception)
+            self.assertEqual(self.store.state["email_settings"], original)
+            self.assertTrue(any("weekday" in value.value for value in app.warning))
+            app.multiselect(key="networth_email_weekdays").set_value(["Thu", "Mon"])
+            self.save_button(app).click().run()
+            self.assertEqual(self.store.state["email_settings"]["schedule"]["weekdays"], [0, 3])
+            self.assertEqual(self.store.state["email_settings"]["schedule"]["time"], "07:26")
+
+    def test_activation_changes_only_for_new_reenabled_or_edited_custom_timing(self):
+        schedule = {"mode": "interval", "start_date": "2030-01-02", "time": "09:17", "interval_days": 3}
+        moments = [datetime(2026, 12, 8, hour, 0, tzinfo=timezone.utc) for hour in (12, 13, 14, 15, 16)]
+        with patch("src.networth_ui.datetime") as clock:
+            clock.now.side_effect = moments
+            networth_ui._save_email_settings(self.store, "first@example.test", False, schedule)
+            activation = self.store.state["email_settings"]["schedule"]["active_from"]
+            self.assertEqual(activation, "2026-12-08T12:00:00Z")
+            networth_ui._save_email_settings(self.store, "second@example.test", False, schedule)
+            self.assertEqual(self.store.state["email_settings"]["schedule"]["active_from"], activation)
+            networth_ui._save_email_settings(self.store, "second@example.test", True, schedule)
+            self.assertEqual(self.store.state["email_settings"]["schedule"]["active_from"], "2026-12-08T14:00:00Z")
+            networth_ui._save_email_settings(self.store, "third@example.test", True, schedule)
+            self.assertEqual(self.store.state["email_settings"]["schedule"]["active_from"], "2026-12-08T14:00:00Z")
+            networth_ui._save_email_settings(self.store, "third@example.test", True, {**schedule, "time": "10:17"})
+            self.assertEqual(self.store.state["email_settings"]["schedule"]["active_from"], "2026-12-08T16:00:00Z")
+
+    def test_legacy_save_merges_current_unknown_settings_and_preserves_delivery_state(self):
+        self.store.state["email_settings"] = {"recipients": ["old@example.test"], "scheduled_enabled": False,
+                                              "future_setting": {"preserved": True}}
+        self.store.state["email_deliveries"] = {"synthetic": {"status": "sent"}}
+        original = self.store.update_state
+
+        def concurrent(callback):
+            self.store.state["email_settings"]["concurrent_setting"] = "kept"
+            self.store.state["preferences"]["a"]["nickname"] = "Concurrent nickname"
+            return original(callback)
+
+        with patch.object(self.store, "update_state", side_effect=concurrent):
+            networth_ui._save_email_settings(self.store, "new@example.test", True, {"mode": "after_pull"})
+        self.assertEqual(self.store.state["email_settings"], {"recipients": ["new@example.test"],
+            "scheduled_enabled": True, "future_setting": {"preserved": True}, "concurrent_setting": "kept"})
+        self.assertEqual(self.store.state["email_deliveries"], {"synthetic": {"status": "sent"}})
+        self.assertEqual(self.store.state["preferences"]["a"]["nickname"], "Concurrent nickname")
+
+    def test_invalid_custom_dates_times_intervals_and_recipients_do_not_write(self):
+        base = {"mode": "once", "start_date": "2030-01-02", "time": "09:17"}
+        invalid = [{**base, "start_date": "2030-02-30"}, {**base, "time": "25:00"},
+                   {**base, "mode": "weekly", "weekdays": []}]
+        invalid += [{**base, "mode": "interval", "interval_days": value} for value in (0, 366, 1.5, True)]
+        before = self.store.read_state()
+        with patch.object(self.store, "update_state", wraps=self.store.update_state) as write:
+            for schedule in invalid:
+                with self.subTest(schedule=schedule), self.assertRaises(NetworthError):
+                    networth_ui._save_email_settings(self.store, "reader@example.test", True, schedule)
+            for recipients in ("", "not-an-address"):
+                with self.subTest(recipients=recipients), self.assertRaises(NetworthError):
+                    networth_ui._save_email_settings(self.store, recipients, True, base)
+            write.assert_not_called()
+        self.assertEqual(self.store.state, before)
+
+    def test_saved_custom_settings_refresh_in_same_session_without_implicit_save(self):
+        self.store.state["email_settings"] = {"recipients": ["saved@example.test"], "scheduled_enabled": True,
+            "schedule": {"mode": "interval", "start_date": "2030-01-02", "time": "09:17", "interval_days": 3,
+                         "active_from": "2026-12-08T12:00:00Z"}}
+        with self.configured() as app, patch("src.networth_ui.EmailConfig.from_runtime", return_value=None), patch.object(
+            self.store, "update_state", wraps=self.store.update_state
+        ) as write:
+            app.run()
+            self.assertEqual(app.number_input(key="networth_email_interval").value, 3)
+            self.store.state["email_settings"] = {"recipients": ["changed@example.test"], "scheduled_enabled": False,
+                "schedule": {"mode": "weekly", "start_date": "2030-02-04", "time": "14:02", "weekdays": [1, 4],
+                             "active_from": "2026-12-08T12:00:00Z"}}
+            app.run()
+            self.assertEqual(app.selectbox(key="networth_email_mode").value, "Selected weekdays")
+            self.assertEqual(app.text_area(key="networth_email_recipients").value, "changed@example.test")
+            self.assertFalse(app.checkbox(key="networth_email_enabled").value)
+            self.assertEqual(app.multiselect(key="networth_email_weekdays").value, ["Tue", "Fri"])
+            self.assertEqual(app.time_input(key="networth_email_time").value, time(14, 2))
+            write.assert_not_called()
+
+    def test_custom_email_with_balance_auto_off_keeps_manual_send_without_plaid_pull(self):
+        self.store.state["schedule_enabled"] = False
+        self.store.state["email_settings"] = {"recipients": ["saved@example.test"], "scheduled_enabled": True,
+            "schedule": {"mode": "once", "start_date": "2030-01-02", "time": "09:17",
+                         "active_from": "2026-12-08T12:00:00Z"}}
+        sender = SimpleNamespace(from_email="sender@example.test")
+        with self.configured() as app, patch("src.networth_ui.EmailConfig.from_runtime", return_value=sender), patch(
+            "src.networth_ui.send_email_snapshot", return_value={"status": "sent", "count": 1}
+        ) as send, patch("src.networth_ui.sync_networth") as sync:
+            app.run()
+            self.assertTrue(any("Next email (ET):" in value.value for value in app.caption))
+            self.assertFalse(next(button for button in app.button if button.label == "SEND SNAPSHOT").disabled)
+            send.assert_not_called()
+            next(button for button in app.button if button.label == "SEND SNAPSHOT").click().run()
+            self.assertFalse(app.exception)
+            self.assertEqual(send.call_args.kwargs["expected_recipients"], ["saved@example.test"])
+            self.assertFalse(self.store.state["schedule_enabled"])
+            sync.assert_not_called()
 
 
 class NetworthScheduleSwitchTests(unittest.TestCase):

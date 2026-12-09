@@ -18,11 +18,11 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 from src.networth import (
-    CLASSES, TIMEZONE, PlaidClient, PlaidConfig, account_rows, balance_sheet,
+    CLASSES, TIMEZONE, SCHEDULE_TIMEZONE, PlaidClient, PlaidConfig, account_rows, balance_sheet,
     sync_networth,
 )
 from src.networth_store import GitHubNetworthStore, NetworthError, StoreConfig
-from src.networth_email import EmailConfig, parse_recipients, send_email_snapshot
+from src.networth_email import EmailConfig, parse_recipients, send_email_snapshot, normalize_email_schedule, next_email_send
 from src.theme import install_native_switch_theme
 
 
@@ -568,7 +568,7 @@ def _classification_editor(store, state: dict, *, cache_key=None) -> None:
     else:
         st.session_state[selection_key] = [key for key in st.session_state[selection_key] if key in options]
     selected = st.multiselect(
-        "Accounts to classify", options, key=selection_key,
+        "Accounts to rename or classify", options, key=selection_key,
         format_func=lambda key: str(display.loc[key, "Institution"]) + " // " + str(display.loc[key, "Account"]),
     )
     st.html('''<style>
@@ -583,20 +583,20 @@ def _classification_editor(store, state: dict, *, cache_key=None) -> None:
         def save_selection(latest):
             latest["selected_accounts"] = list(selected)
         _remember_verified(cache_key, store.update_state(save_selection))
-    if len(selected) == 1:
-        account_id = selected[0]
+    for account_id in selected:
         preference = state.get("preferences", {}).get(account_id, {})
         nickname = preference.get("nickname", "") if isinstance(preference, Mapping) else ""
         with st.form("networth_nickname_form_" + account_id, border=False):
             nickname_col, nickname_save = st.columns([2, 1], vertical_alignment="bottom")
-            value = nickname_col.text_input("Account nickname", value=nickname, max_chars=60,
+            label = "Account nickname" if len(selected) == 1 else "Nickname · " + str(display.loc[account_id, "Account"])
+            value = nickname_col.text_input(label, value=nickname, max_chars=60,
                                              key="networth_nickname_" + account_id,
                                              placeholder=str(display.loc[account_id, "Original account"]))
             if nickname_save.form_submit_button("SAVE NICKNAME", width="stretch"):
                 _save_account_details(store, account_id, value, cache_key=cache_key)
                 st.rerun()
-    else:
-        st.caption("Select one account to edit its nickname.")
+    if not selected:
+        st.caption("Select accounts above to edit their nicknames.")
     class_col, save_col = st.columns([2, 1], vertical_alignment="bottom")
     classification = class_col.selectbox("Classification", list(CLASSES), key="networth_apply_classification")
     if save_col.button("SAVE CLASSIFICATIONS", disabled=not selected, width="stretch"):
@@ -761,6 +761,33 @@ def _pull_cost_controls(store, state: dict) -> None:
         st.caption("Estimate covers Balance calls only. Manual pulls and retries can add requests; Transactions, Investments and Liabilities subscriptions are separate. [Plaid billing](https://plaid.com/docs/account/billing/)")
 
 
+def _save_email_settings(store, raw, scheduled, schedule) -> dict:
+    recipients = parse_recipients(raw)
+    if scheduled and not recipients:
+        raise NetworthError("Add at least one recipient before enabling scheduled emails.")
+    desired = normalize_email_schedule(schedule)
+    desired.pop("active_from", None)
+    activated_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+    def save(latest):
+        previous = latest.get("email_settings") or {}
+        try:
+            old_schedule = normalize_email_schedule(previous.get("schedule"))
+        except NetworthError:
+            old_schedule = {}
+        old_activation = old_schedule.pop("active_from", None)
+        saved_schedule = dict(desired)
+        if desired["mode"] != "after_pull":
+            changed = desired != old_schedule or not old_activation or (scheduled and not previous.get("scheduled_enabled"))
+            saved_schedule["active_from"] = activated_at if changed else old_activation
+        settings = {**previous, "recipients": recipients, "scheduled_enabled": scheduled}
+        if desired["mode"] != "after_pull" or "schedule" in previous:
+            settings["schedule"] = saved_schedule
+        latest["email_settings"] = settings
+
+    return store.update_state(save)
+
+
 def _email_controls(store, state: dict) -> None:
     with st.expander("Email balance sheet"):
         settings = state.get("email_settings") or {}
@@ -774,23 +801,69 @@ def _email_controls(store, state: dict) -> None:
             st.info("Save recipients below. The sender needs to be configured before email delivery is available.")
         else:
             st.caption("Sender: " + config.from_email)
-        with st.form("networth_email_settings_form", border=False):
-            raw = st.text_area("Recipients", value="\n".join(recipients), height=88,
-                               placeholder="One email address per line; commas also work")
-            scheduled = st.checkbox("Email after each successful scheduled pull", value=bool(settings.get("scheduled_enabled")))
-            if st.form_submit_button("SAVE EMAIL SETTINGS"):
-                try:
-                    parsed = parse_recipients(raw)
-                    if scheduled and not parsed:
-                        raise NetworthError("Add at least one recipient before enabling scheduled emails.")
-                    def save(latest):
-                        latest["email_settings"] = {"recipients": parsed, "scheduled_enabled": scheduled}
-                    state = store.update_state(save)
-                    settings = state["email_settings"]
-                    recipients = parsed
-                    st.success("Email settings saved.")
-                except NetworthError as exc:
-                    st.warning(str(exc))
+        try:
+            saved_schedule = normalize_email_schedule(settings.get("schedule"))
+        except NetworthError as exc:
+            saved_schedule = {"mode": "after_pull"}
+            st.warning(str(exc))
+        modes = {"After scheduled balance pull": "after_pull", "Once": "once",
+                 "Every N days": "interval", "Selected weekdays": "weekly"}
+        weekdays = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+        local_now = datetime.now(SCHEDULE_TIMEZONE)
+        default_start = local_now.replace(hour=12, minute=0, second=0, microsecond=0)
+        if default_start <= local_now:
+            default_start += timedelta(days=1)
+        defaults = {
+            "networth_email_recipients": "\n".join(recipients),
+            "networth_email_enabled": bool(settings.get("scheduled_enabled")),
+            "networth_email_mode": next(label for label, mode in modes.items() if mode == saved_schedule["mode"]),
+            "networth_email_start_date": datetime.fromisoformat(saved_schedule["start_date"]).date() if saved_schedule.get("start_date") else default_start.date(),
+            "networth_email_time": datetime.strptime(saved_schedule["time"], "%H:%M").time() if saved_schedule.get("time") else default_start.time().replace(tzinfo=None),
+            "networth_email_interval": saved_schedule.get("interval_days", 1),
+            "networth_email_weekdays": [weekdays[day] for day in saved_schedule.get("weekdays", range(7))],
+        }
+        revision = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
+        changed = st.session_state.get("_networth_email_settings_revision") != revision
+        for key, value in defaults.items():
+            if changed or key not in st.session_state:
+                st.session_state[key] = value
+        st.session_state["_networth_email_settings_revision"] = revision
+        raw = st.text_area("Recipients", key="networth_email_recipients", height=88,
+                           placeholder="One email address per line; commas also work")
+        enable_col, mode_col = st.columns([1, 2], vertical_alignment="bottom")
+        scheduled = enable_col.checkbox("Automatic email delivery", key="networth_email_enabled")
+        mode = modes[mode_col.selectbox("Email delivery", list(modes), key="networth_email_mode")]
+        schedule = {"mode": mode}
+        if mode != "after_pull":
+            date_col, time_col = st.columns(2, vertical_alignment="bottom")
+            start = date_col.date_input("Start date (ET)", key="networth_email_start_date")
+            clock = time_col.time_input("Send time (ET)", key="networth_email_time", step=60)
+            schedule.update(start_date=start.isoformat() if start else "", time=clock.strftime("%H:%M") if clock else "")
+            if mode == "interval":
+                schedule["interval_days"] = st.number_input("Days between emails", min_value=1, max_value=365,
+                                                           step=1, key="networth_email_interval")
+            elif mode == "weekly":
+                days = st.multiselect("Days of week", weekdays, key="networth_email_weekdays")
+                schedule["weekdays"] = [weekdays.index(day) for day in days]
+        if st.button("SAVE EMAIL SETTINGS"):
+            try:
+                _save_email_settings(store, raw, scheduled, schedule)
+                st.session_state["_networth_email_settings_saved"] = True
+                st.rerun()
+            except NetworthError as exc:
+                st.warning(str(exc))
+        if st.session_state.pop("_networth_email_settings_saved", False):
+            st.success("Email settings saved.")
+        if not settings.get("scheduled_enabled"):
+            st.caption("Automatic email delivery is off.")
+        elif saved_schedule["mode"] == "after_pull":
+            st.caption("After-pull emails are paused while automatic balance pulls are off." if state.get("schedule_enabled") is False
+                       else "Email follows a successful scheduled balance pull.")
+        else:
+            upcoming = next_email_send(settings)
+            st.caption("Next email (ET): " + upcoming.astimezone(SCHEDULE_TIMEZONE).strftime("%b %d, %Y %I:%M %p %Z")
+                       if upcoming else "No future email is scheduled for these saved settings.")
+        st.caption("Custom emails use the latest saved balances without a new Plaid pull. Delivery checks run about every 10 minutes; GitHub may delay them.")
         st.caption("Sends the saved balance sheet, with currencies kept separate and stale or incomplete balances labeled. Sending does not request new Plaid balances.")
         if settings.get("scheduled_enabled") and config is None:
             st.warning("Scheduled email delivery needs sender configuration in both Streamlit and GitHub Actions.")
@@ -889,7 +962,7 @@ def _render_networth_content() -> None:
             status_col.caption("Most recent account balance update: " + _timestamp(_latest_account_update(state)) + "; some accounts may be older.")
         _render_statement(account_rows(state), state.get("preferences", {}), key="networth_current")
         _bucket_editor(store, state, cache_key=cache_key)
-        with st.expander("Accounts & connections"):
+        with st.expander("Account nicknames & connections"):
             st.caption("Account settings are saved automatically after verified changes. All linked accounts sync, including excluded accounts.")
             connection_types = {
                 "Bank / credit accounts": ("transactions",),

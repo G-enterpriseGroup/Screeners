@@ -9,7 +9,8 @@ import uuid
 
 import requests
 
-from src.networth_email import EmailConfig, build_email_snapshot, parse_recipients, send_email_snapshot
+from src.networth_email import (EmailConfig, build_email_snapshot, email_schedule_slot,
+                               next_email_send, normalize_email_schedule, parse_recipients, send_email_snapshot)
 from src.networth_store import NetworthError
 
 
@@ -294,6 +295,177 @@ class EmailTests(unittest.TestCase):
         self.store.fail_receipt = False
         self.assertEqual(send_email_snapshot(self.store, config, now=NOW + timedelta(minutes=3), **args)["status"], "unconfirmed")
         self.assertEqual(len([row for row in smtp.calls if row[0] == "send"]), 1)
+
+
+def custom_settings(mode="interval", **fields):
+    schedule = {"mode": mode, "start_date": "2026-12-08", "time": "12:00",
+                "active_from": "2026-12-08T16:00:00Z"}
+    if mode == "interval":
+        schedule["interval_days"] = 1
+    if mode == "weekly":
+        schedule["weekdays"] = [0, 4]
+    schedule.update(fields)
+    return {"recipients": ["one@example.com", "two@example.com"], "scheduled_enabled": True, "schedule": schedule}
+
+
+class EmailScheduleTests(unittest.TestCase):
+    def test_canonical_validation_drafts_and_irrelevant_fields(self):
+        self.assertEqual(normalize_email_schedule(None), {"mode": "after_pull"})
+        self.assertEqual(normalize_email_schedule({"mode": "after_pull", "time": "invalid"}), {"mode": "after_pull"})
+        draft = {"mode": "weekly", "start_date": "2026-12-08", "time": "12:00", "weekdays": [4, 0, 4], "interval_days": 2}
+        self.assertEqual(normalize_email_schedule(draft), {"mode": "weekly", "start_date": "2026-12-08", "time": "12:00", "weekdays": [0, 4]})
+        invalid = [[], {"mode": "hourly"}]
+        for field, value in (("start_date", "2026-02-30"), ("start_date", "20261208"), ("time", "24:00"),
+                             ("time", "1:30"), ("time", "1٢:30"), ("time", "12:3٤"),
+                             ("interval_days", 0), ("interval_days", 366),
+                             ("interval_days", True), ("interval_days", 1.5), ("active_from", "2026-12-08T12:00:00")):
+            invalid.append({**custom_settings()["schedule"], field: value})
+        for weekdays in ([], [7], [True], "Monday"):
+            invalid.append({**custom_settings("weekly")["schedule"], "weekdays": weekdays})
+        for value in invalid:
+            with self.subTest(value=value), self.assertRaises(NetworthError):
+                normalize_email_schedule(value)
+        value = normalize_email_schedule(custom_settings(active_from="2026-12-08T11:00:00-05:00")["schedule"])
+        self.assertEqual(value["active_from"], "2026-12-08T16:00:00Z")
+
+    def test_once_due_next_and_24_hour_recovery_boundary(self):
+        settings = custom_settings("once")
+        self.assertEqual(next_email_send(settings, NOW - timedelta(seconds=1)), NOW)
+        self.assertIsNone(email_schedule_slot(settings, NOW - timedelta(seconds=1)))
+        self.assertEqual(email_schedule_slot(settings, NOW), "2026-12-08T17:00:00Z")
+        self.assertIsNone(next_email_send(settings, NOW))
+        self.assertEqual(email_schedule_slot(settings, NOW + timedelta(hours=24)), "2026-12-08T17:00:00Z")
+        self.assertIsNone(email_schedule_slot(settings, NOW + timedelta(hours=24, seconds=1)))
+
+    def test_interval_uses_calendar_start_date_and_next_future(self):
+        settings = custom_settings(interval_days=3)
+        self.assertEqual(next_email_send(settings, NOW), NOW + timedelta(days=3))
+        self.assertEqual(email_schedule_slot(settings, NOW + timedelta(days=3, minutes=10)), "2026-12-11T17:00:00Z")
+        self.assertIsNone(email_schedule_slot(settings, NOW + timedelta(days=2)))
+        future = custom_settings(start_date="2027-01-01")
+        self.assertIsNone(email_schedule_slot(future, NOW))
+        self.assertEqual(next_email_send(future, NOW), datetime(2027, 1, 1, 17, tzinfo=timezone.utc))
+
+    def test_weekdays_respect_start_date_and_multiple_selections(self):
+        settings = custom_settings("weekly")
+        friday = datetime(2026, 12, 11, 17, tzinfo=timezone.utc)
+        self.assertIsNone(email_schedule_slot(settings, NOW))
+        self.assertEqual(next_email_send(settings, NOW), friday)
+        self.assertEqual(email_schedule_slot(settings, friday + timedelta(minutes=20)), "2026-12-11T17:00:00Z")
+        self.assertEqual(next_email_send(settings, friday), datetime(2026, 12, 14, 17, tzinfo=timezone.utc))
+
+    def test_activation_disallows_retroactive_send_and_disable_is_independent(self):
+        settings = custom_settings("once", active_from="2026-12-08T17:00:01Z")
+        self.assertIsNone(email_schedule_slot(settings, NOW + timedelta(minutes=10)))
+        self.assertIsNone(next_email_send(settings, NOW))
+        settings = custom_settings()
+        settings["schedule"].pop("active_from")
+        self.assertIsNone(email_schedule_slot(settings, NOW))
+        settings["scheduled_enabled"] = False
+        self.assertIsNone(next_email_send(settings, NOW))
+        settings = custom_settings()
+        settings["recipients"] = []
+        self.assertIsNone(email_schedule_slot(settings, NOW))
+        self.assertIsNone(email_schedule_slot({"scheduled_enabled": True}, NOW))
+
+    def test_dst_spring_gap_moves_forward_and_fall_fold_occurs_once(self):
+        spring = custom_settings("once", start_date="2026-03-08", time="02:30", active_from="2026-03-07T00:00:00Z")
+        spring_time = datetime(2026, 3, 8, 7, 30, tzinfo=timezone.utc)
+        self.assertEqual(next_email_send(spring, spring_time - timedelta(hours=1)), spring_time)
+        self.assertIsNone(email_schedule_slot(spring, spring_time - timedelta(seconds=1)))
+        self.assertEqual(email_schedule_slot(spring, spring_time), "2026-03-08T07:30:00Z")
+        fall = custom_settings("once", start_date="2026-11-01", time="01:30", active_from="2026-10-31T00:00:00Z")
+        first = datetime(2026, 11, 1, 5, 30, tzinfo=timezone.utc)
+        self.assertEqual(next_email_send(fall, first - timedelta(seconds=1)), first)
+        self.assertEqual(email_schedule_slot(fall, first), "2026-11-01T05:30:00Z")
+        self.assertEqual(email_schedule_slot(fall, first + timedelta(hours=1)), "2026-11-01T05:30:00Z")
+        self.assertIsNone(next_email_send(fall, first))
+
+    def test_daily_clock_stays_eastern_across_dst(self):
+        settings = custom_settings(start_date="2026-03-07", active_from="2026-03-07T00:00:00Z")
+        saturday = datetime(2026, 3, 7, 17, tzinfo=timezone.utc)
+        self.assertEqual(next_email_send(settings, saturday), datetime(2026, 3, 8, 16, tzinfo=timezone.utc))
+
+    def test_custom_send_uses_current_saved_state_without_archive_or_plaid(self):
+        store, session = Store(), Session()
+        store.state["schedule_enabled"] = False
+        store.state["email_settings"] = custom_settings()
+        store.state["accounts"]["secret-account"]["current"] = 345
+        config = EmailConfig("synthetic-key", "snapshot@example.com")
+        with patch.object(store, "read_day", side_effect=AssertionError("Archive must not be read")), patch(
+            "src.networth.PlaidClient.balances", side_effect=AssertionError("Plaid must not be called")
+        ):
+            result = send_email_snapshot(store, config, email_slot="2026-12-08T17:00:00Z", session=session, now=NOW)
+        self.assertEqual(result["status"], "sent")
+        self.assertIn("Total Assets: 345.00", session.calls[0][1]["json"][0]["text"])
+        result = send_email_snapshot(store, config, email_slot="2026-12-08T17:00:00Z", session=session, now=NOW)
+        self.assertEqual(result["status"], "already_sent")
+        self.assertEqual(len(session.calls), 1)
+
+    def test_custom_initial_and_cas_gates_skip_disabled_edited_empty_and_notdue(self):
+        config = EmailConfig("synthetic-key", "snapshot@example.com")
+        for change in ("disabled", "edited", "semantic_edit", "empty", "notdue"):
+            for concurrent in (False, True):
+                with self.subTest(change=change, concurrent=concurrent):
+                    store, session = Store(), Session()
+                    store.state["email_settings"] = custom_settings()
+
+                    def alter(data):
+                        if change == "disabled":
+                            data["email_settings"]["scheduled_enabled"] = False
+                        elif change == "edited":
+                            data["email_settings"]["schedule"]["interval_days"] = 2
+                            data["email_settings"]["schedule"]["active_from"] = "2026-12-08T17:00:01Z"
+                        elif change == "semantic_edit":
+                            data["email_settings"]["schedule"]["interval_days"] = 2
+                        elif change == "empty":
+                            data["accounts"] = {}
+                        else:
+                            data["email_settings"]["schedule"]["time"] = "13:00"
+                    if concurrent:
+                        store.before_update = alter
+                    else:
+                        alter(store.state)
+                    if change == "semantic_edit" and not concurrent:
+                        continue
+                    result = send_email_snapshot(store, config, email_slot="2026-12-08T17:00:00Z", session=session, now=NOW)
+                    self.assertIn(result["status"], ("disabled", "not_due", "no_accounts"))
+                    self.assertFalse(session.calls)
+                    self.assertFalse(store.state.get("email_deliveries"))
+
+    def test_custom_retry_retains_frozen_snapshot_and_provider_key(self):
+        store, session = Store(), Session()
+        store.state["email_settings"] = custom_settings()
+        config = EmailConfig("synthetic-key", "snapshot@example.com")
+        session.error = requests.Timeout("private provider error")
+        args = dict(email_slot="2026-12-08T17:00:00Z", session=session, now=NOW)
+        with self.assertRaises(NetworthError):
+            send_email_snapshot(store, config, **args)
+        first = deepcopy(session.calls[0])
+        store.state["accounts"]["secret-account"]["current"] = 999999
+        session.error = None
+        self.assertEqual(send_email_snapshot(store, config, **args)["status"], "sent")
+        self.assertEqual(first, session.calls[1])
+
+    def test_custom_gmail_uncertain_is_not_repeated_and_legacy_path_is_exclusive(self):
+        store, smtp = Store(), SMTP()
+        store.state["email_settings"] = custom_settings()
+        config = EmailConfig("", "sender@gmail.com", "synthetic-password")
+        smtp.error = OSError("unknown")
+        args = dict(email_slot="2026-12-08T17:00:00Z", session=smtp)
+        self.assertEqual(send_email_snapshot(store, config, now=NOW, **args)["status"], "unconfirmed")
+        self.assertEqual(send_email_snapshot(store, config, now=NOW + timedelta(minutes=3), **args)["status"], "unconfirmed")
+        self.assertEqual(len([call for call in smtp.calls if call[0] == "send"]), 1)
+        with patch.object(store, "read_day", side_effect=AssertionError("Not an after-pull schedule")):
+            self.assertEqual(send_email_snapshot(store, config, scheduled_slot=SLOT, session=smtp, now=NOW)["status"], "not_due")
+
+    def test_date_limit_has_no_overflow_and_naive_now_is_rejected(self):
+        settings = custom_settings(start_date="9999-12-31", interval_days=365)
+        self.assertEqual(next_email_send(settings, NOW), datetime(9999, 12, 31, 17, tzinfo=timezone.utc))
+        settings["schedule"]["time"] = "23:30"
+        self.assertIsNone(next_email_send(settings, NOW))
+        with self.assertRaises(NetworthError):
+            email_schedule_slot(custom_settings(), datetime(2026, 12, 8, 12))
 
 
 if __name__ == "__main__":
