@@ -1359,5 +1359,217 @@ class NetworthWorkerTests(unittest.TestCase):
             self.assertEqual(worker_main(), 1)
 
 
+class NetworthPullCostTests(unittest.TestCase):
+    def test_full_pull_counts_connections_including_excluded_and_unselected_accounts(self):
+        state = {
+            "items": {"first": {}, "second": {}},
+            "accounts": {str(index): {"item_id": "first" if index < 3 else "second"}
+                         for index in range(5)},
+            "preferences": {str(index): {"classification": "Excluded"} for index in range(5)},
+            "selected_accounts": [], "pricing": {"balance_request_usd": .05},
+        }
+        expected = "Estimated full pull: $0.1000 · 2 requests × $0.0500 · $0.40/day at four pulls"
+        self.assertEqual(networth_ui._pull_cost_summary(state), expected)
+        state["accounts"] = {}
+        self.assertEqual(networth_ui._pull_cost_summary(state), expected)
+
+    def test_unset_invalid_and_nonfinite_rates_are_not_presented_as_free(self):
+        for value in (None, -1, float("nan"), float("inf"), -float("inf"), True, False, "0.05"):
+            with self.subTest(rate=value):
+                state = {"items": {"first": {}, "second": {}}, "pricing": {"balance_request_usd": value}}
+                self.assertEqual(networth_ui._pull_cost_summary(state),
+                                 "2 Balance requests per full pull · rate not configured")
+        self.assertEqual(networth_ui._pull_cost_summary({"items": {"first": {}}}),
+                         "1 Balance requests per full pull · rate not configured")
+
+    def test_explicit_zero_and_fractional_rates_keep_their_precision(self):
+        state = {"items": {"first": {}, "second": {}}, "pricing": {"balance_request_usd": 0}}
+        self.assertEqual(networth_ui._pull_cost_summary(state),
+                         "Estimated full pull: $0.0000 · 2 requests × $0.0000 · $0.00/day at four pulls")
+        state["pricing"]["balance_request_usd"] = .0149
+        self.assertEqual(networth_ui._pull_cost_summary(state),
+                         "Estimated full pull: $0.0298 · 2 requests × $0.0149 · $0.12/day at four pulls")
+
+
+class NetworthEmailAndCostUITests(unittest.TestCase):
+    setUp = NetworthResilienceTests.setUp
+    configured = NetworthResilienceTests.configured
+
+    def test_fractional_rate_saves_without_rounding_or_changing_accounts(self):
+        self.store.state["items"]["second"] = {"label": "Synthetic Other Bank", "access_token": "FAKE_SECOND_TOKEN"}
+        before = deepcopy(self.store.state["accounts"])
+        with self.configured() as app, patch("src.networth_ui.EmailConfig.from_runtime", return_value=None):
+            app.run()
+            rate = next(field for field in app.number_input if field.label == "Balance request rate (USD)")
+            self.assertIsNone(rate.value)
+            rate.set_value(.0149)
+            next(button for button in app.button if button.label == "SAVE RATE").click().run()
+            self.assertFalse(app.exception)
+            self.assertEqual(self.store.state["pricing"]["balance_request_usd"], .0149)
+            self.assertEqual(self.store.state["accounts"], before)
+            self.assertTrue(any("$0.0298" in caption.value and "$0.0149" in caption.value for caption in app.caption))
+
+    def test_recipient_save_validates_normalizes_and_preserves_automatic_flag(self):
+        raw = "First@EXAMPLE.TEST, second@example.test\nfirst@example.test"
+        expected = {"recipients": ["First@example.test", "second@example.test"], "scheduled_enabled": True}
+        with self.configured() as app, patch("src.networth_ui.EmailConfig.from_runtime", return_value=None), patch(
+            "src.networth_ui.send_email_snapshot"
+        ) as send:
+            app.run()
+            next(field for field in app.text_area if field.label == "Recipients").set_value(raw)
+            next(field for field in app.checkbox if field.label == "Email after each successful scheduled pull").check()
+            next(button for button in app.button if button.label == "SAVE EMAIL SETTINGS").click().run()
+            self.assertFalse(app.exception)
+            self.assertEqual(self.store.state["email_settings"], expected)
+            self.assertTrue(next(button for button in app.button if button.label == "SEND SNAPSHOT").disabled)
+            self.assertTrue(any("sender configuration" in warning.value for warning in app.warning))
+            send.assert_not_called()
+        with self.configured() as reopened, patch("src.networth_ui.EmailConfig.from_runtime", return_value=None):
+            reopened.run()
+            self.assertEqual(next(field for field in reopened.text_area if field.label == "Recipients").value,
+                             "First@example.test\nsecond@example.test")
+            self.assertTrue(next(field for field in reopened.checkbox if field.label == "Email after each successful scheduled pull").value)
+
+    def test_invalid_recipient_or_enabled_empty_list_does_not_replace_saved_settings(self):
+        for raw, automatic in (("not-an-address", False), ("", True)):
+            with self.subTest(recipients=raw, automatic=automatic):
+                self.setUp()
+                original = {"recipients": ["saved@example.test"], "scheduled_enabled": False}
+                self.store.state["email_settings"] = deepcopy(original)
+                with self.configured() as app, patch("src.networth_ui.EmailConfig.from_runtime", return_value=None), patch(
+                    "src.networth_ui.send_email_snapshot"
+                ) as send:
+                    app.run()
+                    next(field for field in app.text_area if field.label == "Recipients").set_value(raw)
+                    next(field for field in app.checkbox if field.label == "Email after each successful scheduled pull").set_value(automatic)
+                    next(button for button in app.button if button.label == "SAVE EMAIL SETTINGS").click().run()
+                    self.assertFalse(app.exception)
+                    self.assertEqual(self.store.state["email_settings"], original)
+                    self.assertTrue(app.warning)
+                    send.assert_not_called()
+
+    def test_empty_disabled_recipient_list_can_be_saved_without_sending(self):
+        self.store.state["email_settings"] = {"recipients": ["saved@example.test"], "scheduled_enabled": True}
+        with self.configured() as app, patch("src.networth_ui.EmailConfig.from_runtime", return_value=None), patch(
+            "src.networth_ui.send_email_snapshot"
+        ) as send:
+            app.run()
+            next(field for field in app.text_area if field.label == "Recipients").set_value("")
+            next(field for field in app.checkbox if field.label == "Email after each successful scheduled pull").uncheck()
+            next(button for button in app.button if button.label == "SAVE EMAIL SETTINGS").click().run()
+            self.assertEqual(self.store.state["email_settings"], {"recipients": [], "scheduled_enabled": False})
+            self.assertTrue(next(button for button in app.button if button.label == "SEND SNAPSHOT").disabled)
+            send.assert_not_called()
+
+    def test_manual_send_requires_a_click_and_uses_the_saved_expected_recipients(self):
+        recipients = ["first@example.test", "second@example.test"]
+        self.store.state["email_settings"] = {"recipients": recipients[:], "scheduled_enabled": True}
+        sender = SimpleNamespace(from_email="sender@example.test")
+        with self.configured() as app, patch("src.networth_ui.EmailConfig.from_runtime", return_value=sender), patch(
+            "src.networth_ui.send_email_snapshot", return_value={"status": "sent", "count": 2}
+        ) as send, patch("src.networth_ui.sync_networth") as sync:
+            app.run()
+            app.run()
+            send.assert_not_called()
+            next(field for field in app.text_area if field.label == "Recipients").set_value("unsaved@example.test")
+            next(button for button in app.button if button.label == "SEND SNAPSHOT").click().run()
+            self.assertFalse(app.exception)
+            send.assert_called_once()
+            self.assertIs(send.call_args.args[0], self.store)
+            self.assertIs(send.call_args.args[1], sender)
+            self.assertEqual(send.call_args.kwargs["expected_recipients"], recipients)
+            self.assertRegex(send.call_args.kwargs["manual_id"], r"^[0-9a-f]{32}$")
+            self.assertTrue(any("2 recipient(s)" in message.value for message in app.success))
+            app.run()
+            send.assert_called_once()
+            sync.assert_not_called()
+
+    def test_failed_prepared_delivery_keeps_its_id_until_confirmed_new_email(self):
+        self.store.state["email_settings"] = {"recipients": ["old@example.test"], "scheduled_enabled": False}
+        sender = SimpleNamespace(from_email="sender@example.test")
+        prepared = {}
+
+        def prepare_and_send(store, config, *, manual_id, expected_recipients):
+            if manual_id in prepared:
+                if prepared[manual_id] != expected_recipients:
+                    raise NetworthError("Email recipients changed after this delivery was prepared.")
+            else:
+                prepared[manual_id] = expected_recipients[:]
+                if expected_recipients == ["old@example.test"]:
+                    raise NetworthError("Email provider rejected the prepared delivery.")
+            return {"status": "sent", "count": len(expected_recipients)}
+
+        with self.configured() as app, patch("src.networth_ui.EmailConfig.from_runtime", return_value=sender), patch(
+            "src.networth_ui.send_email_snapshot", side_effect=prepare_and_send
+        ) as send:
+            app.run()
+            self.assertFalse(any(button.label == "START NEW EMAIL" for button in app.button))
+            next(button for button in app.button if button.label == "SEND SNAPSHOT").click().run()
+            original_id = app.session_state["_networth_email_send_id"]
+            self.assertTrue(next(button for button in app.button if button.label == "START NEW EMAIL").disabled)
+            next(field for field in app.text_area if field.label == "Recipients").set_value("new@example.test")
+            next(button for button in app.button if button.label == "SAVE EMAIL SETTINGS").click().run()
+            self.assertEqual(app.session_state["_networth_email_send_id"], original_id)
+            self.assertEqual(send.call_count, 1)
+            next(button for button in app.button if button.label == "SEND SNAPSHOT").click().run()
+            self.assertEqual(send.call_args.kwargs["manual_id"], original_id)
+            self.assertTrue(any("recipients changed" in warning.value for warning in app.warning))
+            next(field for field in app.checkbox if field.label == "I checked delivery status and want to start a new email").check().run()
+            self.assertEqual(app.session_state["_networth_email_send_id"], original_id)
+            self.assertEqual(send.call_count, 2)
+            next(button for button in app.button if button.label == "START NEW EMAIL").click().run()
+            self.assertNotIn("_networth_email_send_id", app.session_state)
+            self.assertNotIn("_networth_email_retry_review", app.session_state)
+            self.assertEqual(send.call_count, 2)
+            next(button for button in app.button if button.label == "SEND SNAPSHOT").click().run()
+            self.assertFalse(app.exception)
+            self.assertNotEqual(send.call_args.kwargs["manual_id"], original_id)
+            self.assertEqual(send.call_args.kwargs["expected_recipients"], ["new@example.test"])
+            self.assertFalse(any(button.label == "START NEW EMAIL" for button in app.button))
+
+    def test_unconfirmed_delivery_does_not_rotate_on_rerun_recipient_or_sender_changes(self):
+        self.store.state["email_settings"] = {"recipients": ["old@example.test"], "scheduled_enabled": False}
+        sender = SimpleNamespace(from_email="sender@example.test")
+        with self.configured() as app, patch("src.networth_ui.EmailConfig.from_runtime", return_value=sender), patch(
+            "src.networth_ui.send_email_snapshot", return_value={"status": "unconfirmed"}
+        ) as send:
+            app.run()
+            next(button for button in app.button if button.label == "SEND SNAPSHOT").click().run()
+            original_id = app.session_state["_networth_email_send_id"]
+            app.run()
+            self.assertEqual(send.call_count, 1)
+            sender.from_email = "changed-sender@example.test"
+            next(field for field in app.text_area if field.label == "Recipients").set_value("changed@example.test")
+            next(button for button in app.button if button.label == "SAVE EMAIL SETTINGS").click().run()
+            self.assertEqual(app.session_state["_networth_email_send_id"], original_id)
+            self.assertEqual(send.call_count, 1)
+            self.assertTrue(next(button for button in app.button if button.label == "START NEW EMAIL").disabled)
+            next(field for field in app.checkbox if field.label == "I checked delivery status and want to start a new email").check().run()
+            self.assertEqual(app.session_state["_networth_email_send_id"], original_id)
+            self.assertEqual(send.call_count, 1)
+            next(button for button in app.button if button.label == "SEND SNAPSHOT").click().run()
+            self.assertEqual(send.call_count, 2)
+            self.assertEqual(send.call_args.kwargs["manual_id"], original_id)
+            self.assertEqual(send.call_args.kwargs["expected_recipients"], ["changed@example.test"])
+            self.assertEqual(app.session_state["_networth_email_send_id"], original_id)
+            self.assertTrue(next(button for button in app.button if button.label == "START NEW EMAIL").disabled)
+
+    def test_known_in_progress_delivery_keeps_same_id_and_does_not_offer_reset(self):
+        self.store.state["email_settings"] = {"recipients": ["saved@example.test"], "scheduled_enabled": False}
+        sender = SimpleNamespace(from_email="sender@example.test")
+        with self.configured() as app, patch("src.networth_ui.EmailConfig.from_runtime", return_value=sender), patch(
+            "src.networth_ui.send_email_snapshot", side_effect=[NetworthError("Temporary failure"), {"status": "in_progress"}]
+        ) as send:
+            app.run()
+            next(button for button in app.button if button.label == "SEND SNAPSHOT").click().run()
+            original_id = app.session_state["_networth_email_send_id"]
+            self.assertTrue(any(button.label == "START NEW EMAIL" for button in app.button))
+            next(button for button in app.button if button.label == "SEND SNAPSHOT").click().run()
+            self.assertEqual(send.call_args.kwargs["manual_id"], original_id)
+            self.assertEqual(app.session_state["_networth_email_send_id"], original_id)
+            self.assertFalse(any(button.label == "START NEW EMAIL" for button in app.button))
+            self.assertTrue(any("already in progress" in message.value for message in app.info))
+
+
 if __name__ == "__main__":
     unittest.main()

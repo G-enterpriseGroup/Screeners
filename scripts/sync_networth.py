@@ -10,6 +10,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.networth import PlaidClient, PlaidConfig, scheduled_slot, sync_networth
+from src.networth_email import EmailConfig, send_email_snapshot
 from src.networth_store import GitHubNetworthStore, NetworthError, StoreConfig
 
 
@@ -36,6 +37,19 @@ def main() -> int:
             print("Networth: capture incomplete. Review connection and balance status in the Networth tab.")
             return 1
         print("Networth: balance capture saved and verified.")
+        email_settings = state.get("email_settings") or {}
+        if slot is not None and email_settings.get("scheduled_enabled") and email_settings.get("recipients"):
+            email_config = EmailConfig.from_runtime({})
+            if email_config is None:
+                raise NetworthError("Balance capture saved; configure Networth email sender Actions secrets first.")
+            try:
+                delivery = send_email_snapshot(store, email_config, scheduled_slot=slot, now=now)
+            except Exception:
+                raise NetworthError(
+                    "Balance capture saved; scheduled email delivery failed. Review email configuration and retry."
+                ) from None
+            if delivery.get("status") in ("unconfirmed", "in_progress"):
+                raise NetworthError("Balance capture saved; scheduled email delivery is unconfirmed. Review email status in Networth.")
         return 0
     except NetworthError as exc:
         print("Networth: " + str(exc), file=sys.stderr)

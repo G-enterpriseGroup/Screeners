@@ -28,6 +28,9 @@ jobs:
       NETWORTH_REPOSITORY: ${{ vars.NETWORTH_REPOSITORY || 'G-enterpriseGroup/Portfolio' }}
       NETWORTH_BRANCH: ${{ vars.NETWORTH_BRANCH || 'networth-data' }}
       NETWORTH_LEDGER_ID: ${{ vars.NETWORTH_LEDGER_ID || 'raj-terminal' }}
+      NETWORTH_EMAIL_API_KEY: ${{ secrets.NETWORTH_EMAIL_API_KEY }}
+      NETWORTH_EMAIL_FROM: ${{ secrets.NETWORTH_EMAIL_FROM }}
+      NETWORTH_EMAIL_SMTP_PASSWORD: ${{ secrets.NETWORTH_EMAIL_SMTP_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
