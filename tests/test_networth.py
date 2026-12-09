@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 import requests
 
 from src.networth import (
-    CLASSES, TIMEZONE, PlaidClient, PlaidConfig, NetworthError, account_rows,
+    CLASSES, TIMEZONE, SCHEDULE_TIMEZONE, PlaidClient, PlaidConfig, NetworthError, account_rows,
     balance_sheet, default_classification, normalize_accounts, scheduled_slot,
     sync_networth,
 )
@@ -396,7 +396,7 @@ class SyncTests(unittest.TestCase):
                 client = Client({"SENSITIVE_BANK_TOKEN": {"accounts": [account()]}})
                 slots = []
                 for minute in (0, 10, 20):
-                    stamp = datetime(2026, month, 15, 9, minute, tzinfo=TIMEZONE)
+                    stamp = datetime(2026, month, 15, 12, minute, tzinfo=SCHEDULE_TIMEZONE)
                     slots.append(scheduled_slot(stamp))
                     sync_networth(store, client, stamp, slots[-1])
                 self.assertEqual(len(set(slots)), 1)
@@ -646,10 +646,94 @@ class SyncTests(unittest.TestCase):
     def test_backdated_or_future_schedule_slots_are_rejected(self):
         store = linked_store()
         client = Client({"SENSITIVE_BANK_TOKEN": {"accounts": [account()]}})
-        for slot in ("2026-11-02T09:00:00-05:00", "2026-11-03T17:00:00-05:00", "invalid"):
+        for slot in ("2026-11-02T12:00:00-05:00", "2026-11-03T09:00:00-05:00",
+                     "2026-11-03T17:00:00-05:00", "2026-11-03T22:00:00-05:00",
+                     "2026-11-03T12:01:00-05:00", "invalid"):
             with self.subTest(slot=slot), self.assertRaisesRegex(NetworthError, "SCHEDULE_SLOT_INVALID"):
                 sync_networth(store, client, NOW, slot)
         self.assertEqual(client.calls, [])
+
+    def test_noon_slot_cannot_run_before_or_after_the_noon_window_even_if_completed(self):
+        store = linked_store()
+        client = Client({"SENSITIVE_BANK_TOKEN": {"accounts": [account()]}})
+        slot = scheduled_slot(NOW)
+        for stamp in (NOW - timedelta(seconds=1), NOW + timedelta(hours=1)):
+            for completed in (False, True):
+                store.state["completed_slots"] = {slot: "saved"} if completed else {}
+                with self.subTest(stamp=stamp, completed=completed), self.assertRaisesRegex(NetworthError, "SCHEDULE_SLOT_INVALID"):
+                    sync_networth(store, client, stamp, slot)
+        self.assertEqual(client.calls, [])
+
+    def test_schedule_off_skips_state_writes_and_paid_reads_but_manual_still_works(self):
+        store = linked_store()
+        store.state["schedule_enabled"] = False
+        before = store.read_state()
+        client = Client({"SENSITIVE_BANK_TOKEN": {"accounts": [account()]}})
+        self.assertEqual(sync_networth(store, client, NOW, scheduled_slot(NOW)), before)
+        self.assertEqual(client.calls, [])
+        self.assertEqual(store.events, [])
+        result = sync_networth(store, client, NOW)
+        self.assertEqual(client.calls, ["SENSITIVE_BANK_TOKEN"])
+        self.assertIs(result["schedule_enabled"], False)
+        self.assertEqual(result["accounts"]["cash"]["current"], 100)
+
+    def test_schedule_off_during_claim_cas_never_acquires_lease_or_reads_balances(self):
+        store = linked_store()
+        client = Client({"SENSITIVE_BANK_TOKEN": {"accounts": [account()]}})
+        original = store.update_state
+
+        def disable(callback):
+            if callback.__name__ == "claim":
+                callback(deepcopy(store.state))
+                store.state["schedule_enabled"] = False
+            return original(callback)
+
+        with patch.object(store, "update_state", side_effect=disable):
+            result = sync_networth(store, client, NOW, scheduled_slot(NOW))
+        self.assertIs(result["schedule_enabled"], False)
+        self.assertNotIn("sync_lease", result)
+        self.assertEqual(client.calls, [])
+        self.assertFalse(store.days)
+
+    def test_schedule_off_after_claim_stops_before_first_paid_read_and_releases_lease(self):
+        store = linked_store()
+        client = Client({"SENSITIVE_BANK_TOKEN": {"accounts": [account()]}})
+        original = store.read_state
+
+        def disable():
+            if store.state.get("sync_lease"):
+                store.state["schedule_enabled"] = False
+            return original()
+
+        with patch.object(store, "read_state", side_effect=disable):
+            result = sync_networth(store, client, NOW, scheduled_slot(NOW))
+        self.assertIs(result["schedule_enabled"], False)
+        self.assertNotIn("sync_lease", result)
+        self.assertEqual(client.calls, [])
+        self.assertFalse(store.days)
+
+    def test_schedule_off_during_paid_read_stops_remaining_items_without_changing_saved_data(self):
+        store = linked_store()
+        store.state["items"]["second"] = {"access_token": "SECOND"}
+        store.state["preferences"]["cash"] = {"nickname": "Saved cash", "classification": "Equity"}
+        store.state["accounts"]["cash"] = normalize_accounts({"accounts": [account(value=45)]}, "bank", NOW)[0]
+        before = store.read_state()
+        client = Client({"SENSITIVE_BANK_TOKEN": {"accounts": [account()]}, "SECOND": {"accounts": [account("second")]}})
+        original = client.balances
+
+        def disable(token, now=None):
+            store.state["schedule_enabled"] = False
+            return original(token, now)
+
+        client.balances = disable
+        result = sync_networth(store, client, NOW, scheduled_slot(NOW))
+        self.assertEqual(client.calls, ["SENSITIVE_BANK_TOKEN"])
+        self.assertIs(result["schedule_enabled"], False)
+        self.assertEqual(result["accounts"], before["accounts"])
+        self.assertEqual(result["preferences"], before["preferences"])
+        self.assertEqual(result["items"], before["items"])
+        self.assertNotIn("sync_lease", result)
+        self.assertFalse(store.days)
 
     def test_failed_capture_does_not_advance_state_or_slot(self):
         store = linked_store()
@@ -667,24 +751,26 @@ class SyncTests(unittest.TestCase):
 
 
 class ScheduleTests(unittest.TestCase):
-    def test_latest_same_day_slot_and_before_open(self):
-        for hour, minute, expected in ((8, 59, None), (9, 0, 9), (11, 59, 9),
-                (12, 0, 12), (17, 0, 17), (21, 59, 17), (22, 0, 22), (23, 59, 22)):
-            value = datetime(2026, 11, 3, hour, minute, tzinfo=TIMEZONE)
+    def test_only_noon_hour_has_a_same_day_slot(self):
+        for hour, minute, expected in ((8, 59, None), (9, 0, None), (11, 59, None),
+                (12, 0, 12), (12, 59, 12), (13, 0, None), (17, 0, None), (22, 0, None), (23, 59, None)):
+            value = datetime(2026, 11, 3, hour, minute, tzinfo=SCHEDULE_TIMEZONE)
             slot = scheduled_slot(value)
             self.assertEqual(datetime.fromisoformat(slot).hour if slot else None, expected)
             if slot:
                 self.assertTrue(slot.startswith("2026-11-03T"))
 
     def test_daylight_saving_time_keeps_requested_local_hours(self):
-        winter = scheduled_slot(datetime(2026, 1, 15, 14, 0, tzinfo=timezone.utc))
-        summer = scheduled_slot(datetime(2026, 7, 15, 13, 0, tzinfo=timezone.utc))
-        spring = scheduled_slot(datetime(2026, 3, 8, 13, 0, tzinfo=timezone.utc))
-        fall = scheduled_slot(datetime(2026, 11, 1, 14, 0, tzinfo=timezone.utc))
-        self.assertTrue(winter.endswith("09:00:00-05:00"))
-        self.assertTrue(summer.endswith("09:00:00-04:00"))
-        self.assertTrue(spring.endswith("09:00:00-04:00"))
-        self.assertTrue(fall.endswith("09:00:00-05:00"))
+        winter = scheduled_slot(datetime(2026, 1, 15, 17, 0, tzinfo=timezone.utc))
+        summer = scheduled_slot(datetime(2026, 7, 15, 16, 0, tzinfo=timezone.utc))
+        spring = scheduled_slot(datetime(2026, 3, 8, 16, 0, tzinfo=timezone.utc))
+        fall = scheduled_slot(datetime(2026, 11, 1, 17, 0, tzinfo=timezone.utc))
+        self.assertTrue(winter.endswith("12:00:00-05:00"))
+        self.assertTrue(summer.endswith("12:00:00-04:00"))
+        self.assertTrue(spring.endswith("12:00:00-04:00"))
+        self.assertTrue(fall.endswith("12:00:00-05:00"))
+        self.assertEqual(SCHEDULE_TIMEZONE.key, "America/New_York")
+        self.assertEqual(TIMEZONE.key, "America/Indiana/Indianapolis")
 
     def test_naive_time_is_rejected_instead_of_assuming_server_timezone(self):
         with self.assertRaisesRegex(NetworthError, "TIMEZONE_REQUIRED"):
