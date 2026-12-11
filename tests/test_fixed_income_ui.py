@@ -41,6 +41,21 @@ class Client:
 
 
 class SnapshotTest(unittest.TestCase):
+    def test_source_export_contains_only_selected_financial_sources(self):
+        import json
+        snapshot = {"portfolio": [{"quantity": 10000}], "balance": {"Computed": {"cashBalance": 12}},
+                    "history": {"rows": [{"transactionId": "fixture"}], "covered_from": date(2025, 1, 1),
+                                "covered_through": date(2026, 12, 10), "synced_at": 123},
+                    "portfolio_at": 124, "balance_at": 125, "token": "MUST-NOT-EXPORT",
+                    "unrelated_account": {"amount": 999}}
+        text = ui._source_export(snapshot, "Example account")
+        result = json.loads(text)
+        self.assertEqual(result["positions"], snapshot["portfolio"])
+        self.assertEqual(result["balance"], snapshot["balance"])
+        self.assertEqual(result["transactions"], snapshot["history"]["rows"])
+        self.assertNotIn("MUST-NOT-EXPORT", text)
+        self.assertNotIn("unrelated_account", text)
+
     def setUp(self):
         self.state = {}
         self.client = Client()
@@ -162,6 +177,14 @@ render_fixed_income(st.session_state['_fixture_client'], vault_key='fixture')
             self.assertEqual(app.selectbox[0].value, "parminder")
             self.assertIn("Parminder", app.text_area[0].value)
             self.assertIn("4.35", app.text_area[0].value)
+            previews = [element.value for element in app.get("html") if 'class="fi-client-message"' in element.value]
+            self.assertEqual(len(previews), 1)
+            self.assertIn("Parminder", previews[0])
+            app.number_input[0].set_value(20000)
+            next(button for button in app.button if button.label == "UPDATE SUMMARY").click().run()
+            self.assertFalse(app.exception, [e.message for e in app.exception])
+            self.assertIn("$20,000.00", app.text_area[0].value)
+            self.assertFalse(app.get("data_editor"))
             app.selectbox[0].set_value("raj").run()
             self.assertFalse(app.exception)
             self.assertIn("Raj Singh", app.text_area[0].value)

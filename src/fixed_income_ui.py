@@ -5,6 +5,7 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import date, datetime, timedelta
 import hashlib
+from html import escape
 import json
 import time
 from typing import Any, Callable
@@ -20,10 +21,37 @@ from src.fixed_income import (
 
 _ET = ZoneInfo("America/New_York")
 
+_FIXED_INCOME_CSS = """
+<style>
+.st-key-fixed_income_root [data-testid="stWidgetLabel"] p,
+.st-key-fixed_income_root [data-testid="stCaptionContainer"] p,
+.st-key-fixed_income_root [data-testid="stExpander"] summary p {color:#f5f5f5!important;-webkit-text-fill-color:#f5f5f5!important}
+.st-key-fixed_income_root textarea,.st-key-fixed_income_root input {
+color:#ffffff!important;-webkit-text-fill-color:#ffffff!important;caret-color:#ffffff!important}
+.st-key-fixed_income_root [data-testid="stDateInput"] [data-type],
+.st-key-fixed_income_root [data-testid="stDateInput"] button,
+.st-key-fixed_income_root [data-testid="stNumberInput"] button {
+color:#ffffff!important;-webkit-text-fill-color:#ffffff!important;caret-color:#ffffff!important}
+body:has(.st-key-fixed_income_root) [data-testid="stDateInputCalendar"] button,
+body:has(.st-key-fixed_income_root) [data-testid="stDateInputCalendar"] th {
+color:#ffffff!important;-webkit-text-fill-color:#ffffff!important}
+.st-key-fixed_income_root .fi-client-message {
+box-sizing:border-box;width:100%;max-width:820px;margin:0;padding:22px 24px;
+border-radius:22px 22px 5px 22px!important;background:#075adb;color:#ffffff!important;
+-webkit-text-fill-color:#ffffff!important;font:650 17px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;
+white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}
+</style>
+"""
+
+
+def _message_html(text: str) -> str:
+    return '<div class="fi-client-message" role="region" aria-label="Client message preview">' + escape(text) + '</div>'
+
+
 _copy_text = st.components.v2.component(
     "fixed_income_copy_text",
-    html='<button type="button" class="fi-copy" aria-label="Copy Fixed Income summary">COPY TEXT</button>',
-    css=""".fi-copy{width:100%;height:38px;border:1px solid #fb8b1e;background:#fb8b1e;color:#000;
+    html='<button type="button" class="fi-copy" aria-label="Copy Fixed Income summary">COPY CLIENT MESSAGE</button>',
+    css=""".fi-copy{width:100%;height:38px;border:1px solid #ffffff;background:#075adb;color:#ffffff;
     font:900 13px/1 "Courier New",monospace;cursor:pointer}.fi-copy:focus-visible{outline:2px solid white}
     .fi-copy:disabled{opacity:.45;cursor:not-allowed}""",
     js="""export default function(component) {
@@ -202,11 +230,28 @@ def _reviewed_terms(defaults: list[dict], saved: dict, fingerprints: dict, today
     return terms, list(dict.fromkeys(warnings))
 
 
+def _source_export(snapshot: dict, label: str) -> str:
+    """Export only this selected account's financial sources, never session state."""
+    history = snapshot["history"]
+    return json.dumps({
+        "account": label,
+        "positions": snapshot["portfolio"], "balance": snapshot["balance"],
+        "transactions": history["rows"],
+        "covered_from": history["covered_from"], "covered_through": history["covered_through"],
+        "coverage_ranges": history.get("coverage_ranges"), "history_synced_at": history["synced_at"],
+        "portfolio_loaded_at": snapshot["portfolio_at"], "balance_loaded_at": snapshot["balance_at"],
+        "portfolio_stale": snapshot.get("portfolio_stale", False),
+        "balance_stale": snapshot.get("balance_stale", False),
+        "history_error": snapshot.get("history_error", False),
+    }, indent=2, default=str)
+
+
 def render_fixed_income(
     client: Any, *, vault_key: str,
     refresh_accounts: Callable[[Any], list[dict[str, Any]]] | None = None,
     touch_session: Callable[[], Any] | None = None,
 ) -> None:
+    st.html(_FIXED_INCOME_CSS)
     with st.container(key="fixed_income_root", gap="small"):
         accounts = [a for a in st.session_state.get("etrade_accounts", [])
                     if isinstance(a, dict) and a.get("accountIdKey")]
@@ -257,38 +302,47 @@ def render_fixed_income(
         terms, review_warnings = _reviewed_terms(defaults, st.session_state.get(terms_key, {}), fingerprints, today)
         for warning in review_warnings:
             st.warning(warning)
+        message_area = st.container()
         if terms:
             with st.expander("REVIEW CD / BOND DETAILS", expanded=False):
                 st.caption("Fill missing face principal, coupon or maturity from the CD confirmation. Optional remaining interest overrides the estimate. Changes stay in this browser session.")
-                frame = pd.DataFrame(terms)[["id", "issuer", "kind", "principal", "coupon", "maturity", "remaining_interest"]]
-                for column in ("principal", "coupon", "remaining_interest"):
-                    frame[column] = pd.to_numeric(frame[column], errors="coerce").astype(float)
-                frame["maturity"] = pd.to_datetime(frame["maturity"]).dt.date
+                by_id = {row["id"]: row for row in defaults}
+                by_term = {row["id"]: row for row in terms}
+                selected_id = st.selectbox(
+                    "CD / BOND TO REVIEW", list(by_term),
+                    format_func=lambda value: f"{by_term[value]['issuer']} // {value}",
+                    key="fixed_income_review_security_" + _scope(vault_key, chosen),
+                )
+                selected = by_term[selected_id]
+                signature = hashlib.sha256(json.dumps(selected, sort_keys=True, default=str).encode()).hexdigest()[:12]
+                input_scope = _scope(vault_key, chosen + selected_id) + signature
                 with st.form("fixed_income_terms_form_" + _scope(vault_key, chosen)):
-                    edited = st.data_editor(
-                        frame, hide_index=True, width="stretch", disabled=["id", "kind"],
-                        column_config={
-                            "id": st.column_config.TextColumn("CUSIP / Security"),
-                            "issuer": st.column_config.TextColumn("Issuer", required=True),
-                            "kind": st.column_config.TextColumn("Type"),
-                            "principal": st.column_config.NumberColumn("Face principal ($)", min_value=0, format="%.2f"),
-                            "coupon": st.column_config.NumberColumn("Coupon (%)", min_value=0, max_value=100, format="%.3f"),
-                            "maturity": st.column_config.DateColumn("Maturity", format="MM/DD/YYYY"),
-                            "remaining_interest": st.column_config.NumberColumn("Remaining interest estimate ($)", min_value=0, format="%.2f"),
-                        }, key="fixed_income_terms_editor_" + _scope(vault_key, chosen),
-                    )
+                    issuer = st.text_input("ISSUER", value=selected["issuer"], key="fi_issuer_" + input_scope)
+                    fund = selected["kind"] in {"Treasury fund", "Bond fund"}
+                    left, right = st.columns(2)
+                    with left:
+                        principal = st.number_input("FACE PRINCIPAL ($)", value=selected["principal"], min_value=0.0,
+                                                    format="%.2f", disabled=fund, key="fi_principal_" + input_scope)
+                        maturity = st.date_input("MATURITY", value=selected["maturity"], disabled=fund,
+                                                 key="fi_maturity_" + input_scope)
+                    with right:
+                        coupon = st.number_input("COUPON (%)", value=selected["coupon"], min_value=0.0, max_value=100.0,
+                                                 format="%.3f", disabled=fund, key="fi_coupon_" + input_scope)
+                        remaining = st.number_input("REMAINING INTEREST ESTIMATE ($)", value=selected["remaining_interest"],
+                                                    min_value=0.0, format="%.2f", disabled=fund,
+                                                    key="fi_remaining_" + input_scope)
                     apply = st.form_submit_button("UPDATE SUMMARY")
                 if apply:
-                    terms = [{key: None if pd.isna(value) else value for key, value in row.items()}
-                             for row in edited.to_dict("records")]
-                    by_id = {row["id"]: row for row in defaults}
-                    st.session_state[terms_key] = {
-                        row["id"]: {
-                            "values": {name: value for name, value in row.items()
-                                       if name not in {"id", "kind"} and value != by_id[row["id"]].get(name)},
-                            "position": fingerprints.get(row["id"]), "estimate_date": today.isoformat(),
-                        } for row in terms
+                    edited = {**selected, "issuer": issuer, "principal": principal, "coupon": coupon,
+                              "maturity": maturity, "remaining_interest": remaining}
+                    terms = [edited if row["id"] == selected_id else row for row in terms]
+                    saved = dict(st.session_state.get(terms_key, {}))
+                    saved[selected_id] = {
+                        "values": {name: value for name, value in edited.items()
+                                   if name not in {"id", "kind"} and value != by_id[selected_id].get(name)},
+                        "position": fingerprints.get(selected_id), "estimate_date": today.isoformat(),
                     }
+                    st.session_state[terms_key] = saved
         report = build_report(rows, portfolio, snapshot["balance"], terms, as_of=today,
                               covered_from=history["covered_from"], covered_through=history["covered_through"])
         text = format_summary(report, account_label(by_key[chosen]))
@@ -302,18 +356,29 @@ def render_fixed_income(
         if stale or errors or snapshot.get("history_error"):
             text = "PRIOR / INCOMPLETE SNAPSHOT — review data limitations before sharing.\n" + "\n".join(errors) + "\n\n" + text
         text += "\n\nData: " + provenance
-        st.caption(provenance)
-        st.caption("CLIENT TEXT // Ready to copy, paste and send.")
-        visible_text = st.text_area(
-            "CLIENT SUMMARY", text, height=340,
-            key="fixed_income_text_" + _scope(vault_key, chosen) + hashlib.sha256(text.encode()).hexdigest()[:12],
-        )
-        copy_col, download_col = st.columns(2)
-        with copy_col:
-            _copy_text(data=visible_text, key="fixed_income_copy_button_" + _scope(vault_key, chosen))
-        with download_col:
-            st.download_button("DOWNLOAD CLIENT TEXT", visible_text, file_name="fixed-income-summary.txt", mime="text/plain",
-                               key="fixed_income_download", width="stretch")
+        with st.expander("EDIT / SELECT CLIENT MESSAGE", expanded=False):
+            visible_text = st.text_area(
+                "CLIENT SUMMARY", text, height=340,
+                key="fixed_income_text_" + _scope(vault_key, chosen) + hashlib.sha256(text.encode()).hexdigest()[:12],
+            )
+        with message_area:
+            copy_col, download_col = st.columns(2)
+            with copy_col:
+                _copy_text(data=visible_text, key="fixed_income_copy_button_" + _scope(vault_key, chosen))
+            with download_col:
+                st.download_button("DOWNLOAD CLIENT TEXT", visible_text, file_name="fixed-income-summary.txt", mime="text/plain",
+                                   key="fixed_income_download", width="stretch")
+            st.html(_message_html(visible_text))
         with st.expander("FIXED INCOME HOLDINGS + INTEREST REVIEW"):
-            st.dataframe(pd.DataFrame(report["instruments"]), hide_index=True, width="stretch")
+            st.caption(provenance)
+            frame = pd.DataFrame(report["instruments"])
+            if not frame.empty:
+                frame = frame[["issuer", "kind", "status", "principal", "market_value", "paid_interest", "gain_loss"]]
+            st.dataframe(frame.style.set_properties(**{"color": "#ffffff", "background-color": "#0a0a0a"}),
+                         hide_index=True, width="stretch")
             st.caption(f"{len(rows):,} source transactions loaded. Stocks, equity funds and options are excluded from fixed-income results. Account deposits and cash are labeled separately.")
+            st.download_button(
+                "DOWNLOAD SOURCE DATA", _source_export(snapshot, account_label(by_key[chosen])),
+                file_name="fixed-income-source-data.json", mime="application/json", key="fixed_income_source_download",
+                help="Account-specific broker positions, balance and loaded transaction history for reconciliation.",
+            )
