@@ -102,6 +102,7 @@ from src.holdings_snapshot_mode import build_manual_holdings_renderer
 from src.lock_screen_v2 import render_seamless_lock_screen
 from src.option_book_ui import render_option_book
 from src.performance_ui import render_performance
+from src.fixed_income_ui import render_fixed_income
 from src.networth_ui import render_networth
 from src.acquisition_ui import render_acquisition, maybe_auto_sync_acquisition_accounts
 from src.protective_puts_ui import render_protective_puts
@@ -574,6 +575,10 @@ _TERMINAL_PAGE_HEADERS = {
         "E*TRADE ACQUISITION",
         "OPEN SHARE LOTS // FIRST IN FIRST OUT // CACHED BROKER TRANSACTIONS // PINE SCRIPT EXPORT",
     ),
+    "FIXED INCOME": (
+        "FIXED INCOME",
+        "CD + BOND PORTFOLIO // DEPOSITS + INTEREST + MATURITIES // COPY CLIENT SUMMARY",
+    ),
     "RISK SIZING": (
         "E*TRADE RISK SIZING",
         "CROWN MACRO RISK ENGINE // E*TRADE HOLDINGS + QUOTES // PORTFOLIO SLEEVE CONTROL // STOP-BASED POSITION SIZING // RAJ CLASSIFICATION RULE",
@@ -787,6 +792,14 @@ with _terminal_tab_layout(_trade_access_code_hash()) as (tab_order, active_tab):
 
     elif active_tab == "ACQUISITION":
         render_acquisition(
+            _etrade_client(),
+            vault_key=_trade_access_code_hash(),
+            refresh_accounts=_refresh_accounts,
+            touch_session=_touch_etrade_session,
+        )
+
+    elif active_tab == "FIXED INCOME":
+        render_fixed_income(
             _etrade_client(),
             vault_key=_trade_access_code_hash(),
             refresh_accounts=_refresh_accounts,

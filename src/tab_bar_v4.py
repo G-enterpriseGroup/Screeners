@@ -47,6 +47,7 @@ DEFAULT_TAB_ORDER = [
     "HOLDINGS",
     "NETWORTH",
     "ACQUISITION",
+    "FIXED INCOME",
     "RISK SIZING",
     "VERTICAL OPTIONS",
     "VERTI PHONE",
@@ -174,6 +175,8 @@ def _clean_order(order: Iterable[str] | None) -> list[str]:
         out.insert(sum(item in before_performance for item in out), "ACQUISITION")
     if "NETWORTH" not in out and "HOLDINGS" in out:
         out.insert(out.index("HOLDINGS") + 1, "NETWORTH")
+    if "FIXED INCOME" not in out and "ACQUISITION" in out:
+        out.insert(out.index("ACQUISITION") + 1, "FIXED INCOME")
     if "VERTI PHONE" not in out and "VERTICAL OPTIONS" in out:
         out.insert(out.index("VERTICAL OPTIONS") + 1, "VERTI PHONE")
     if "R.I.C." not in out and "VERTICAL OPTIONS" in out:
