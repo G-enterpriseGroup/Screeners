@@ -620,7 +620,7 @@ class FixedIncomeTests(unittest.TestCase):
         text = format_summary(result, "Synthetic Client")
         self.assertIn("💰 ESTIMATED PORTFOLIO\nAFTER DEC 10, 2027 MATURITY\n~$1,073.00", text)
         self.assertIn("Upcoming CD Interest: ~$36.00 estimated unpaid at next maturity", text)
-        self.assertIn("TOTAL CD INTEREST (ESTIMATED): ~$76.00\n________________________\n($40.00 + ~$36.00)", text)
+        self.assertIn("TOTAL CD INTEREST (ESTIMATED): ~$76.00\n($40.00 + ~$36.00)", text)
 
     def test_next_maturity_uses_full_settled_period_and_deducts_current_cd_paid_interest_once(self):
         rows, positions = reconciled_book()
@@ -706,20 +706,21 @@ class FixedIncomeTests(unittest.TestCase):
         self.assertEqual(result["next_maturity_value"], 1077.25)
         text = format_summary(result, "Synthetic Client")
         self.assertNotIn("🟩", text)
+        self.assertNotIn("________________________", text)
         self.assertNotIn("−", text)
         for equation in (
             "CD Interest Paid: $49.00 ✅\n($40.00 + $9.00)",
             "Fund Income Paid: $4.00 ✅\n($2.50 + $1.50)",
-            "TOTAL INCOME PAID: $53.25 ✅\n________________________\n($49.00 + $4.00 + $0.25)",
-            "TOTAL GAIN/LOSS: -$8.00\n________________________\n(-$2.00 - $6.00)",
-            "TOTAL CD INTEREST (ESTIMATED): ~$76.00\n________________________\n($49.00 + ~$27.00)",
+            "TOTAL INCOME PAID: $53.25 ✅\n($49.00 + $4.00 + $0.25)",
+            "TOTAL GAIN/LOSS: -$8.00\n(-$2.00 - $6.00)",
+            "TOTAL CD INTEREST (ESTIMATED): ~$76.00\n($49.00 + ~$27.00)",
             "At next maturity:\n($900.00 + ~$27.00 + $99.00 + $51.25)",
         ):
             self.assertIn(equation, text)
         for line in text.splitlines():
             if "Upcoming CD Interest" in line or "TOTAL CD INTEREST (ESTIMATED)" in line or "estimated unpaid interest at maturity" in line or line.startswith("~$"):
                 self.assertNotIn("✅", line)
-        self.assertTrue(text.endswith("💰 ESTIMATED PORTFOLIO\nAFTER DEC 10, 2027 MATURITY\n~$1,077.25\n________________________"))
+        self.assertTrue(text.endswith("💰 ESTIMATED PORTFOLIO\nAFTER DEC 10, 2027 MATURITY\n~$1,077.25"))
         for footer in ("As of", "History:", "ACT/365", "actual payment may differ", "Final CD payment", "Amounts assume", "earlier deposits"):
             self.assertNotIn(footer, text)
 
@@ -739,7 +740,7 @@ class FixedIncomeTests(unittest.TestCase):
         self.assertEqual(result["realized_gain_loss"], 3)
         self.assertEqual(result["total_gain_loss"], -3)
         text = format_summary(result, "Synthetic Client")
-        self.assertIn("TOTAL GAIN/LOSS: -$3.00\n________________________\n($3.00 - $6.00)", text)
+        self.assertIn("TOTAL GAIN/LOSS: -$3.00\n($3.00 - $6.00)", text)
         self.assertNotIn("+ -$", text)
         self.assertNotIn("TOTAL GAIN/LOSS: -$3.00 ✅", text)
         rows[5]["amount"] = 98.76
@@ -753,13 +754,13 @@ class FixedIncomeTests(unittest.TestCase):
         lines = text.splitlines()
         for label in ("CD Interest Paid: Unavailable", "TOTAL INCOME PAID: Unavailable", "TOTAL GAIN/LOSS: Unavailable", "TOTAL CD INTEREST (ESTIMATED): Unavailable"):
             index = lines.index(label)
-            following = next((line for line in lines[index + 1:] if line and line != "________________________"), "")
+            following = next((line for line in lines[index + 1:] if line), "")
             self.assertFalse(following.startswith("("))
             self.assertNotIn("✅", lines[index])
         for line in lines:
             if "Unavailable" in line or "$0.00" in line:
                 self.assertNotIn("✅", line)
-        self.assertTrue(text.endswith("💰 ESTIMATED PORTFOLIO\nAFTER DEC 10, 2027 MATURITY\nUnavailable\n________________________"))
+        self.assertTrue(text.endswith("💰 ESTIMATED PORTFOLIO\nAFTER DEC 10, 2027 MATURITY\nUnavailable"))
         self.assertNotIn("At next maturity:", text)
 
 

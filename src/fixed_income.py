@@ -694,7 +694,6 @@ def format_summary(report, account_name):
         if text:
             lines.append(text)
 
-    rule = "________________________"
     lines = ["🟧 CD + Portfolio Summary", account_name.replace(" // ", " · "), "",
              f"Total Portfolio Value (fixed income + cash): {_money(report['fixed_income_cash_value'])}",
              f"CD/Bond Principal: {_money(report['principal'])}",
@@ -738,15 +737,15 @@ def format_summary(report, account_name):
     lines.append(f"Cash/Sweep Interest: {paid(report['cash_interest'])}")
     if report["government_interest"] != 0 or report["other_fixed_income_interest"] != 0:
         lines.append(f"Government bond interest {paid(report['government_interest'])}; other bond interest {paid(report['other_fixed_income_interest'])}")
-    lines.extend(["", f"TOTAL INCOME PAID: {paid(report['total_paid_income'])}", rule])
+    lines.extend(["", f"TOTAL INCOME PAID: {paid(report['total_paid_income'])}"])
     equation([report[key] for key in ("paid_cd_interest", "paid_fund_distributions", "cash_interest", "government_interest", "other_fixed_income_interest") if report[key] != 0], report["total_paid_income"])
     lines.extend(["", f"Current Fixed Income Gain/Loss: {_money(report['unrealized_gain_loss'])} (unrealized)",
                   f"Realized Gain/Loss: {_money(report['realized_gain_loss'])}",
-                  f"TOTAL GAIN/LOSS: {_money(report['total_gain_loss'])}", rule])
+                  f"TOTAL GAIN/LOSS: {_money(report['total_gain_loss'])}"])
     equation([report["realized_gain_loss"], report["unrealized_gain_loss"]], report["total_gain_loss"])
     total_cd = _sum_complete([report["paid_cd_interest"], report["next_maturity_interest"]])
     lines.extend(["", f"Upcoming CD Interest: {estimate(report['next_maturity_interest'])} estimated unpaid at next maturity",
-                  "", f"TOTAL CD INTEREST (ESTIMATED): {estimate(total_cd)}", rule])
+                  "", f"TOTAL CD INTEREST (ESTIMATED): {estimate(total_cd)}"])
     equation([report["paid_cd_interest"], report["next_maturity_interest"]], total_cd, estimated=(1,))
     if any(row["redeemed_date"] for row in report["instruments"] if row["kind"] == "CD"):
         lines.extend(["", "Deposit totals exclude reinvested CD principal."])
@@ -764,5 +763,5 @@ def format_summary(report, account_name):
         lines.extend(["", "At next maturity:"])
         equation([_sum_complete([row["principal"] for row in next_cds]), report["next_maturity_interest"], *other, report["cash"]], report["next_maturity_value"], estimated=(1,))
     next_date = f"{report['next_maturity_date']:%b %d, %Y}".upper() if report["next_maturity_date"] else "DATE UNCONFIRMED"
-    lines.extend(["", rule, "💰 ESTIMATED PORTFOLIO", f"AFTER {next_date} MATURITY", estimate(report["next_maturity_value"]), rule])
+    lines.extend(["", "💰 ESTIMATED PORTFOLIO", f"AFTER {next_date} MATURITY", estimate(report["next_maturity_value"])])
     return "\n".join(lines)
