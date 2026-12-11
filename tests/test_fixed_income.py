@@ -1,6 +1,6 @@
 """Synthetic read-only fixed-income accounting and evidence-boundary regressions."""
 
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 import unittest
 
 from src.fixed_income import account_label, build_report, default_account, format_summary, instrument_rows
@@ -18,14 +18,36 @@ def position(symbol="123456AB7", **values):
 
 def transaction(identifier, action, amount, symbol="", description="", security=""):
     return {"transactionId": identifier, "transactionDate": 1796907600000, "amount": amount,
-            "description": description,
+            "description": description, "postDate": 1796907600000,
             "brokerage": {"transactionType": action, "paymentCurrency": "USD",
+                          "settlementDate": 1796907600000,
                           "Product": {"symbol": symbol, "securityType": security}}}
 
 
 def report(rows=(), positions=(), terms=(), balance=None):
     return build_report(list(rows), list(positions), balance if balance is not None else {"Computed": {"cashBalance": 1200}},
                         list(terms), as_of=TODAY, covered_from=date(2024, 12, 10), covered_through=TODAY)
+
+
+def capital_transaction(identifier, action, amount, symbol, quantity, description="", security="BOND"):
+    row = transaction(identifier, action, amount, symbol, description, security)
+    row["brokerage"]["quantity"] = quantity
+    return row
+
+
+def reconciled_book():
+    rows = [transaction(1, "DEPOSIT", 1000),
+            capital_transaction(2, "Bought", -1000, "987654AB7", 1000, "Synthetic Old CD 4.00 DUE 12/10/2026"),
+            capital_transaction(3, "Redemption", 1000, "987654AB7", -1000),
+            transaction(4, "Interest Income", 40, "987654AB7"),
+            capital_transaction(5, "Bought", -100, "VRIG", 1, security="EQ"),
+            capital_transaction(6, "Sold", 98, "VRIG", -1, security="EQ"),
+            capital_transaction(7, "Bought", -900, "123456AB7", 900, "Synthetic New CD 4.00 DUE 12/10/2027"),
+            capital_transaction(8, "Bought", -100, "SGOV", 1, security="EQ")]
+    current = position(quantity=900, principalAmount=900, pricePaid=100, totalCost=900, marketValue=895, totalGain=-5)
+    fund = {"Product": {"symbol": "SGOV", "securityType": "EQ"}, "quantity": 1,
+            "totalCost": 100, "marketValue": 99, "totalGain": -1}
+    return rows, [current, fund]
 
 
 class FixedIncomeTests(unittest.TestCase):
@@ -132,7 +154,7 @@ class FixedIncomeTests(unittest.TestCase):
         self.assertEqual(result["instruments"][0]["status"], "Maturity passed / payment unconfirmed")
         self.assertIsNone(result["remaining_cd_interest"])
         self.assertIsNone(result["projected_value"])
-        historical = report([transaction(1, "REDEMPTION", 10000, "123456AB7", "Example CD", "BOND")])
+        historical = report([capital_transaction(1, "REDEMPTION", 10000, "123456AB7", -10000, "Example CD")])
         self.assertEqual(historical["instruments"][0]["status"], "Redeemed")
 
     def test_complete_totals_zero_preserved_and_partial_totals_unknown(self):
@@ -158,7 +180,7 @@ class FixedIncomeTests(unittest.TestCase):
         self.assertIn("Dec 10, 2027", text)
         self.assertIn("Account Cash", text)
         self.assertIn("earlier deposits and interest may be unavailable", text)
-        self.assertIn("excludes accrued interest", text)
+        self.assertIn("ACT/365 from settlement, less interest already paid", text)
         self.assertIn("cash and deposits are account-wide", text)
         self.assertIn("non-usd", text.casefold())
 
@@ -344,8 +366,8 @@ class FixedIncomeTests(unittest.TestCase):
         self.assertEqual(result["total_paid_income"], 44)
         self.assertEqual(result["projected_value"], 11600)
         text = format_summary(result, "Synthetic Client")
-        self.assertIn("excludes accrued", text)
-        self.assertIn("excludes funds", text)
+        self.assertIn("ACT/365 from settlement, less interest already paid", text)
+        self.assertIn("no new cash flows or future fund distributions assumed", text)
         self.assertNotIn("iShares 0-3 Month Treasury Bond ETF — coupon unavailable", text)
 
     def test_unposted_fund_duplicates_do_not_add_to_posted_income(self):
@@ -374,7 +396,7 @@ class FixedIncomeTests(unittest.TestCase):
         self.assertEqual(result["projected_value"], 1200)
 
     def test_cd_history_orders_before_current_maturities_and_unclassified_funds_warn(self):
-        past = transaction(1, "Redemption", 1000, "987654AB7", "Synthetic Old Bank CD 3.00 DUE 01/01/2026", "BOND")
+        past = capital_transaction(1, "Redemption", 1000, "987654AB7", -1000, "Synthetic Old Bank CD 3.00 DUE 01/01/2026")
         unknown_fund = {"Product": {"symbol": "FAKE", "securityType": "EQ"}, "symbolDescription": "SYNTHETIC BOND ETF", "marketValue": 1000}
         result = report([past], [position(), unknown_fund])
         self.assertEqual(result["instruments"][0]["id"], "987654AB7")
@@ -382,19 +404,292 @@ class FixedIncomeTests(unittest.TestCase):
         self.assertTrue(any("SGOV and VRIG only" in warning for warning in result["warnings"]))
 
     def test_client_text_is_compact_and_distinguishes_paid_from_estimated_interest(self):
-        past = transaction(1, "Redemption", 1000, "987654AB7", "Synthetic Old Bank CD 3.00 DUE 01/01/2026", "BOND")
+        past = capital_transaction(1, "Redemption", 1000, "987654AB7", -1000, "Synthetic Old Bank CD 3.00 DUE 01/01/2026")
         paid = transaction(2, "INTEREST", 25, "987654AB7")
         result = report([past, paid], [position()])
         text = format_summary(result, "Synthetic Client")
         self.assertTrue(text.startswith("🟧 CD + Portfolio Summary\nSynthetic Client"))
-        self.assertIn("3.00% — matured / redeemed ✅ — $25.00 interest paid", text)
+        self.assertIn("Synthetic Old 3.00% — matured ✅ Jan 01, 2026", text)
+        self.assertNotIn("redeemed", text.lower())
+        self.assertNotIn("Synthetic Old Bank", text)
+        self.assertIn("$25.00 interest paid\n\nExample Bank 4.00%", text)
+        self.assertIn("$25.00 interest paid", text)
         self.assertIn("🟧 CD Interest Paid: $25.00", text)
-        self.assertIn("🟧 Upcoming CD Interest: ~$400.00 estimated", text)
+        self.assertIn("🟧 Upcoming CD Interest: Unavailable estimated unpaid at next maturity", text)
         self.assertIn("Final CD payment requires confirmed terms", text)
         self.assertIn("earlier deposits and interest may be unavailable", text)
         self.assertNotIn("Projected cash after", text)
         self.assertNotIn("Interest paid in loaded history", text)
-        self.assertLessEqual(len(text.splitlines()), 35)
+        self.assertLessEqual(len(text.splitlines()), 38)
+
+    def test_matured_cd_returned_principal_and_fully_closed_fund_cash_gain_reconcile(self):
+        rows, positions = reconciled_book()
+        result = report(rows, positions, balance={"Computed": {"cashBalance": 38}})
+        old = next(row for row in result["instruments"] if row["id"] == "987654AB7")
+        self.assertEqual(old["principal_returned"], 1000)
+        self.assertEqual(old["redeemed_date"], TODAY)
+        self.assertEqual(old["paid_interest"], 40)
+        self.assertEqual(result["total_funding"], 1000)
+        self.assertEqual(result["realized_gain_loss"], -2)
+        self.assertEqual(result["total_gain_loss"], -8)
+        self.assertEqual(result["reconciliation_expected"], 1032)
+        self.assertEqual(result["reconciliation_difference"], 0)
+        self.assertTrue(result["reconciled"])
+        text = format_summary(result, "Synthetic Client")
+        self.assertIn("$1,000.00 returned (net) + $40.00 interest paid", text)
+        self.assertIn("Deposit totals exclude reinvested CD principal", text)
+        self.assertIn("Balance check: $1,000.00 net funding + $40.00 income − $8.00 losses = $1,032.00 current value", text)
+
+    def test_partial_open_sales_and_missing_opening_basis_do_not_guess_realized_gain(self):
+        rows = [capital_transaction(1, "Bought", -200, "SGOV", 2, security="EQ"),
+                capital_transaction(2, "Sold", 101, "SGOV", -1, security="EQ")]
+        fund = {"Product": {"symbol": "SGOV", "securityType": "EQ"}, "quantity": 1,
+                "totalCost": 100, "marketValue": 100, "totalGain": 0}
+        result = report(rows, [fund])
+        self.assertIsNone(result["realized_gain_loss"])
+        self.assertFalse(result["reconciled"])
+        result = report(rows[1:])
+        self.assertIsNone(result["realized_gain_loss"])
+
+    def test_open_buy_only_book_requires_current_quantity_and_cost_match(self):
+        rows, positions = reconciled_book()
+        for field, value in (("quantity", 899), ("totalCost", 901)):
+            current = {**positions[0], field: value}
+            result = report(rows, [current, positions[1]])
+            self.assertIsNone(result["realized_gain_loss"])
+            self.assertFalse(result["reconciled"])
+
+    def test_cash_is_never_derived_from_reconciliation_and_residual_stays_pending(self):
+        rows, positions = reconciled_book()
+        missing = report(rows, positions, balance={})
+        self.assertIsNone(missing["cash"])
+        self.assertIsNone(missing["reconciliation_difference"])
+        self.assertEqual(missing["reconciliation_expected"], 1032)
+        self.assertFalse(missing["reconciled"])
+        result = report(rows, positions, balance={"Computed": {"cashBalance": 37}})
+        self.assertEqual(result["cash"], 37)
+        self.assertEqual(result["reconciliation_difference"], -1)
+        self.assertFalse(result["reconciled"])
+        text = format_summary(result, "Synthetic Client")
+        self.assertIn("Balance check pending (-$1.00 difference)", text)
+        self.assertNotIn("Balance check:", text)
+
+    def test_combined_coupon_redemption_splits_principal_and_does_not_add_income_twice(self):
+        buy = capital_transaction(1, "Bought", -1000, "987654AB7", 1000, "Synthetic CD 4.00 DUE 12/10/2026")
+        redemption = capital_transaction(2, "Redemption", 1040, "987654AB7", -1000, "Synthetic redemption")
+        redemption["brokerage"]["interestAmount"] = 40
+        result = report([transaction(0, "DEPOSIT", 1000), buy, redemption], balance={"Computed": {"cashBalance": 1040}})
+        self.assertEqual(result["instruments"][0]["principal_returned"], 1000)
+        self.assertEqual(result["paid_cd_interest"], 40)
+        self.assertEqual(result["realized_gain_loss"], 0)
+        self.assertTrue(result["reconciled"])
+        del redemption["brokerage"]["interestAmount"]
+        redemption["description"] = "Synthetic principal and interest redemption"
+        result = report([buy, redemption])
+        self.assertIsNone(result["instruments"][0]["principal_returned"])
+        self.assertIsNone(result["paid_cd_interest"])
+        self.assertIsNone(result["realized_gain_loss"])
+
+    def test_unposted_trades_and_principal_are_excluded_from_capital_proof(self):
+        rows, positions = reconciled_book()
+        pending = capital_transaction(99, "Bought", -100, "VRIG", 1, security="EQ")
+        pending["postDate"] = pending["brokerage"]["settlementDate"] = 0
+        result = report(rows + [pending], positions, balance={"Computed": {"cashBalance": 38}})
+        self.assertEqual(result["realized_gain_loss"], -2)
+        self.assertTrue(result["reconciled"])
+        redemption = capital_transaction(1, "Redemption", 1000, "987654AB7", -1000, "Synthetic CD")
+        redemption["postDate"] = redemption["brokerage"]["settlementDate"] = 0
+        result = report([redemption])
+        self.assertIsNone(result["instruments"][0]["principal_returned"])
+        self.assertIsNone(result["instruments"][0]["redeemed_date"])
+        self.assertEqual(result["instruments"][0]["status"], "Historical")
+
+    def test_other_security_cash_flows_block_whole_book_reconciliation(self):
+        rows = [capital_transaction(1, "Bought", -100, "AAPL", 1, security="EQ"),
+                capital_transaction(2, "Sold", 100, "AAPL", -1, security="EQ")]
+        result = report(rows, balance={"Computed": {"cashBalance": 0}})
+        self.assertEqual(result["reconciliation_difference"], 0)
+        self.assertFalse(result["reconciled"])
+
+    def test_closed_fund_recorded_net_cash_already_includes_broker_fees(self):
+        buy = capital_transaction(1, "Bought", -102, "VRIG", 1, security="EQ")
+        sale = capital_transaction(2, "Sold", 99, "VRIG", -1, security="EQ")
+        buy["brokerage"]["fee"], sale["brokerage"]["fee"] = 2, 1
+        result = report([buy, sale])
+        self.assertEqual(result["realized_gain_loss"], -3)
+
+    def test_unknown_offsetting_posted_cash_entries_cannot_prove_complete_book(self):
+        rows, positions = reconciled_book()
+        extra = [transaction(20, "Adjustment", 100), transaction(21, "Service Fee", -100)]
+        result = report(rows + extra, positions, balance={"Computed": {"cashBalance": 38}})
+        self.assertEqual(result["reconciliation_difference"], 0)
+        self.assertFalse(result["reconciled"])
+
+    def test_true_reversal_and_cancel_flags_invalidate_redemption_proof(self):
+        for field, value in (("reversalFlag", True), ("isReversal", "Y"), ("cancelled", "true")):
+            rows, positions = reconciled_book()
+            rows[2][field] = value
+            result = report(rows, positions, balance={"Computed": {"cashBalance": 38}})
+            old = next(row for row in result["instruments"] if row["id"] == "987654AB7")
+            self.assertIsNone(old["principal_returned"])
+            self.assertIsNone(old["redeemed_date"])
+            self.assertEqual(old["status"], "Historical")
+            self.assertIsNone(result["realized_gain_loss"])
+            self.assertFalse(result["reconciled"])
+
+    def test_net_redemption_proceeds_label_does_not_claim_face_after_fee(self):
+        buy = capital_transaction(1, "Bought", -1000, "987654AB7", 1000, "Synthetic CD 4.00 DUE 12/10/2026")
+        redemption = capital_transaction(2, "Redemption", 999, "987654AB7", -1000)
+        redemption["brokerage"]["fee"] = 1
+        result = report([buy, redemption])
+        self.assertEqual(result["instruments"][0]["principal_returned"], 999)
+        self.assertEqual(result["realized_gain_loss"], -1)
+        self.assertIn("$999.00 returned (net)", format_summary(result, "Synthetic Client"))
+
+    def test_cash_and_sweep_sum_matches_independent_broker_nav_residual(self):
+        rows, positions = reconciled_book()
+        balance = {"BalanceResponse": {"Computed": {"cashBalance": 0, "netCash": 999},
+                   "Cash": {"moneyMktBalance": 38},
+                   "RealTimeValues": {"totalAccountValue": 1032, "netMv": 994}}}
+        result = report(rows, positions, balance=balance)
+        self.assertEqual(result["cash"], 38)
+        self.assertTrue(result["reconciled"])
+        balance["BalanceResponse"]["RealTimeValues"]["totalAccountValue"] = 1033
+        result = report(rows, positions, balance=balance)
+        self.assertIsNone(result["cash"])
+        self.assertFalse(result["reconciled"])
+        self.assertTrue(any("disagree with broker account value" in warning for warning in result["warnings"]))
+
+    def test_sweep_only_requires_broker_nav_proof_and_net_cash_is_not_cash(self):
+        balance = {"BalanceResponse": {"Cash": {"moneyMktBalance": 38}}}
+        self.assertIsNone(report(balance=balance)["cash"])
+        balance["BalanceResponse"]["RealTimeValues"] = {"totalAccountValue": 1032, "netMv": 994}
+        self.assertEqual(report(balance=balance)["cash"], 38)
+        self.assertIsNone(report(balance={"Computed": {"netCash": 999}})["cash"])
+        self.assertEqual(report(balance={"Computed": {"cashBalance": 12}})["cash"], 12)
+
+    def test_sweep_foreign_currency_and_invalid_component_keep_cash_unknown(self):
+        for sweep in ({"moneyMktBalance": 38, "currency": "CAD"}, {"moneyMktBalance": "unknown"}):
+            balance = {"BalanceResponse": {"Computed": {"cashBalance": 0}, "Cash": sweep}}
+            self.assertIsNone(report(balance=balance)["cash"])
+
+    def test_nested_and_conflicting_real_time_nav_must_confirm_cash(self):
+        balance = {"BalanceResponse": {"Computed": {"cashBalance": 0, "netCash": 999,
+                   "RealTimeValues": {"totalAccountValue": 1032, "netMv": 994}},
+                   "Cash": {"moneyMktBalance": 38}}}
+        self.assertEqual(report(balance=balance)["cash"], 38)
+        real_time = balance["BalanceResponse"]["Computed"]["RealTimeValues"]
+        for value in (990, None, "unavailable"):
+            real_time["netMv"] = value
+            self.assertIsNone(report(balance=balance)["cash"])
+        real_time["netMv"] = 994
+        balance["BalanceResponse"]["RealTimeValues"] = {"totalAccountValue": 1032, "netMv": 990}
+        self.assertIsNone(report(balance=balance)["cash"])
+
+    def test_flagged_income_and_deposits_are_not_confirmed_paid_cash(self):
+        income = transaction(1, "Interest Income", 40, "123456AB7")
+        income["reversalFlag"] = True
+        deposit = transaction(2, "DEPOSIT", 500)
+        deposit["brokerage"]["cancelFlag"] = "Y"
+        result = report([income, deposit], [position()])
+        self.assertIsNone(result["paid_cd_interest"])
+        self.assertIsNone(result["deposits"])
+        self.assertFalse(result["reconciled"])
+
+    def test_foreign_nav_currency_cannot_confirm_usd_cash(self):
+        for nested in (True, False):
+            balance = {"BalanceResponse": {"Computed": {"cashBalance": 0}, "Cash": {"moneyMktBalance": 38}}}
+            container = balance["BalanceResponse"]["Computed"] if nested else balance["BalanceResponse"]
+            container["RealTimeValues"] = {"totalAccountValue": 1032, "netMv": 994, "currency": "CAD"}
+            result = report(balance=balance)
+            self.assertIsNone(result["cash"])
+            self.assertFalse(result["reconciled"])
+
+
+    def test_next_maturity_replaces_only_current_cd_market_value_with_par_and_unpaid_interest(self):
+        rows, positions = reconciled_book()
+        result = report(rows, positions, balance={"Computed": {"cashBalance": 38}})
+        self.assertTrue(result["reconciled"])
+        self.assertEqual(result["next_maturity_date"], MATURITY)
+        self.assertEqual(result["next_maturity_interest"], 36)
+        self.assertEqual(result["next_maturity_value"], 1073)
+        self.assertEqual(result["next_maturity_value"], 38 + 99 + 900 + 36)
+        text = format_summary(result, "Synthetic Client")
+        self.assertIn("🟧 Estimated Portfolio After Dec 10, 2027 Maturity: ~$1,073.00", text)
+        self.assertIn("🟧 Upcoming CD Interest: ~$36.00 estimated unpaid at next maturity", text)
+        self.assertIn("🟧 Total CD Interest: ~$76.00 (paid + next estimate)", text)
+
+    def test_next_maturity_uses_full_settled_period_and_deducts_current_cd_paid_interest_once(self):
+        rows, positions = reconciled_book()
+        settlement = date(2026, 6, 10)
+        stamp = int(datetime(2026, 6, 10, 17, tzinfo=timezone.utc).timestamp() * 1000)
+        rows[6]["transactionDate"] = rows[6]["postDate"] = rows[6]["brokerage"]["settlementDate"] = stamp
+        rows.append(transaction(9, "Interest Income", 9, "123456AB7"))
+        result = report(rows, positions, balance={"Computed": {"cashBalance": 47}})
+        expected_full_interest = 900 * .04 * (MATURITY - settlement).days / 365
+        self.assertTrue(result["reconciled"])
+        self.assertEqual(result["paid_cd_interest"], 49)
+        self.assertAlmostEqual(result["next_maturity_interest"], expected_full_interest - 9)
+        self.assertAlmostEqual(result["next_maturity_value"], 47 + 99 + 900 + expected_full_interest - 9)
+        self.assertNotAlmostEqual(result["next_maturity_interest"], 900 * .04)
+        text = format_summary(result, "Synthetic Client")
+        self.assertIn("Interest already paid: $9.00", text)
+        self.assertIn("less interest already paid", text)
+
+    def test_next_maturity_holds_later_cd_and_fund_values_flat(self):
+        rows, positions = reconciled_book()
+        rows.extend([transaction(9, "DEPOSIT", 500),
+                     capital_transaction(10, "Bought", -500, "234567AB8", 500,
+                                         "Synthetic Later Bank CD 5.00 DUE 12/10/2028")])
+        positions.append(position("234567AB8", quantity=500, principalAmount=500, pricePaid=100,
+                                  totalCost=500, marketValue=498, totalGain=-2,
+                                  symbolDescription="Synthetic Later Bank CD 5.00 DUE 12/10/2028"))
+        result = report(rows, positions, balance={"Computed": {"cashBalance": 38}})
+        self.assertTrue(result["reconciled"])
+        self.assertEqual(result["next_maturity_date"], MATURITY)
+        self.assertEqual(result["next_maturity_interest"], 36)
+        self.assertEqual(result["next_maturity_value"], 38 + 99 + 498 + 900 + 36)
+        self.assertEqual(result["next_maturity_value"], 1571)
+        self.assertIn("Other holdings stay at current values", format_summary(result, "Synthetic Client"))
+
+    def test_next_maturity_combines_only_cds_in_the_same_first_maturity_bucket(self):
+        rows, positions = reconciled_book()
+        rows.extend([transaction(9, "DEPOSIT", 500),
+                     capital_transaction(10, "Bought", -500, "234567AB8", 500,
+                                         "Synthetic Second Bank CD 5.00 DUE 12/10/2027")])
+        positions.append(position("234567AB8", quantity=500, principalAmount=500, pricePaid=100,
+                                  totalCost=500, marketValue=498, totalGain=-2,
+                                  symbolDescription="Synthetic Second Bank CD 5.00 DUE 12/10/2027"))
+        result = report(rows, positions, balance={"Computed": {"cashBalance": 38}})
+        self.assertTrue(result["reconciled"])
+        self.assertEqual(result["next_maturity_interest"], 36 + 25)
+        self.assertEqual(result["next_maturity_value"], 38 + 99 + 900 + 500 + 36 + 25)
+
+    def test_next_maturity_requires_current_lot_cash_and_history_coverage(self):
+        rows, positions = reconciled_book()
+        cases = [
+            (rows[:6] + rows[7:], {"Computed": {"cashBalance": 38}}, date(2024, 12, 10), TODAY),
+            (rows, {}, date(2024, 12, 10), TODAY),
+            (rows, {"Computed": {"cashBalance": 38}}, date(2024, 12, 10), TODAY - timedelta(days=1)),
+            (rows, {"Computed": {"cashBalance": 38}}, TODAY + timedelta(days=1), TODAY),
+        ]
+        for history, balance, covered_from, covered_through in cases:
+            with self.subTest(covered_from=covered_from, covered_through=covered_through, missing_lot=len(history) != len(rows), missing_cash=not balance):
+                result = build_report(history, positions, balance, [], as_of=TODAY,
+                                      covered_from=covered_from, covered_through=covered_through)
+                self.assertEqual(result["next_maturity_date"], MATURITY)
+                self.assertIsNone(result["next_maturity_interest"])
+                self.assertIsNone(result["next_maturity_value"])
+                text = format_summary(result, "Synthetic Client")
+                self.assertIn("Estimated Portfolio After Dec 10, 2027 Maturity: Unavailable", text)
+
+    def test_next_maturity_rejects_manual_remaining_estimate_as_confirmed_projection(self):
+        rows, positions = reconciled_book()
+        result = report(rows, positions, terms=[{"id": "123456AB7", "remaining_interest": 99}],
+                        balance={"Computed": {"cashBalance": 38}})
+        self.assertTrue(result["reconciled"])
+        self.assertIsNone(result["next_maturity_interest"])
+        self.assertIsNone(result["next_maturity_value"])
 
 
 if __name__ == "__main__":

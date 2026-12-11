@@ -245,6 +245,182 @@ def _sum_complete(values):
     return sum(values) if all(value is not None for value in values) else None
 
 
+def _posted(row):
+    broker, _ = _parts(row)
+    dates = (_date(_get(row, "postDate")), _date(_get(broker, "settlementDate")))
+    return all(value is not None and value.year >= 1970 for value in dates)
+
+
+def _reversal_flag(row):
+    broker, _ = _parts(row)
+    return any(str(_get(source, field) or "").strip().lower() in {"true", "1", "yes", "y"}
+               for source in (row, broker) for field in (
+                   "reversalFlag", "isReversal", "reversed", "cancelFlag", "cancelled", "canceled", "isCancelled", "isCanceled"))
+
+
+def _cash_balance(balance):
+    response = _get(balance, "balanceResponse") or balance
+    computed = _get(response, "computed", "computedBalance") or response
+    sweep = _get(response, "cash") or {}
+    cash_raw, sweep_raw = _get(computed, "cashBalance"), _get(sweep, "moneyMktBalance")
+    cash, money_market = _number(cash_raw), _number(sweep_raw)
+    residuals = []
+    for source in (computed, response):
+        real_time = _get(source, "realTimeValues")
+        if real_time is not None:
+            nav, securities = _number(_get(real_time, "totalAccountValue")), _number(_get(real_time, "netMv"))
+            if nav is None or securities is None:
+                return None, "Broker account value is incomplete; cash components cannot be independently confirmed."
+            residuals.append(nav - securities)
+    residual = residuals[0] if residuals else None
+    if any(not math.isclose(value, residual, rel_tol=0, abs_tol=.02) for value in residuals):
+        return None, "Broker account values conflict; cash components cannot be independently confirmed."
+    if cash is None:
+        if cash_raw is None and money_market is not None and residual is not None and math.isclose(money_market, residual, rel_tol=0, abs_tol=.02):
+            return money_market, None
+        return None, "Cash is unavailable; confirm the broker cash and sweep components."
+    if sweep_raw is not None:
+        if money_market is None:
+            return None, "Cash sweep balance is unavailable; cash cannot be confirmed."
+        cash += money_market
+    if residual is not None and not math.isclose(cash, residual, rel_tol=0, abs_tol=.02):
+        return None, "Cash and sweep components disagree with broker account value; confirm cash before sharing."
+    return cash, None
+
+
+def _transaction_key(row, instruments):
+    key = _id(row)
+    if key not in instruments:
+        candidates = [candidate for candidate in instruments if re.fullmatch(r"[A-Z0-9]{9}", candidate)
+                      and re.search(r"(?<![A-Z0-9])" + re.escape(candidate) + r"(?![A-Z0-9])", _text(row).upper())]
+        key = candidates[0] if len(candidates) == 1 else ""
+    return key
+
+
+def _capital_event(row):
+    action = _action(row)
+    phase = ("buy" if action in {"BUY", "BOUGHT"} else "sell" if action in {"SELL", "SOLD"}
+             else "redemption" if re.fullmatch(r"(?:BOND )?(?:REDEMPTION|REDEEMED|MATURITY|MATURED)", action) else None)
+    if phase is None or not _posted(row):
+        return None
+    broker, _ = _parts(row)
+    quantity, cash = _number(_get(broker, "quantity")), _number(_get(row, "amount"))
+    interest = _number(_get(row, "interestAmount"))
+    if interest is None:
+        interest = _number(_get(broker, "interestAmount"))
+    if "INTEREST" in _text(row).upper() or interest is not None:
+        cash = cash - interest if cash is not None and interest is not None and phase != "buy" else None
+    bad = (quantity is None or quantity == 0 or cash is None or _currency(row) != "USD"
+           or _reversal_flag(row)
+           or bool(re.search(r"REVERS|CANCEL", action + " " + _text(row).upper()))
+           or phase == "buy" and cash >= 0 or phase != "buy" and cash < 0)
+    return {"phase": phase, "quantity": abs(quantity) if quantity is not None else None,
+            "cash": cash, "bad": bad, "date": _date(_get(row, "postDate"))}
+
+
+def _capital_history(transactions, portfolio, instruments):
+    grouped = {key: [] for key in instruments}
+    complete = not any(_kind(row) is None and _security(row) not in _CASH_TYPES for row in portfolio)
+    internal_totals = {}
+    for row in transactions:
+        if _posted(row) and _action(row) == "TRANSFER" and "INTERNAL FUND TRANSFER" in _text(row).upper():
+            context = (_date(_get(row, "postDate")), _currency(row))
+            amount = _number(_get(row, "amount"))
+            internal_totals[context] = internal_totals.get(context, 0) + amount if amount is not None else float("nan")
+    for row in transactions:
+        if not _posted(row):
+            continue
+        if _reversal_flag(row):
+            complete = False
+        key = _transaction_key(row, instruments)
+        event = _capital_event(row)
+        if key in grouped and event:
+            grouped[key].append(event)
+        elif event or (key not in grouped and "DIVIDEND" in _action(row) and _security(row) not in _CASH_TYPES):
+            complete = False
+        elif key in grouped and not re.search(r"INTEREST|DIVIDEND", _action(row)):
+            broker, _ = _parts(row)
+            cash, quantity = _number(_get(row, "amount")), _number(_get(broker, "quantity"))
+            internal = cash == 0 and re.search(r"(?:CASH TO MARGIN|MARGIN TO CASH)", _text(row), re.I)
+            if not internal and (cash not in (None, 0) or quantity not in (None, 0)):
+                grouped[key].append({"phase": "unverified", "cash": None, "quantity": None, "bad": True})
+                complete = False
+        elif key not in grouped and _number(_get(row, "amount")) not in (0,):
+            action, text = _action(row), _text(row).upper()
+            internal = (action == "TRANSFER" and bool(re.search(r"CASH TO MARGIN|MARGIN TO CASH", text)))
+            if action == "TRANSFER" and "INTERNAL FUND TRANSFER" in text:
+                context = (_date(_get(row, "postDate")), _currency(row))
+                internal = math.isclose(internal_totals.get(context, float("nan")), 0, rel_tol=0, abs_tol=.001)
+            income = bool(re.search(r"INTEREST|DIVIDEND", action + " " + text))
+            if not internal and not income and not _cash_flow(row, action + " " + text):
+                complete = False
+    results = {}
+    for key, events in grouped.items():
+        current = [row for row in portfolio if _id(row) == key and _kind(row)]
+        redemptions = [event for event in events if event["phase"] == "redemption"]
+        principal_returned = (_sum_complete([None if event["bad"] else event["cash"] for event in redemptions])
+                              if redemptions else None)
+        redeemed_date = max((event["date"] for event in redemptions), default=None) if not any(event["bad"] for event in redemptions) else None
+        realized = None
+        if events and not any(event["bad"] for event in events):
+            bought = sum(event["quantity"] for event in events if event["phase"] == "buy")
+            disposed = sum(event["quantity"] for event in events if event["phase"] != "buy")
+            cash = sum(event["cash"] for event in events)
+            if not current and bought > 0 and math.isclose(bought, disposed, rel_tol=1e-9, abs_tol=1e-8):
+                realized = cash
+            elif current and disposed == 0:
+                quantities = [_number(_get(row, "quantity")) for row in current]
+                cost = _sum_complete([_number(_get(row, "totalCost")) for row in current])
+                if (all(value is not None and value > 0 for value in quantities) and cost is not None
+                        and math.isclose(bought, sum(quantities), rel_tol=1e-9, abs_tol=1e-8)
+                        and math.isclose(-cash, cost, rel_tol=1e-8, abs_tol=.02)):
+                    realized = 0.0
+        results[key] = {"principal_returned": principal_returned, "redeemed_date": redeemed_date,
+                        "realized_gain_loss": realized}
+    return results, _sum_complete([row["realized_gain_loss"] for row in results.values()]), complete
+
+
+def _next_maturity(transactions, instruments, current_value, reconciled, as_of, covered_from, covered_through):
+    cds = [row for row in instruments.values() if row["held"] and row["kind"] == "CD"]
+    result = {"date": None, "interest": None, "value": None}
+    if not cds or any(row["maturity"] is None or row["maturity"] < as_of for row in cds):
+        return result
+    result["date"] = min(row["maturity"] for row in cds)
+    if not reconciled or current_value is None or covered_through < as_of:
+        return result
+    unpaid, replacement = 0.0, 0.0
+    for row in cds:
+        if row["maturity"] != result["date"]:
+            continue
+        if (any(row[field] is None for field in ("principal", "coupon", "market_value", "paid_interest"))
+                or row["realized_gain_loss"] != 0 or row["remaining_interest"] is not None
+                or row["paid_interest"] < 0):
+            return result
+        history = [tx for tx in transactions if _transaction_key(tx, instruments) == row["id"]]
+        if any(not _posted(tx) and re.search(r"BUY|BOUGHT|SELL|SOLD|INTEREST|REDEMPT|MATUR", _action(tx)) for tx in history):
+            return result
+        buys = [tx for tx in history if _action(tx) in {"BUY", "BOUGHT"}]
+        if len(buys) != 1:
+            return result
+        buy = buys[0]
+        event = _capital_event(buy)
+        broker, _ = _parts(buy)
+        settlement = _date(_get(broker, "settlementDate"))
+        if (event is None or event["bad"] or settlement is None
+                or not covered_from <= settlement <= as_of < row["maturity"]
+                or not math.isclose(event["quantity"], row["principal"], rel_tol=1e-9, abs_tol=.001)
+                or not math.isclose(-event["cash"], row["principal"], rel_tol=0, abs_tol=.02)):
+            return result
+        interest = row["principal"] * row["coupon"] / 100 * (row["maturity"] - settlement).days / 365 - row["paid_interest"]
+        if interest < 0:
+            return result
+        row["estimated_maturity_interest"] = interest
+        unpaid += interest
+        replacement += row["principal"] + interest - row["market_value"]
+    result.update(interest=unpaid, value=current_value + replacement)
+    return result
+
+
 def build_report(transactions, portfolio, balance, terms, *, as_of, covered_from, covered_through):
     transactions = _rows(transactions)
     instruments = {row["id"]: row for row in instrument_rows(transactions, portfolio)}
@@ -288,26 +464,26 @@ def build_report(transactions, portfolio, balance, terms, *, as_of, covered_from
     for tx in transactions:
         action, text, amount = _action(tx), _text(tx).upper(), _number(_get(tx, "amount"))
         broker, _ = _parts(tx)
+        flagged = _reversal_flag(tx)
+        if flagged:
+            amount = None
+            warnings.append("A broker reversal or cancellation flag requires confirmation; affected totals are unavailable.")
         currency = _currency(tx)
         evidence = action + " " + text
         cash_flow = _cash_flow(tx, evidence)
-        key = _id(tx)
-        if key not in instruments:
-            candidates = [candidate for candidate in instruments if re.fullmatch(r"[A-Z0-9]{9}", candidate)
-                          and re.search(r"(?<![A-Z0-9])" + re.escape(candidate) + r"(?![A-Z0-9])", text)]
-            key = candidates[0] if len(candidates) == 1 else ""
-        is_income = bool(re.search(r"\bINTEREST\b|^INT$", action) or re.search(r"\bINTEREST\b", text) or (
-                         "DIVIDEND" in action and _security(tx) in _CASH_TYPES))
+        key = _transaction_key(tx, instruments)
+        is_income = bool(re.search(r"\bINTEREST\b|^INT$", action) or re.search(r"\bINTEREST\b", text)
+                         or _get(tx, "interestAmount") is not None or _get(broker, "interestAmount") is not None
+                         or "DIVIDEND" in action and _security(tx) in _CASH_TYPES)
         fund_kind = _kind(tx) if _kind(tx) in _FUND_KINDS else None
         if "DIVIDEND" in action and fund_kind:
-            posted, settled = _date(_get(tx, "postDate")), _date(_get(broker, "settlementDate"))
-            if posted is None or settled is None or posted.year < 1970 or settled.year < 1970:
+            if not _posted(tx):
                 warnings.append("Unposted fund distributions are excluded pending broker settlement.")
                 continue
             if currency != "USD":
                 foreign_transactions += 1
                 amount = None
-            if re.search(r"REVERS|CANCEL", evidence) and amount is not None and amount > 0:
+            if flagged or re.search(r"REVERS|CANCEL", evidence) and amount is not None and amount > 0:
                 amount = None
                 warnings.append("A fund distribution reversal has an ambiguous cash sign; distributions require confirmation.")
             fund_distributions[fund_kind].append(amount)
@@ -334,7 +510,9 @@ def build_report(transactions, portfolio, balance, terms, *, as_of, covered_from
                 outgoing.append(None)
             continue
         if re.search(r"\bMATUR(?:ITY|ED)\b|\bREDEMPTION\b|\bREDEEMED\b", action) and key in instruments:
-            redeemed.add(key)
+            event = _capital_event(tx)
+            if event is not None and not event["bad"]:
+                redeemed.add(key)
         if is_income:
             if _security(tx) in _NON_FIXED_TYPES - _CASH_TYPES:
                 continue
@@ -342,9 +520,11 @@ def build_report(transactions, portfolio, balance, terms, *, as_of, covered_from
                 amount = _number(_get(tx, "interestAmount"))
                 if amount is None:
                     amount = _number(_get(broker, "interestAmount"))
+                if action in {"BUY", "BOUGHT"}:
+                    amount = None
                 if amount is None:
                     warnings.append("Principal-bearing activity mentioning interest has no separate interest amount; affected income totals remain unavailable.")
-            if re.search(r"REVERS|CANCEL", evidence) and amount is not None and amount > 0:
+            if flagged or re.search(r"REVERS|CANCEL", evidence) and amount is not None and amount > 0:
                 amount = None
                 warnings.append("A reversal has an ambiguous cash sign; affected interest totals require confirmation.")
             if key in instruments:
@@ -395,9 +575,15 @@ def build_report(transactions, portfolio, balance, terms, *, as_of, covered_from
     current = [row for row in instruments.values() if row["held"]]
     redeemable = [row for row in current if row["kind"] not in _FUND_KINDS]
     funds = [row for row in current if row["kind"] in _FUND_KINDS]
-    computed = _get(balance, "computed", "computedBalance") or _get(_get(balance, "balanceResponse") or {}, "computed", "computedBalance") or balance
-    cash = _number(_get(computed, "cashBalance", "netCash"))
-    balance_currencies = {_currency(source, None) for source in (balance, _get(balance, "balanceResponse") or {}, computed)} - {None}
+    response = _get(balance, "balanceResponse") or balance
+    computed = _get(response, "computed", "computedBalance") or response
+    cash, cash_warning = _cash_balance(balance)
+    if cash_warning:
+        warnings.append(cash_warning)
+    balance_currencies = {_currency(source, None) for source in (
+        balance, response, computed, _get(response, "cash") or {},
+        _get(response, "realTimeValues") or {}, _get(computed, "realTimeValues") or {},
+    )} - {None}
     if balance_currencies - {"USD"}:
         cash = None
         warnings.append("Cash currency is non-USD or conflicting; no USD cash value or combined projection is available.")
@@ -433,24 +619,45 @@ def build_report(transactions, portfolio, balance, terms, *, as_of, covered_from
     if foreign_redeemable:
         future_cd = None
     fund_paid = _sum_complete([value for values in fund_distributions.values() for value in values])
-    ordered = sorted(instruments.values(), key=lambda row: (row["held"], row["maturity"] or date.max, row["issuer"]))
+    capital, realized, whole_book = _capital_history(transactions, portfolio, instruments)
+    for key, instrument in instruments.items():
+        instrument.update(capital[key])
+    total_paid = _sum_complete([paid_cd, _sum_complete(government), _sum_complete(other), _sum_complete(cash_interest), fund_paid])
+    net_funding = funding - outflows if funding is not None and outflows is not None else None
+    total_gain = _sum_complete([realized, gain])
+    expected = _sum_complete([net_funding, total_paid, realized, gain])
+    current_value = _sum_complete([market_value, cash])
+    difference = current_value - expected if current_value is not None and expected is not None else None
+    whole_book = whole_book and not foreign_positions and not foreign_transactions and not unmatched
+    reconciled = bool(whole_book and difference is not None and abs(difference) <= .02)
+    if not reconciled:
+        warnings.append("Balance reconciliation is pending; confirmed cash and transaction history do not yet fully explain the current value.")
+    next_maturity = _next_maturity(transactions, instruments, current_value, reconciled, as_of, covered_from, covered_through)
+    ordered = sorted(instruments.values(), key=lambda row: (
+        row["held"], (row["maturity"] if row["held"] else row["redeemed_date"] or row["maturity"]) or date.max,
+        row["issuer"],
+    ))
     return {"instruments": ordered, "deposits": deposit_total, "withdrawals": withdrawal_total,
             "incoming_transfers": incoming_total, "outgoing_transfers": outgoing_total,
             "total_funding": funding, "total_outflows": outflows,
-            "net_funding": funding - outflows if funding is not None and outflows is not None else None,
+            "net_funding": net_funding,
             "net_deposits": deposit_total - withdrawal_total if deposit_total is not None and withdrawal_total is not None else None,
             "cash": cash, "fixed_income_value": market_value, "principal": principal,
             "fund_market_value": fund_value,
             "paid_fund_distributions": fund_paid,
             "treasury_fund_distributions": _sum_complete(fund_distributions["Treasury fund"]),
             "bond_fund_distributions": _sum_complete(fund_distributions["Bond fund"]),
-            "total_paid_income": _sum_complete([paid_cd, _sum_complete(government), _sum_complete(other), _sum_complete(cash_interest), fund_paid]),
+            "total_paid_income": total_paid,
             "paid_cd_interest": paid_cd, "government_interest": _sum_complete(government),
             "other_fixed_income_interest": _sum_complete(other), "cash_interest": _sum_complete(cash_interest),
             "unmatched_interest": _sum_complete(unmatched), "remaining_interest": remaining,
             "remaining_cd_interest": future_cd, "total_cd_interest": _sum_complete([paid_cd, future_cd]),
-            "fixed_income_cash_value": _sum_complete([market_value, cash]),
+            "fixed_income_cash_value": current_value,
             "unrealized_gain_loss": gain, "projected_value": _sum_complete([cash, principal, remaining]),
+            "realized_gain_loss": realized, "total_gain_loss": total_gain,
+            "next_maturity_date": next_maturity["date"], "next_maturity_interest": next_maturity["interest"],
+            "next_maturity_value": next_maturity["value"],
+            "reconciliation_expected": expected, "reconciliation_difference": difference, "reconciled": reconciled,
             "as_of": as_of, "covered_from": covered_from, "covered_through": covered_through,
             "warnings": list(dict.fromkeys(warnings))}
 
@@ -478,17 +685,21 @@ def format_summary(report, account_name):
         if row["kind"] in _FUND_KINDS:
             continue
         issuer = re.split(r"\s+CD\b", row["issuer"], maxsplit=1, flags=re.I)[0].strip()
+        issuer = " ".join(issuer.split()[:2]).title()
         coupon = f"{row['coupon']:.2f}%" if row["coupon"] is not None else "coupon unavailable"
         if row["held"]:
             maturity = f"{row['maturity']:%b %d, %Y}" if row["maturity"] else "unavailable"
             status = "payment unconfirmed" if row["status"].startswith("Maturity passed") else "matures"
             lines.extend([f"{issuer} {coupon} — {status} {maturity}",
-                          f"Principal {_money(row['principal'])}; remaining interest estimate {estimate(row['estimated_remaining_interest'])}"])
+                          f"Principal {_money(row['principal'])}; estimated unpaid interest at maturity {estimate(row.get('estimated_maturity_interest'))}"])
             if row["paid_interest"] != 0:
                 lines.append(f"Interest already paid: {_money(row['paid_interest'])}")
         else:
-            status = "matured / redeemed ✅" if row["status"] == "Redeemed" else "historical"
-            lines.append(f"{issuer} {coupon} — {status} — {_money(row['paid_interest'])} interest paid")
+            status = "matured ✅" if row["status"] == "Redeemed" else "historical"
+            maturity = f" {row['maturity']:%b %d, %Y}" if row["maturity"] else ""
+            lines.extend([f"{issuer} {coupon} — {status}{maturity}",
+                          f"{_money(row['principal_returned'])} returned (net) + {_money(row['paid_interest'])} interest paid"])
+        lines.append("")
     for row in report["instruments"]:
         if row["kind"] in _FUND_KINDS:
             value = f"{_money(row['market_value'])} value; " if row["held"] else ""
@@ -498,18 +709,33 @@ def format_summary(report, account_name):
                   f"🟧 Cash/Sweep Interest: {_money(report['cash_interest'])}",
                   f"🟧 Total Income Paid: {_money(report['total_paid_income'])}",
                   f"🟧 Current Fixed Income Gain/Loss: {_money(report['unrealized_gain_loss'])} (unrealized)",
-                  f"🟧 Upcoming CD Interest: {estimate(report['remaining_cd_interest'])} estimated",
-                  f"🟧 Total CD Interest: {estimate(report['total_cd_interest'])} (paid + future estimate)"])
+                  f"🟧 Realized Gain/Loss: {_money(report['realized_gain_loss'])}",
+                  f"🟧 Total Gain/Loss: {_money(report['total_gain_loss'])}",
+                  f"🟧 Upcoming CD Interest: {estimate(report['next_maturity_interest'])} estimated unpaid at next maturity",
+                  f"🟧 Total CD Interest: {estimate(_sum_complete([report['paid_cd_interest'], report['next_maturity_interest']]))} (paid + next estimate)"])
+    next_date = f"{report['next_maturity_date']:%b %d, %Y}" if report["next_maturity_date"] else "date unconfirmed"
+    lines.append(f"🟧 Estimated Portfolio After {next_date} Maturity: {estimate(report['next_maturity_value'])}")
     if report["government_interest"] != 0 or report["other_fixed_income_interest"] != 0:
         lines.append(f"Government bond interest {_money(report['government_interest'])}; other bond interest {_money(report['other_fixed_income_interest'])}")
+    if any(row["redeemed_date"] for row in report["instruments"] if row["kind"] == "CD"):
+        lines.append("Deposit totals exclude reinvested CD principal.")
+    if report["reconciled"]:
+        change = report["total_gain_loss"]
+        signed = f"+ {_money(change)} gains" if change >= 0 else f"− {_money(-change)} losses"
+        lines.append(f"Balance check: {_money(report['net_funding'])} net funding + {_money(report['total_paid_income'])} income {signed} = {_money(report['fixed_income_cash_value'])} current value.")
+    else:
+        difference = report["reconciliation_difference"]
+        detail = f" ({_money(difference)} difference)" if difference is not None else ""
+        lines.append(f"Balance check pending{detail}; confirm cash and history before sharing.")
     lines.extend(["", f"As of {report['as_of']:%b %d, %Y} • History: {report['covered_from']:%b %d, %Y}–{report['covered_through']:%b %d, %Y}",
                   "Available records only; earlier deposits and interest may be unavailable.",
-                  "Future CD interest uses simple ACT/365, excludes accrued interest and assumes holding to maturity.",
-                  "CD estimate excludes funds; SGOV/VRIG distributions vary. Final CD payment requires confirmed terms."])
+                  "Maturity estimates use ACT/365 from settlement, less interest already paid; actual payment may differ.",
+                  "Other holdings stay at current values; no new cash flows or future fund distributions assumed.",
+                  "Final CD payment requires confirmed terms."])
     material = []
     for warning in report["warnings"]:
         lower = warning.lower()
-        if lower.startswith(("transaction totals", "amounts assume", "future interest", "maturity cash projection")):
+        if lower.startswith(("transaction totals", "amounts assume", "future interest", "maturity cash projection", "balance reconciliation")):
             continue
         if "unposted fund" in lower or "unidentified fund" in lower:
             warning = "Pending or unidentified fund payments are excluded."
