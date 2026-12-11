@@ -116,6 +116,11 @@ FEATURE_ROUTES = {
         "owner": "src/tab_bar_v4.py",
         "support": ["src/components/terminal_tabs_v3/index.html"],
     },
+    "fixed_income": {
+        "entry": "src/fixed_income_ui.py",
+        "owner": "src/fixed_income_ui.py",
+        "support": ["src/fixed_income.py", "src/etrade_client.py", "src/acquisition_ui.py"],
+    },
     "bull_debit_spread": {
         "entry": "src/bull_debit_ui.py",
         "owner": "src/bull_debit_ui.py",

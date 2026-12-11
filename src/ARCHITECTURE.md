@@ -62,6 +62,7 @@ These are durable terminal preferences and should be checked on every UI change:
 | Commit-triggered fresh-process reboot | `src/reboot_guard.py` | `streamlit_app.py` invokes the guard before app routing | Feature renderers |
 | Holdings presentation | `src/holdings_snapshot_mode.py` | `src/stockanalysis_portfolio_v5.py` | Risk/GEX/OAuth files |
 | E*TRADE Performance | `src/performance_ui.py` | `src/etrade_client.py` read-only transaction/portfolio/balance transport | Risk/GEX/OAuth/order files |
+| Fixed Income | `src/fixed_income_ui.py` | `src/fixed_income.py` analytics; unchanged `src/etrade_client.py` transport and read-only Acquisition history cache | OAuth, Acquisition writes/FIFO, Performance, Risk/GEX/Holdings, shared theme |
 | Networth | `src/networth_ui.py` | `src/networth.py` Plaid/balance-sheet service, `src/networth_store.py` encrypted private storage, `src/networth_email.py` balance-sheet emails, `scripts/sync_networth.py` scheduled worker, `src/components/networth_buckets_v1/index.html` account classification buckets | E*TRADE, Risk/GEX/Holdings, terminal authentication/session files, shared theme |
 | Acquisition (shares FIFO/Pine + vertical history) | `src/acquisition_ui.py` | `src/components/acquisition_vertical_blotter_v1/index.html` header-filtered vertical table; existing `src/etrade_client.py` transactions/portfolio and Performance read-only normalization | Risk Sizing, Performance UI, OAuth, shared broker transport, GEX |
 | Top navigation | `src/tab_bar_v4.py` | `src/components/terminal_tabs_v3/` | Feature content renderers |
@@ -241,6 +242,16 @@ Production path:
 - E*TRADE transaction history is a rolling API window. Never label unavailable pre-window history as complete ITD; show the earliest loaded transaction and keep ALL-TIME explicitly coverage-aware until older history is seeded.
 - The 30-second live fragment refreshes current portfolio/balance data only while Performance is active. Historical transactions are session-cached until the user selects REFRESH PERFORMANCE.
 - Do not change Risk Sizing, GEX, Holdings, OAuth, or shared theme files for Performance-only work.
+
+## Fixed Income edit map
+
+Production path: `streamlit_app.py` → `src/fixed_income_ui.py` → `src/fixed_income.py` and unchanged read-only E*TRADE account/portfolio/balance/transaction methods.
+
+- Account preferences and reviewed CD/bond terms stay Fixed Income-local. The explicitly requested default is the unique Parminder account; unavailable/ambiguous matches require selection. Preserve explicit empty selections across reruns and feature visits.
+- Read a copy of the existing Acquisition history cache when available; never invoke its sync/archive writers from this feature. Page all API-available transactions, merge corrections by transaction ID, retain older cached rows, and advance coverage only after success. Keep coverage and snapshot times in the copyable client text.
+- Separate external deposits, current face principal, account cash, recorded paid interest and future estimates. Exclude stocks/options/equity funds. Unknown coupon, principal, maturity or currency must not become invented amounts; reviewed terms may fill broker omissions. A passed maturity date alone does not prove redemption or payment.
+- Simple ACT/365 CD estimates are estimates of future interest, not an exact final coupon or guaranteed return. Current gain/loss covers fixed-income positions only. Projected fixed-income plus account-cash value replaces current security market values with remaining par and future interest; never add historical paid interest twice.
+- Register only the new tab key, missing-only server/browser saved-order migration, standard shared header and dispatch. Preserve theme, OAuth, trading, Acquisition and other features.
 
 ## Networth edit map
 

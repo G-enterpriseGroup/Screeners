@@ -180,6 +180,10 @@
           }
         }
       }
+      if (allowed.includes("FIXED INCOME") && !out.includes("FIXED INCOME")) {
+        const acquisitionIndex = out.indexOf("ACQUISITION");
+        if (acquisitionIndex !== -1) out.splice(acquisitionIndex + 1, 0, "FIXED INCOME");
+      }
       if (allowed.includes("NETWORTH") && !out.includes("NETWORTH")) {
         const holdingsIndex = out.indexOf("HOLDINGS");
         if (holdingsIndex !== -1) out.splice(holdingsIndex + 1, 0, "NETWORTH");
