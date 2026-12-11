@@ -4343,3 +4343,16 @@ Append-only record of production fixes. Read this after `src/ARCHITECTURE.md` be
 - **Architecture guard:** PASS. **Implementation commit SHA:** 612cb7a8c5f53ee1fcaf9911c18d82446c393ac3. Managed reboot, health and actual final frontend acceptance are recorded only after observation.
 - **Lesson:** Distinguish cash, sweep deposits and purchasing power, and verify totals against the broker's independent account value. Reinvested principal is never new funding; incomplete cash activity never earns a confirmed reconciliation.
 
+
+
+- **2026-12-11 final PR #232 acceptance:** The approved merge235fe4f050ce9290f7b5509e21925bcdd0474a48 was pulled05:07:02UTC/updated05:07:05UTC. Managed Reboot produced fresh startup05:07:53UTC and new Uvicorn server05:08:14.638UTC; health200/ok05:08:38.160820UTC. After Raj unlocked and completed new-day broker authorization, an initial failed history refresh retained its checkpoint and visibly withheld the maturity projection; an ordinary REFRESH succeeded and coverage advanced through December11. The actual hosted blue/white message now shows the requested short bank names, blank CD spacing, Matured wording, cash reconciliation and full-period estimated maturity value. A private selected-account source export and downloaded client TXT exactly match the committed model, with no stale/error flags and only sub-cent broker rounding residual. Final COPIED feedback is observed; the earlier clear/paste round-trip is valid for the unchanged clipboard implementation. No client financial values are published here.
+
+## 2026-12-11 — Simplify returned amounts and distinguish Fixed Income totals
+
+- **Request / route / whitelist:** Raj requested removal of the literal (net) qualifier and green square markers on the totals. Reconfirmed streamlit_app.py → src/fixed_income_ui.py → src/fixed_income.py, read AGENTS/architecture/prior Fixed Income history, and limited the whitelist to src/fixed_income.py, tests/test_fixed_income.py and this append-only log.
+- **Cause / change:** The shared client text formatter used the unwanted qualifier and orange markers for both header and totals. Remove only the qualifier after returned cash and use green square emoji for all ten totals, preserving the orange summary header.
+- **Preserve / intentionally untouched:** Every amount, accounting formula, cash/NAV check, principal/interest distinction, maturity projection, bank-name shortening, spacing and data limitation remains unchanged. No UI owner, shared theme/CSS/config, navigation, authentication/OAuth/session, transport, orders, other feature or unrelated local work changes.
+- **Validation:** 70 focused model/UI/navigation checks PASS; all 13 enabled top-level tabs plus repeat/hidden-Muni/second-session smoke PASS; syntax, whitespace and complete scoped diff/peer audit PASS. Existing compact summary assertions verify one orange header, ten green totals and no (net). Regression data remains synthetic.
+- **Architecture guard:** PASS. **Implementation commit SHA:** ef741e06bc6491aed2f87851cfe5ccaaa77f7fa3. Managed reboot, health and final rendered acceptance are recorded after observation.
+- **Lesson:** Apply client wording and marker changes in the formatter only; a presentation request does not authorize calculation or global appearance changes.
+
