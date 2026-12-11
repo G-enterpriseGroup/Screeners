@@ -41,6 +41,20 @@ class Client:
 
 
 class SnapshotTest(unittest.TestCase):
+
+    def test_message_preview_escapes_html_and_marks_subtotals_and_grand_value(self):
+        text = ('Synthetic <script>alert("unsafe")</script> & client\n'
+                'TOTAL INCOME PAID: $4.00\n'
+                '💰 ESTIMATED PORTFOLIO\nAFTER DEC 10, 2027 MATURITY\n'
+                '~$5.00 <img src=x onerror="unsafe">')
+        html = ui._message_html(text)
+        self.assertNotIn("<script>", html)
+        self.assertNotIn("<img ", html)
+        self.assertIn('&lt;script&gt;alert(&quot;unsafe&quot;)&lt;/script&gt; &amp; client', html)
+        self.assertIn('<span class="fi-total">TOTAL INCOME PAID: $4.00</span>', html)
+        self.assertIn('<span class="fi-grand-heading">💰 ESTIMATED PORTFOLIO</span>', html)
+        self.assertIn('<span class="fi-grand-value">~$5.00 &lt;img', html)
+
     def test_source_export_contains_only_selected_financial_sources(self):
         import json
         snapshot = {"portfolio": [{"quantity": 10000}], "balance": {"Computed": {"cashBalance": 12}},
@@ -207,6 +221,42 @@ render_fixed_income(st.session_state['_fixture_client'], vault_key='fixture')
             self.assertEqual(len(app.text_area), 0)
             app.run()
             self.assertEqual(app.selectbox[0].value, "")
+
+
+    def test_clipboard_and_download_omit_footer_while_review_retains_source_notes(self):
+        script = '''
+import streamlit as st
+from tests.test_fixed_income_ui import Client
+from src.fixed_income_ui import render_fixed_income
+st.session_state['etrade_accounts'] = [{'accountIdKey':'synthetic','accountName':'Parminder Synthetic','accountId':'00001234'}]
+render_fixed_income(Client(), vault_key='synthetic-equations')
+'''
+        downloads = []
+        native_download = ui.st.download_button
+        def capture_download(label, data, *args, **kwargs):
+            downloads.append((label, data))
+            return native_download(label, data, *args, **kwargs)
+        with (patch.object(ui, "_archived_history", return_value=None),
+              patch.object(ui, "_copy_text") as copy,
+              patch.object(ui.st, "download_button", side_effect=capture_download)):
+            app = AppTest.from_string(script, default_timeout=30).run()
+        self.assertFalse(app.exception, [e.message for e in app.exception])
+        text = app.text_area[0].value
+        self.assertEqual(copy.call_args.kwargs["data"], text)
+        self.assertEqual(dict(downloads)["DOWNLOAD CLIENT TEXT"], text)
+        for footer in ("Data:", "As of", "History:", "History synced", "ACT/365", "earlier deposits"):
+            self.assertNotIn(footer, text)
+        review = next(block for block in app.expander if block.label == "FIXED INCOME HOLDINGS + INTEREST REVIEW")
+        notes = "\n".join(caption.value for caption in review.get("caption"))
+        self.assertIn("History synced", notes)
+        self.assertIn("History:", notes)
+        self.assertIn("ACT/365 from settlement", notes)
+        self.assertIn("earlier deposits and interest may be unavailable", notes)
+        previews = [element.value for element in app.get("html") if 'class="fi-client-message"' in element.value]
+        self.assertEqual(len(previews), 1)
+        self.assertIn('class="fi-total"', previews[0])
+        self.assertIn('class="fi-grand-heading"', previews[0])
+        self.assertIn('class="fi-grand-value"', previews[0])
 
 
 if __name__ == "__main__":

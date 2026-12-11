@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+from decimal import Decimal
 import json
 import math
 import re
@@ -666,10 +667,34 @@ def _money(value):
     return "Unavailable" if value is None else f"${value:,.2f}" if value >= 0 else f"-${abs(value):,.2f}"
 
 
+def _addition(values, total, *, estimated=()):
+    if total is None or any(value is None for value in values):
+        return ""
+    values = values or [0.0]
+    parts = []
+    for index, value in enumerate(values):
+        amount = ("~" if index in estimated else "") + _money(abs(value))
+        parts.append(("-" if value < 0 and index == 0 else "- " if value < 0 else "" if index == 0 else "+ ") + amount)
+    displayed_sum = sum((Decimal(f"{value:.2f}") for value in values), Decimal(0))
+    rounding = Decimal(f"{total:.2f}") - displayed_sum
+    if rounding:
+        parts.append(("+ " if rounding > 0 else "- ") + _money(abs(rounding)) + " rounding")
+    return "(" + " ".join(parts) + ")"
+
+
 def format_summary(report, account_name):
     def estimate(value):
         return f"~{_money(value)}" if value is not None else "Unavailable"
 
+    def paid(value):
+        return _money(value) + (" ✅" if value is not None and value > 0 else "")
+
+    def equation(values, total, *, estimated=()):
+        text = _addition(values, total, estimated=estimated)
+        if text:
+            lines.append(text)
+
+    rule = "________________________"
     lines = ["🟧 CD + Portfolio Summary", account_name.replace(" // ", " · "), "",
              f"Total Portfolio Value (fixed income + cash): {_money(report['fixed_income_cash_value'])}",
              f"CD/Bond Principal: {_money(report['principal'])}",
@@ -693,62 +718,51 @@ def format_summary(report, account_name):
             lines.extend([f"{issuer} {coupon} — {status} {maturity}",
                           f"Principal {_money(row['principal'])}; estimated unpaid interest at maturity {estimate(row.get('estimated_maturity_interest'))}"])
             if row["paid_interest"] != 0:
-                lines.append(f"Interest already paid: {_money(row['paid_interest'])}")
+                lines.append(f"Interest already paid: {paid(row['paid_interest'])}")
         else:
             status = "matured ✅" if row["status"] == "Redeemed" else "historical"
             maturity = f" {row['maturity']:%b %d, %Y}" if row["maturity"] else ""
+            check = " ✅" if row["paid_interest"] is not None and row["paid_interest"] > 0 else ""
             lines.extend([f"{issuer} {coupon} — {status}{maturity}",
-                          f"{_money(row['principal_returned'])} returned + {_money(row['paid_interest'])} interest paid"])
+                          f"{_money(row['principal_returned'])} returned + {_money(row['paid_interest'])} interest paid{check}"])
         lines.append("")
     for row in report["instruments"]:
         if row["kind"] in _FUND_KINDS:
             value = f"{_money(row['market_value'])} value; " if row["held"] else ""
-            lines.append(f"{row['id']} — {value}{_money(row['paid_interest'])} distributions paid")
-    lines.extend(["", f"🟩 CD Interest Paid: {_money(report['paid_cd_interest'])}",
-                  f"🟩 Fund Income Paid: {_money(report['paid_fund_distributions'])} (Treasury {_money(report['treasury_fund_distributions'])}; bond {_money(report['bond_fund_distributions'])})",
-                  f"🟩 Cash/Sweep Interest: {_money(report['cash_interest'])}",
-                  f"🟩 Total Income Paid: {_money(report['total_paid_income'])}",
-                  f"🟩 Current Fixed Income Gain/Loss: {_money(report['unrealized_gain_loss'])} (unrealized)",
-                  f"🟩 Realized Gain/Loss: {_money(report['realized_gain_loss'])}",
-                  f"🟩 Total Gain/Loss: {_money(report['total_gain_loss'])}",
-                  f"🟩 Upcoming CD Interest: {estimate(report['next_maturity_interest'])} estimated unpaid at next maturity",
-                  f"🟩 Total CD Interest: {estimate(_sum_complete([report['paid_cd_interest'], report['next_maturity_interest']]))} (paid + next estimate)"])
-    next_date = f"{report['next_maturity_date']:%b %d, %Y}" if report["next_maturity_date"] else "date unconfirmed"
-    lines.append(f"🟩 Estimated Portfolio After {next_date} Maturity: {estimate(report['next_maturity_value'])}")
+            check = " ✅" if row["paid_interest"] is not None and row["paid_interest"] > 0 else ""
+            lines.append(f"{row['id']} — {value}{_money(row['paid_interest'])} distributions paid{check}")
+    lines.extend(["", f"CD Interest Paid: {paid(report['paid_cd_interest'])}"])
+    equation([row["paid_interest"] for row in report["instruments"] if row["kind"] == "CD" and row["paid_interest"] != 0], report["paid_cd_interest"])
+    lines.append(f"Fund Income Paid: {paid(report['paid_fund_distributions'])}")
+    equation([report["treasury_fund_distributions"], report["bond_fund_distributions"]], report["paid_fund_distributions"])
+    lines.append(f"Cash/Sweep Interest: {paid(report['cash_interest'])}")
     if report["government_interest"] != 0 or report["other_fixed_income_interest"] != 0:
-        lines.append(f"Government bond interest {_money(report['government_interest'])}; other bond interest {_money(report['other_fixed_income_interest'])}")
+        lines.append(f"Government bond interest {paid(report['government_interest'])}; other bond interest {paid(report['other_fixed_income_interest'])}")
+    lines.extend(["", f"TOTAL INCOME PAID: {paid(report['total_paid_income'])}", rule])
+    equation([report[key] for key in ("paid_cd_interest", "paid_fund_distributions", "cash_interest", "government_interest", "other_fixed_income_interest") if report[key] != 0], report["total_paid_income"])
+    lines.extend(["", f"Current Fixed Income Gain/Loss: {_money(report['unrealized_gain_loss'])} (unrealized)",
+                  f"Realized Gain/Loss: {_money(report['realized_gain_loss'])}",
+                  f"TOTAL GAIN/LOSS: {_money(report['total_gain_loss'])}", rule])
+    equation([report["realized_gain_loss"], report["unrealized_gain_loss"]], report["total_gain_loss"])
+    total_cd = _sum_complete([report["paid_cd_interest"], report["next_maturity_interest"]])
+    lines.extend(["", f"Upcoming CD Interest: {estimate(report['next_maturity_interest'])} estimated unpaid at next maturity",
+                  "", f"TOTAL CD INTEREST (ESTIMATED): {estimate(total_cd)}", rule])
+    equation([report["paid_cd_interest"], report["next_maturity_interest"]], total_cd, estimated=(1,))
     if any(row["redeemed_date"] for row in report["instruments"] if row["kind"] == "CD"):
-        lines.append("Deposit totals exclude reinvested CD principal.")
+        lines.extend(["", "Deposit totals exclude reinvested CD principal."])
     if report["reconciled"]:
-        change = report["total_gain_loss"]
-        signed = f"+ {_money(change)} gains" if change >= 0 else f"− {_money(-change)} losses"
-        lines.append(f"Balance check: {_money(report['net_funding'])} net funding + {_money(report['total_paid_income'])} income {signed} = {_money(report['fixed_income_cash_value'])} current value.")
+        lines.append("Current balance:")
+        equation([report["net_funding"], report["total_paid_income"], report["total_gain_loss"]], report["fixed_income_cash_value"])
+        lines.append(f"= {_money(report['fixed_income_cash_value'])}")
     else:
         difference = report["reconciliation_difference"]
         detail = f" ({_money(difference)} difference)" if difference is not None else ""
         lines.append(f"Balance check pending{detail}; confirm cash and history before sharing.")
-    lines.extend(["", f"As of {report['as_of']:%b %d, %Y} • History: {report['covered_from']:%b %d, %Y}–{report['covered_through']:%b %d, %Y}",
-                  "Available records only; earlier deposits and interest may be unavailable.",
-                  "Maturity estimates use ACT/365 from settlement, less interest already paid; actual payment may differ.",
-                  "Other holdings stay at current values; no new cash flows or future fund distributions assumed.",
-                  "Final CD payment requires confirmed terms."])
-    material = []
-    for warning in report["warnings"]:
-        lower = warning.lower()
-        if lower.startswith(("transaction totals", "amounts assume", "future interest", "maturity cash projection", "balance reconciliation")):
-            continue
-        if "unposted fund" in lower or "unidentified fund" in lower:
-            warning = "Pending or unidentified fund payments are excluded."
-        elif "non-usd" in lower or "currency" in lower:
-            warning = "Non-USD or conflicting-currency amounts are excluded; affected totals are unavailable."
-        elif "other account holdings" in lower:
-            warning = "Other holdings are excluded; cash and deposits are account-wide."
-        elif "missing broker values" in lower:
-            warning = "Some security details are unavailable; confirm them before sharing."
-        elif "unclassified funds" in lower:
-            warning = "Only SGOV and VRIG funds are classified; other funds are excluded."
-        elif "unmatched interest" in lower:
-            warning = "Unmatched interest is excluded pending confirmation."
-        material.append(warning)
-    lines.extend(dict.fromkeys(material))
+    if report["next_maturity_value"] is not None:
+        next_cds = [row for row in report["instruments"] if row["held"] and row["kind"] == "CD" and row["maturity"] == report["next_maturity_date"]]
+        other = [row["market_value"] for row in report["instruments"] if row["held"] and row not in next_cds]
+        lines.extend(["", "At next maturity:"])
+        equation([_sum_complete([row["principal"] for row in next_cds]), report["next_maturity_interest"], *other, report["cash"]], report["next_maturity_value"], estimated=(1,))
+    next_date = f"{report['next_maturity_date']:%b %d, %Y}".upper() if report["next_maturity_date"] else "DATE UNCONFIRMED"
+    lines.extend(["", rule, "💰 ESTIMATED PORTFOLIO", f"AFTER {next_date} MATURITY", estimate(report["next_maturity_value"]), rule])
     return "\n".join(lines)

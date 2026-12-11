@@ -40,12 +40,23 @@ box-sizing:border-box;width:100%;max-width:820px;margin:0;padding:22px 24px;
 border-radius:22px 22px 5px 22px!important;background:#075adb;color:#ffffff!important;
 -webkit-text-fill-color:#ffffff!important;font:650 17px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;
 white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}
+.st-key-fixed_income_root .fi-client-message .fi-total {font-weight:900;text-decoration:underline;text-underline-offset:3px}
+.st-key-fixed_income_root .fi-client-message .fi-grand-heading {font-weight:900}
+.st-key-fixed_income_root .fi-client-message .fi-grand-value {font-size:clamp(26px,5vw,34px);font-weight:900;line-height:1.25}
 </style>
 """
 
 
 def _message_html(text: str) -> str:
-    return '<div class="fi-client-message" role="region" aria-label="Client message preview">' + escape(text) + '</div>'
+    lines = text.split("\n")
+    content = []
+    for index, line in enumerate(lines):
+        css = ("fi-total" if line.startswith("TOTAL ") else
+               "fi-grand-heading" if line == "💰 ESTIMATED PORTFOLIO" else
+               "fi-grand-value" if index and lines[index - 1].startswith("AFTER ") and lines[index - 1].endswith(" MATURITY") else "")
+        value = escape(line)
+        content.append(f'<span class="{css}">{value}</span>' if css else value)
+    return '<div class="fi-client-message" role="region" aria-label="Client message preview">' + "\n".join(content) + '</div>'
 
 
 _copy_text = st.components.v2.component(
@@ -355,7 +366,6 @@ def render_fixed_income(
         stale = any(snapshot.get(resource + "_stale") for resource in ("portfolio", "balance"))
         if stale or errors or snapshot.get("history_error"):
             text = "PRIOR / INCOMPLETE SNAPSHOT — review data limitations before sharing.\n" + "\n".join(errors) + "\n\n" + text
-        text += "\n\nData: " + provenance
         with st.expander("EDIT / SELECT CLIENT MESSAGE", expanded=False):
             visible_text = st.text_area(
                 "CLIENT SUMMARY", text, height=340,
@@ -371,6 +381,10 @@ def render_fixed_income(
             st.html(_message_html(visible_text))
         with st.expander("FIXED INCOME HOLDINGS + INTEREST REVIEW"):
             st.caption(provenance)
+            st.caption(f"As of {today:%b %d, %Y} | History: {history['covered_from']:%b %d, %Y}–{history['covered_through']:%b %d, %Y}")
+            st.caption("Maturity estimates use ACT/365 from settlement, less interest already paid. Other holdings stay at current values; no new cash flows or future fund distributions are assumed. Actual payments may differ.")
+            for warning in report["warnings"]:
+                st.caption(warning)
             frame = pd.DataFrame(report["instruments"])
             if not frame.empty:
                 frame["status"] = frame["status"].replace({"Redeemed": "Matured"})

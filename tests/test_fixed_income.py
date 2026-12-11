@@ -179,10 +179,10 @@ class FixedIncomeTests(unittest.TestCase):
         self.assertIn("4.00%", text)
         self.assertIn("Dec 10, 2027", text)
         self.assertIn("Account Cash", text)
-        self.assertIn("earlier deposits and interest may be unavailable", text)
-        self.assertIn("ACT/365 from settlement, less interest already paid", text)
-        self.assertIn("cash and deposits are account-wide", text)
-        self.assertIn("non-usd", text.casefold())
+        self.assertNotIn("earlier deposits and interest may be unavailable", text)
+        self.assertNotIn("ACT/365", text)
+        self.assertTrue(any("not allocated exclusively" in warning for warning in result["warnings"]))
+        self.assertTrue(any("non-USD" in warning for warning in result["warnings"]))
 
     def test_combined_redemption_never_counts_principal_as_interest(self):
         row = transaction(1, "REDEMPTION", 10400, "123456AB7", "CD matured principal and interest", "BOND")
@@ -366,8 +366,8 @@ class FixedIncomeTests(unittest.TestCase):
         self.assertEqual(result["total_paid_income"], 44)
         self.assertEqual(result["projected_value"], 11600)
         text = format_summary(result, "Synthetic Client")
-        self.assertIn("ACT/365 from settlement, less interest already paid", text)
-        self.assertIn("no new cash flows or future fund distributions assumed", text)
+        self.assertNotIn("ACT/365", text)
+        self.assertNotIn("future fund distributions assumed", text)
         self.assertNotIn("iShares 0-3 Month Treasury Bond ETF — coupon unavailable", text)
 
     def test_unposted_fund_duplicates_do_not_add_to_posted_income(self):
@@ -412,18 +412,18 @@ class FixedIncomeTests(unittest.TestCase):
         self.assertIn("Synthetic Old 3.00% — matured ✅ Jan 01, 2026", text)
         self.assertNotIn("redeemed", text.lower())
         self.assertNotIn("Synthetic Old Bank", text)
-        self.assertIn("$25.00 interest paid\n\nExample Bank 4.00%", text)
+        self.assertIn("$25.00 interest paid ✅\n\nExample Bank 4.00%", text)
         self.assertIn("$25.00 interest paid", text)
-        self.assertIn("🟩 CD Interest Paid: $25.00", text)
+        self.assertIn("CD Interest Paid: $25.00", text)
         self.assertNotIn("(net)", text)
         self.assertEqual(text.count("🟧"), 1)
-        self.assertEqual(text.count("🟩"), 10)
-        self.assertIn("🟩 Upcoming CD Interest: Unavailable estimated unpaid at next maturity", text)
-        self.assertIn("Final CD payment requires confirmed terms", text)
-        self.assertIn("earlier deposits and interest may be unavailable", text)
+        self.assertNotIn("🟩", text)
+        self.assertIn("Upcoming CD Interest: Unavailable estimated unpaid at next maturity", text)
+        self.assertNotIn("Final CD payment requires confirmed terms", text)
+        self.assertNotIn("earlier deposits and interest may be unavailable", text)
         self.assertNotIn("Projected cash after", text)
         self.assertNotIn("Interest paid in loaded history", text)
-        self.assertLessEqual(len(text.splitlines()), 38)
+        self.assertLessEqual(len(text.splitlines()), 52)
 
     def test_matured_cd_returned_principal_and_fully_closed_fund_cash_gain_reconcile(self):
         rows, positions = reconciled_book()
@@ -441,7 +441,7 @@ class FixedIncomeTests(unittest.TestCase):
         text = format_summary(result, "Synthetic Client")
         self.assertIn("$1,000.00 returned + $40.00 interest paid", text)
         self.assertIn("Deposit totals exclude reinvested CD principal", text)
-        self.assertIn("Balance check: $1,000.00 net funding + $40.00 income − $8.00 losses = $1,032.00 current value", text)
+        self.assertIn("Current balance:\n($1,000.00 + $40.00 - $8.00)\n= $1,032.00", text)
 
     def test_partial_open_sales_and_missing_opening_basis_do_not_guess_realized_gain(self):
         rows = [capital_transaction(1, "Bought", -200, "SGOV", 2, security="EQ"),
@@ -475,7 +475,7 @@ class FixedIncomeTests(unittest.TestCase):
         self.assertFalse(result["reconciled"])
         text = format_summary(result, "Synthetic Client")
         self.assertIn("Balance check pending (-$1.00 difference)", text)
-        self.assertNotIn("Balance check:", text)
+        self.assertNotIn("Current balance:", text)
 
     def test_combined_coupon_redemption_splits_principal_and_does_not_add_income_twice(self):
         buy = capital_transaction(1, "Bought", -1000, "987654AB7", 1000, "Synthetic CD 4.00 DUE 12/10/2026")
@@ -618,9 +618,9 @@ class FixedIncomeTests(unittest.TestCase):
         self.assertEqual(result["next_maturity_value"], 1073)
         self.assertEqual(result["next_maturity_value"], 38 + 99 + 900 + 36)
         text = format_summary(result, "Synthetic Client")
-        self.assertIn("🟩 Estimated Portfolio After Dec 10, 2027 Maturity: ~$1,073.00", text)
-        self.assertIn("🟩 Upcoming CD Interest: ~$36.00 estimated unpaid at next maturity", text)
-        self.assertIn("🟩 Total CD Interest: ~$76.00 (paid + next estimate)", text)
+        self.assertIn("💰 ESTIMATED PORTFOLIO\nAFTER DEC 10, 2027 MATURITY\n~$1,073.00", text)
+        self.assertIn("Upcoming CD Interest: ~$36.00 estimated unpaid at next maturity", text)
+        self.assertIn("TOTAL CD INTEREST (ESTIMATED): ~$76.00\n________________________\n($40.00 + ~$36.00)", text)
 
     def test_next_maturity_uses_full_settled_period_and_deducts_current_cd_paid_interest_once(self):
         rows, positions = reconciled_book()
@@ -637,7 +637,7 @@ class FixedIncomeTests(unittest.TestCase):
         self.assertNotAlmostEqual(result["next_maturity_interest"], 900 * .04)
         text = format_summary(result, "Synthetic Client")
         self.assertIn("Interest already paid: $9.00", text)
-        self.assertIn("less interest already paid", text)
+        self.assertIn("Interest already paid: $9.00 ✅", text)
 
     def test_next_maturity_holds_later_cd_and_fund_values_flat(self):
         rows, positions = reconciled_book()
@@ -653,7 +653,7 @@ class FixedIncomeTests(unittest.TestCase):
         self.assertEqual(result["next_maturity_interest"], 36)
         self.assertEqual(result["next_maturity_value"], 38 + 99 + 498 + 900 + 36)
         self.assertEqual(result["next_maturity_value"], 1571)
-        self.assertIn("Other holdings stay at current values", format_summary(result, "Synthetic Client"))
+        self.assertIn("($900.00 + ~$36.00 + $498.00 + $99.00 + $38.00)", format_summary(result, "Synthetic Client"))
 
     def test_next_maturity_combines_only_cds_in_the_same_first_maturity_bucket(self):
         rows, positions = reconciled_book()
@@ -684,7 +684,7 @@ class FixedIncomeTests(unittest.TestCase):
                 self.assertIsNone(result["next_maturity_interest"])
                 self.assertIsNone(result["next_maturity_value"])
                 text = format_summary(result, "Synthetic Client")
-                self.assertIn("Estimated Portfolio After Dec 10, 2027 Maturity: Unavailable", text)
+                self.assertIn("💰 ESTIMATED PORTFOLIO\nAFTER DEC 10, 2027 MATURITY\nUnavailable", text)
 
     def test_next_maturity_rejects_manual_remaining_estimate_as_confirmed_projection(self):
         rows, positions = reconciled_book()
@@ -693,6 +693,84 @@ class FixedIncomeTests(unittest.TestCase):
         self.assertTrue(result["reconciled"])
         self.assertIsNone(result["next_maturity_interest"])
         self.assertIsNone(result["next_maturity_value"])
+
+
+    def test_client_equations_show_actual_paid_components_and_next_maturity_cash(self):
+        rows, positions = reconciled_book()
+        rows.extend([transaction(9, "Interest Income", 9, "123456AB7"),
+                     transaction(10, "Dividend", 2.5, "SGOV", security="EQ"),
+                     transaction(11, "Dividend", 1.5, "VRIG", security="EQ"),
+                     transaction(12, "Interest Income", .25, description="CASH INTEREST SWEEP")])
+        result = report(rows, positions, balance={"Computed": {"cashBalance": 51.25}})
+        self.assertTrue(result["reconciled"])
+        self.assertEqual(result["next_maturity_value"], 1077.25)
+        text = format_summary(result, "Synthetic Client")
+        self.assertNotIn("🟩", text)
+        self.assertNotIn("−", text)
+        for equation in (
+            "CD Interest Paid: $49.00 ✅\n($40.00 + $9.00)",
+            "Fund Income Paid: $4.00 ✅\n($2.50 + $1.50)",
+            "TOTAL INCOME PAID: $53.25 ✅\n________________________\n($49.00 + $4.00 + $0.25)",
+            "TOTAL GAIN/LOSS: -$8.00\n________________________\n(-$2.00 - $6.00)",
+            "TOTAL CD INTEREST (ESTIMATED): ~$76.00\n________________________\n($49.00 + ~$27.00)",
+            "At next maturity:\n($900.00 + ~$27.00 + $99.00 + $51.25)",
+        ):
+            self.assertIn(equation, text)
+        for line in text.splitlines():
+            if "Upcoming CD Interest" in line or "TOTAL CD INTEREST (ESTIMATED)" in line or "estimated unpaid interest at maturity" in line or line.startswith("~$"):
+                self.assertNotIn("✅", line)
+        self.assertTrue(text.endswith("💰 ESTIMATED PORTFOLIO\nAFTER DEC 10, 2027 MATURITY\n~$1,077.25\n________________________"))
+        for footer in ("As of", "History:", "ACT/365", "actual payment may differ", "Final CD payment", "Amounts assume", "earlier deposits"):
+            self.assertNotIn(footer, text)
+
+    def test_client_equations_explain_rounding_of_displayed_cents(self):
+        rows = [transaction(1, "Interest Income", .004, "123456AB7"),
+                transaction(2, "Interest Income", .004, "234567AB8")]
+        result = report(rows, [position(), position("234567AB8")])
+        self.assertAlmostEqual(result["paid_cd_interest"], .008)
+        text = format_summary(result, "Synthetic Client")
+        self.assertIn("CD Interest Paid: $0.01 ✅\n($0.00 + $0.00 + $0.01 rounding)", text)
+
+    def test_client_gain_equation_uses_subtraction_for_negative_components(self):
+        rows, positions = reconciled_book()
+        rows[5]["amount"] = 103
+        result = report(rows, positions, balance={"Computed": {"cashBalance": 43}})
+        self.assertTrue(result["reconciled"])
+        self.assertEqual(result["realized_gain_loss"], 3)
+        self.assertEqual(result["total_gain_loss"], -3)
+        text = format_summary(result, "Synthetic Client")
+        self.assertIn("TOTAL GAIN/LOSS: -$3.00\n________________________\n($3.00 - $6.00)", text)
+        self.assertNotIn("+ -$", text)
+        self.assertNotIn("TOTAL GAIN/LOSS: -$3.00 ✅", text)
+        rows[5]["amount"] = 98.76
+        negative = report(rows, positions, balance={"Computed": {"cashBalance": 38.76}})
+        self.assertTrue(negative["reconciled"])
+        self.assertIn("(-$1.24 - $6.00)", format_summary(negative, "Synthetic Client"))
+
+    def test_client_unknown_totals_have_no_fabricated_equations_or_paid_checks(self):
+        result = report([transaction(1, "Interest Income", None, "123456AB7")], [position()])
+        text = format_summary(result, "Synthetic Client")
+        lines = text.splitlines()
+        for label in ("CD Interest Paid: Unavailable", "TOTAL INCOME PAID: Unavailable", "TOTAL GAIN/LOSS: Unavailable", "TOTAL CD INTEREST (ESTIMATED): Unavailable"):
+            index = lines.index(label)
+            following = next((line for line in lines[index + 1:] if line and line != "________________________"), "")
+            self.assertFalse(following.startswith("("))
+            self.assertNotIn("✅", lines[index])
+        for line in lines:
+            if "Unavailable" in line or "$0.00" in line:
+                self.assertNotIn("✅", line)
+        self.assertTrue(text.endswith("💰 ESTIMATED PORTFOLIO\nAFTER DEC 10, 2027 MATURITY\nUnavailable\n________________________"))
+        self.assertNotIn("At next maturity:", text)
+
+
+    def test_current_balance_equation_explains_subcent_source_rounding(self):
+        rows, positions = reconciled_book()
+        positions[0]["marketValue"] = 895.006
+        result = report(rows, positions, balance={"Computed": {"cashBalance": 38}})
+        self.assertTrue(result["reconciled"])
+        self.assertAlmostEqual(result["reconciliation_difference"], .006)
+        text = format_summary(result, "Synthetic Client")
+        self.assertIn("Current balance:\n($1,000.00 + $40.00 - $8.00 + $0.01 rounding)\n= $1,032.01", text)
 
 
 if __name__ == "__main__":
