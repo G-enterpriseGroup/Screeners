@@ -156,11 +156,11 @@ class FixedIncomeTests(unittest.TestCase):
         text = format_summary(result, "Example Client")
         self.assertIn("4.00%", text)
         self.assertIn("Dec 10, 2027", text)
-        self.assertIn("Account cash", text)
+        self.assertIn("Account Cash", text)
         self.assertIn("earlier deposits and interest may be unavailable", text)
-        self.assertIn("excludes already accrued interest", text)
-        self.assertIn("not allocated exclusively", text)
-        self.assertIn("non-USD", text)
+        self.assertIn("excludes accrued interest", text)
+        self.assertIn("cash and deposits are account-wide", text)
+        self.assertIn("non-usd", text.casefold())
 
     def test_combined_redemption_never_counts_principal_as_interest(self):
         row = transaction(1, "REDEMPTION", 10400, "123456AB7", "CD matured principal and interest", "BOND")
@@ -262,6 +262,139 @@ class FixedIncomeTests(unittest.TestCase):
         self.assertEqual(result["deposits"], 700)
         self.assertEqual(result["withdrawals"], 100)
         self.assertEqual(result["net_deposits"], 600)
+
+    def test_broker_bare_cd_coupon_requires_exact_valid_grammar(self):
+        raw = position(symbolDescription="Synthetic Bank CD 4.25 DUE 06/15/2027 0")
+        row = instrument_rows([], [raw])[0]
+        self.assertEqual(row["issuer"], "Synthetic Bank")
+        self.assertEqual(row["coupon"], 4.25)
+        self.assertEqual(row["maturity"], date(2027, 6, 15))
+        for text in ("Synthetic CD Rate:4250 27JN15", "Synthetic CD 4.25 DUE 99/99/2027",
+                     "Synthetic CD 4.25 DUE 06/15/2027 CD 5.00 DUE 06/15/2027"):
+            self.assertIsNone(instrument_rows([], [position(symbolDescription=text)])[0]["coupon"])
+
+    def test_bare_current_cusip_inherits_exact_historical_cd_terms(self):
+        current = {"Product": {"symbol": "123456AB7", "securityType": "BOND"},
+                   "symbolDescription": "123456AB7", "quantity": 12000,
+                   "pricePaid": 100, "totalCost": 12000, "marketValue": 11980}
+        purchase = transaction(1, "BOUGHT", -12000, "123456AB7", "Synthetic Bank CD 4.25 DUE 06/15/2027 0", "BOND")
+        result = report([purchase], [current])
+        row = result["instruments"][0]
+        self.assertEqual((row["kind"], row["issuer"], row["coupon"], row["principal"]), ("CD", "Synthetic Bank", 4.25, 12000))
+        self.assertEqual(row["maturity"], date(2027, 6, 15))
+        self.assertIsNotNone(result["projected_value"])
+        current["Product"]["securitySubType"] = "CORPORATE"
+        row = report([purchase], [current])["instruments"][0]
+        self.assertEqual(row["kind"], "Bond")
+        self.assertEqual(row["issuer"], "123456AB7")
+        self.assertIsNone(row["coupon"])
+        self.assertIsNone(row["principal"])
+        current["Product"]["securityType"] = "EQ"
+        self.assertFalse(any(row["held"] for row in report([purchase], [current])["instruments"]))
+
+    def test_cd_face_quantity_needs_independent_percent_price_cost_reconciliation(self):
+        raw = position(quantity=12000, pricePaid=101.5, totalCost=12180)
+        raw.pop("principalAmount")
+        self.assertEqual(instrument_rows([], [raw])[0]["principal"], 12000)
+        for changes in ({"quantity": 12}, {"pricePaid": 1.015}, {"totalCost": 12000},
+                        {"quantity": -12000}, {"pricePaid": None}, {"totalCost": None}):
+            self.assertIsNone(instrument_rows([], [{**raw, **changes}])[0]["principal"])
+
+    def test_online_account_transfers_are_transparent_funding_components(self):
+        rows = [transaction(1, "Online Transfer", 9000, description="ACH DEPOSIT"),
+                transaction(2, "Online Transfer", 1000, description="TRANSFER FROM XXXXX1111"),
+                transaction(3, "Online Transfer", -200, description="TRANSFER TO XXXXX2222"),
+                transaction(4, "Online Transfer", 800, description="TRNSFR MARGIN TO CASH"),
+                transaction(5, "Online Transfer", 700, description="INTERNAL FUND TRANSFER FROM XXXXX1111"),
+                transaction(6, "Online Transfer", 600, description="SECURITIES TRANSFER FROM XXXXX1111")]
+        result = report(rows)
+        self.assertEqual((result["deposits"], result["incoming_transfers"], result["outgoing_transfers"]), (9000, 1000, 200))
+        self.assertEqual(result["total_funding"], 10000)
+        self.assertEqual(result["total_outflows"], 200)
+        self.assertEqual(result["net_funding"], 9800)
+        text = format_summary(result, "Synthetic Client")
+        self.assertIn("Total Deposits + Incoming Transfers: $10,000.00", text)
+        self.assertIn("Deposits $9,000.00 + account transfers $1,000.00", text)
+
+    def test_fund_description_is_not_an_unidentified_direct_treasury(self):
+        rows = [transaction(1, "Dividend", 2, description="ISHARES SYNTHETIC TREASURY BND"),
+                transaction(2, "Dividend", 3, description="SYNTHETIC BOND ETF")]
+        result = report(rows)
+        self.assertEqual(result["instruments"], [])
+        self.assertEqual(result["government_interest"], 0)
+        self.assertTrue(any("Unidentified fund" in warning for warning in result["warnings"]))
+
+    def test_supported_fund_values_income_and_direct_maturity_estimate_stay_separate(self):
+        fund = {"Product": {"symbol": "SGOV", "securityType": "EQ"}, "quantity": 2,
+                "marketValue": 199, "totalCost": 200, "totalGain": -1}
+        settled = transaction(2, "Dividend", 2.5, "SGOV", "Treasury fund", "EQ")
+        settled["postDate"] = settled["brokerage"]["settlementDate"] = 1796907600000
+        bond_fund = transaction(3, "Dividend", 1.5, "VRIG", "Variable rate fund", "EQ")
+        bond_fund["postDate"] = bond_fund["brokerage"]["settlementDate"] = 1796907600000
+        cd_interest = transaction(1, "INTEREST", 40, "123456AB7")
+        result = report([cd_interest, settled, bond_fund], [position(), fund])
+        self.assertEqual(result["fixed_income_value"], 10099)
+        self.assertEqual(result["fund_market_value"], 199)
+        self.assertEqual(result["principal"], 10000)
+        self.assertEqual(result["unrealized_gain_loss"], -101)
+        self.assertEqual(result["paid_cd_interest"], 40)
+        self.assertEqual(result["paid_fund_distributions"], 4)
+        self.assertEqual(result["treasury_fund_distributions"], 2.5)
+        self.assertEqual(result["bond_fund_distributions"], 1.5)
+        self.assertEqual(result["total_paid_income"], 44)
+        self.assertEqual(result["projected_value"], 11600)
+        text = format_summary(result, "Synthetic Client")
+        self.assertIn("excludes accrued", text)
+        self.assertIn("excludes funds", text)
+        self.assertNotIn("iShares 0-3 Month Treasury Bond ETF — coupon unavailable", text)
+
+    def test_unposted_fund_duplicates_do_not_add_to_posted_income(self):
+        rows = [transaction(1, "Dividend", 2.5, "SGOV", "Treasury fund", "EQ"),
+                transaction(2, "Dividend", 2.5, description="ISHARES SYNTHETIC TREASURY BND"),
+                transaction(3, "Dividend", 2.5, "SGOV", "Treasury fund", "EQ")]
+        for row in rows:
+            row["postDate"] = row["brokerage"]["settlementDate"] = 0
+        rows[2]["postDate"] = rows[2]["brokerage"]["settlementDate"] = 1796907600000
+        result = report(rows)
+        self.assertEqual(result["paid_fund_distributions"], 2.5)
+        self.assertEqual(len(result["instruments"]), 1)
+        self.assertTrue(any("Unposted fund" in warning for warning in result["warnings"]))
+        self.assertTrue(any("Unidentified fund" in warning for warning in result["warnings"]))
+
+    def test_fund_review_cannot_create_fixed_principal_coupon_or_maturity(self):
+        fund = {"Product": {"symbol": "SGOV", "securityType": "EQ"}, "marketValue": 199, "totalCost": 200}
+        terms = [{"id": "SGOV", "kind": "CD", "principal": 50000, "coupon": 12,
+                  "maturity": "2027-01-01", "remaining_interest": 900}]
+        result = report(positions=[fund], terms=terms)
+        row = result["instruments"][0]
+        self.assertEqual(row["kind"], "Treasury fund")
+        for field in ("principal", "coupon", "maturity", "remaining_interest", "estimated_remaining_interest"):
+            self.assertIsNone(row[field])
+        self.assertEqual(result["principal"], 0)
+        self.assertEqual(result["projected_value"], 1200)
+
+    def test_cd_history_orders_before_current_maturities_and_unclassified_funds_warn(self):
+        past = transaction(1, "Redemption", 1000, "987654AB7", "Synthetic Old Bank CD 3.00 DUE 01/01/2026", "BOND")
+        unknown_fund = {"Product": {"symbol": "FAKE", "securityType": "EQ"}, "symbolDescription": "SYNTHETIC BOND ETF", "marketValue": 1000}
+        result = report([past], [position(), unknown_fund])
+        self.assertEqual(result["instruments"][0]["id"], "987654AB7")
+        self.assertEqual(result["fixed_income_value"], 9900)
+        self.assertTrue(any("SGOV and VRIG only" in warning for warning in result["warnings"]))
+
+    def test_client_text_is_compact_and_distinguishes_paid_from_estimated_interest(self):
+        past = transaction(1, "Redemption", 1000, "987654AB7", "Synthetic Old Bank CD 3.00 DUE 01/01/2026", "BOND")
+        paid = transaction(2, "INTEREST", 25, "987654AB7")
+        result = report([past, paid], [position()])
+        text = format_summary(result, "Synthetic Client")
+        self.assertTrue(text.startswith("🟧 CD + Portfolio Summary\nSynthetic Client"))
+        self.assertIn("3.00% — matured / redeemed ✅ — $25.00 interest paid", text)
+        self.assertIn("🟧 CD Interest Paid: $25.00", text)
+        self.assertIn("🟧 Upcoming CD Interest: ~$400.00 estimated", text)
+        self.assertIn("Final CD payment requires confirmed terms", text)
+        self.assertIn("earlier deposits and interest may be unavailable", text)
+        self.assertNotIn("Projected cash after", text)
+        self.assertNotIn("Interest paid in loaded history", text)
+        self.assertLessEqual(len(text.splitlines()), 35)
 
 
 if __name__ == "__main__":
