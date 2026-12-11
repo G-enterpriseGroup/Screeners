@@ -169,7 +169,7 @@ def _load_snapshot(client: Any, vault_key: str, account_key: str, *, force: bool
         saved["loaded_at"] = time.time()
 
     history = saved.get("history")
-    history_due = force or not history or time.time() - history.get("synced_at", 0) > 12 * 3600
+    history_due = force or not history or history["covered_through"] < today or time.time() - history.get("synced_at", 0) > 12 * 3600
     if history_due and not offline:
         earliest = today - timedelta(days=729)
         start = max(earliest, history["covered_through"] - timedelta(days=7)) if history else earliest
@@ -373,6 +373,7 @@ def render_fixed_income(
             st.caption(provenance)
             frame = pd.DataFrame(report["instruments"])
             if not frame.empty:
+                frame["status"] = frame["status"].replace({"Redeemed": "Matured"})
                 frame = frame[["issuer", "kind", "status", "principal", "market_value", "paid_interest", "gain_loss"]]
             st.dataframe(frame.style.set_properties(**{"color": "#ffffff", "background-color": "#0a0a0a"}),
                          hide_index=True, width="stretch")

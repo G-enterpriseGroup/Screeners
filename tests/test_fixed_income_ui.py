@@ -76,6 +76,19 @@ class SnapshotTest(unittest.TestCase):
         self.assertEqual(len(self.state), 2)
         self.assertEqual(saved["history"]["covered_through"], date(2026, 12, 10))
 
+    def test_new_report_day_refreshes_recent_history_without_inventing_coverage(self):
+        self.load()
+        with patch.object(ui, "st", self.fake_st), patch.object(ui, "_archived_history", return_value=None):
+            saved, errors = ui._load_snapshot(self.client, "private-fixture", "parminder", today=date(2026, 12, 11))
+            self.assertFalse(errors)
+            self.assertEqual(saved["history"]["covered_through"], date(2026, 12, 11))
+            self.assertEqual(len([call for call in self.client.calls if call[0] == "transactions"]), 2)
+            self.client.fail = True
+            retained, errors = ui._load_snapshot(self.client, "private-fixture", "parminder", today=date(2026, 12, 12))
+        self.assertTrue(errors)
+        self.assertEqual(retained["history"]["covered_through"], date(2026, 12, 11))
+        self.assertTrue(retained["history_error"])
+
     def test_failed_refresh_retains_history_and_checkpoint(self):
         saved, _ = self.load()
         self.client.fail = True
