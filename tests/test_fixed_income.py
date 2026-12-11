@@ -414,8 +414,11 @@ class FixedIncomeTests(unittest.TestCase):
         self.assertNotIn("Synthetic Old Bank", text)
         self.assertIn("$25.00 interest paid\n\nExample Bank 4.00%", text)
         self.assertIn("$25.00 interest paid", text)
-        self.assertIn("🟧 CD Interest Paid: $25.00", text)
-        self.assertIn("🟧 Upcoming CD Interest: Unavailable estimated unpaid at next maturity", text)
+        self.assertIn("🟩 CD Interest Paid: $25.00", text)
+        self.assertNotIn("(net)", text)
+        self.assertEqual(text.count("🟧"), 1)
+        self.assertEqual(text.count("🟩"), 10)
+        self.assertIn("🟩 Upcoming CD Interest: Unavailable estimated unpaid at next maturity", text)
         self.assertIn("Final CD payment requires confirmed terms", text)
         self.assertIn("earlier deposits and interest may be unavailable", text)
         self.assertNotIn("Projected cash after", text)
@@ -436,7 +439,7 @@ class FixedIncomeTests(unittest.TestCase):
         self.assertEqual(result["reconciliation_difference"], 0)
         self.assertTrue(result["reconciled"])
         text = format_summary(result, "Synthetic Client")
-        self.assertIn("$1,000.00 returned (net) + $40.00 interest paid", text)
+        self.assertIn("$1,000.00 returned + $40.00 interest paid", text)
         self.assertIn("Deposit totals exclude reinvested CD principal", text)
         self.assertIn("Balance check: $1,000.00 net funding + $40.00 income − $8.00 losses = $1,032.00 current value", text)
 
@@ -544,7 +547,7 @@ class FixedIncomeTests(unittest.TestCase):
         result = report([buy, redemption])
         self.assertEqual(result["instruments"][0]["principal_returned"], 999)
         self.assertEqual(result["realized_gain_loss"], -1)
-        self.assertIn("$999.00 returned (net)", format_summary(result, "Synthetic Client"))
+        self.assertIn("$999.00 returned", format_summary(result, "Synthetic Client"))
 
     def test_cash_and_sweep_sum_matches_independent_broker_nav_residual(self):
         rows, positions = reconciled_book()
@@ -615,9 +618,9 @@ class FixedIncomeTests(unittest.TestCase):
         self.assertEqual(result["next_maturity_value"], 1073)
         self.assertEqual(result["next_maturity_value"], 38 + 99 + 900 + 36)
         text = format_summary(result, "Synthetic Client")
-        self.assertIn("🟧 Estimated Portfolio After Dec 10, 2027 Maturity: ~$1,073.00", text)
-        self.assertIn("🟧 Upcoming CD Interest: ~$36.00 estimated unpaid at next maturity", text)
-        self.assertIn("🟧 Total CD Interest: ~$76.00 (paid + next estimate)", text)
+        self.assertIn("🟩 Estimated Portfolio After Dec 10, 2027 Maturity: ~$1,073.00", text)
+        self.assertIn("🟩 Upcoming CD Interest: ~$36.00 estimated unpaid at next maturity", text)
+        self.assertIn("🟩 Total CD Interest: ~$76.00 (paid + next estimate)", text)
 
     def test_next_maturity_uses_full_settled_period_and_deducts_current_cd_paid_interest_once(self):
         rows, positions = reconciled_book()
