@@ -698,23 +698,23 @@ def format_summary(report, account_name):
             status = "matured ✅" if row["status"] == "Redeemed" else "historical"
             maturity = f" {row['maturity']:%b %d, %Y}" if row["maturity"] else ""
             lines.extend([f"{issuer} {coupon} — {status}{maturity}",
-                          f"{_money(row['principal_returned'])} returned (net) + {_money(row['paid_interest'])} interest paid"])
+                          f"{_money(row['principal_returned'])} returned + {_money(row['paid_interest'])} interest paid"])
         lines.append("")
     for row in report["instruments"]:
         if row["kind"] in _FUND_KINDS:
             value = f"{_money(row['market_value'])} value; " if row["held"] else ""
             lines.append(f"{row['id']} — {value}{_money(row['paid_interest'])} distributions paid")
-    lines.extend(["", f"🟧 CD Interest Paid: {_money(report['paid_cd_interest'])}",
-                  f"🟧 Fund Income Paid: {_money(report['paid_fund_distributions'])} (Treasury {_money(report['treasury_fund_distributions'])}; bond {_money(report['bond_fund_distributions'])})",
-                  f"🟧 Cash/Sweep Interest: {_money(report['cash_interest'])}",
-                  f"🟧 Total Income Paid: {_money(report['total_paid_income'])}",
-                  f"🟧 Current Fixed Income Gain/Loss: {_money(report['unrealized_gain_loss'])} (unrealized)",
-                  f"🟧 Realized Gain/Loss: {_money(report['realized_gain_loss'])}",
-                  f"🟧 Total Gain/Loss: {_money(report['total_gain_loss'])}",
-                  f"🟧 Upcoming CD Interest: {estimate(report['next_maturity_interest'])} estimated unpaid at next maturity",
-                  f"🟧 Total CD Interest: {estimate(_sum_complete([report['paid_cd_interest'], report['next_maturity_interest']]))} (paid + next estimate)"])
+    lines.extend(["", f"🟩 CD Interest Paid: {_money(report['paid_cd_interest'])}",
+                  f"🟩 Fund Income Paid: {_money(report['paid_fund_distributions'])} (Treasury {_money(report['treasury_fund_distributions'])}; bond {_money(report['bond_fund_distributions'])})",
+                  f"🟩 Cash/Sweep Interest: {_money(report['cash_interest'])}",
+                  f"🟩 Total Income Paid: {_money(report['total_paid_income'])}",
+                  f"🟩 Current Fixed Income Gain/Loss: {_money(report['unrealized_gain_loss'])} (unrealized)",
+                  f"🟩 Realized Gain/Loss: {_money(report['realized_gain_loss'])}",
+                  f"🟩 Total Gain/Loss: {_money(report['total_gain_loss'])}",
+                  f"🟩 Upcoming CD Interest: {estimate(report['next_maturity_interest'])} estimated unpaid at next maturity",
+                  f"🟩 Total CD Interest: {estimate(_sum_complete([report['paid_cd_interest'], report['next_maturity_interest']]))} (paid + next estimate)"])
     next_date = f"{report['next_maturity_date']:%b %d, %Y}" if report["next_maturity_date"] else "date unconfirmed"
-    lines.append(f"🟧 Estimated Portfolio After {next_date} Maturity: {estimate(report['next_maturity_value'])}")
+    lines.append(f"🟩 Estimated Portfolio After {next_date} Maturity: {estimate(report['next_maturity_value'])}")
     if report["government_interest"] != 0 or report["other_fixed_income_interest"] != 0:
         lines.append(f"Government bond interest {_money(report['government_interest'])}; other bond interest {_money(report['other_fixed_income_interest'])}")
     if any(row["redeemed_date"] for row in report["instruments"] if row["kind"] == "CD"):
