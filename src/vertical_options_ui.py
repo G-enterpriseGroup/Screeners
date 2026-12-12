@@ -2389,6 +2389,11 @@ def _render_vertical_options_fragment(client, touch_session, vault_key: str = "d
             '<div class="vo-note">ALL-YEAR VERTICAL SCANNER // '
             '<span class="muted">ENTER TICKER // DEBIT / BREAKEVEN IN COLUMN FILTER // PRESS ENTER TO SCAN</span></div>'
         )
+        st.link_button(
+            "MULTI-LEG ORDER → E*TRADE BRIDGE",
+            "https://etrade-bridge.rajsingh-99.chatgpt.site/trade",
+            width="content",
+        )
         broker_live = client is not None and not bool(getattr(client, "is_offline", False))
         if not broker_live:
             st.warning(

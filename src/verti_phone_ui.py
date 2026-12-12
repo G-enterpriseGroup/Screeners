@@ -2392,6 +2392,11 @@ def _render_verti_phone_fragment(client, touch_session, vault_key: str = "defaul
             '<div class="vp-note">VERTI PHONE // ALL YEARS // '
             '<span class="muted">DEBIT / BREAKEVEN IN COLUMN FILTER</span></div>'
         )
+        st.link_button(
+            "MULTI-LEG ORDER → E*TRADE BRIDGE",
+            "https://etrade-bridge.rajsingh-99.chatgpt.site/trade",
+            width="content",
+        )
         broker_live = client is not None and not bool(getattr(client, "is_offline", False))
         if not broker_live:
             st.warning(
