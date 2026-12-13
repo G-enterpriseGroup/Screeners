@@ -66,6 +66,11 @@ jobs:
       - name: Test Risk live-order helpers without broker submission
         run: python scripts/test_risk_live_order_helpers.py
 
+      - name: Test P.O.P Lab math, market data, scanner and preview-only UI
+        run: |
+          python -m py_compile src/pop_lab_math.py src/pop_lab_data.py src/pop_lab_scan.py src/pop_lab_ui.py
+          python -m unittest tests.test_pop_lab_math tests.test_pop_lab_data tests.test_pop_lab_scan tests.test_pop_lab_ui
+
       - name: Test Vertical Options payloads and syntax
         run: |
           python -m py_compile src/vertical_options.py src/vertical_options_ui.py streamlit_app.py src/tab_bar_v4.py
@@ -81,11 +86,6 @@ jobs:
           python -m py_compile src/reverse_iron_condor.py src/reverse_iron_condor_ui.py src/reverse_iron_condor_store.py
           python -m unittest tests.test_reverse_iron_condor tests.test_reverse_iron_condor_ui tests.test_reverse_iron_condor_store
           python scripts/test_reverse_iron_condor_browser.py --smoke
-
-      - name: Test P.O.P Lab math, market data, scanner and preview-only UI
-        run: |
-          python -m py_compile src/pop_lab_math.py src/pop_lab_data.py src/pop_lab_scan.py src/pop_lab_ui.py
-          python -m unittest tests.test_pop_lab_math tests.test_pop_lab_data tests.test_pop_lab_scan tests.test_pop_lab_ui
 
       - name: Test historical heatmaps math and persistence state
         run: |
