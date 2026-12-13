@@ -68,6 +68,10 @@ PRODUCTION_PYTHON_FILES = [
     SRC / "reverse_iron_condor.py",
     SRC / "reverse_iron_condor_ui.py",
     SRC / "reverse_iron_condor_store.py",
+    SRC / "pop_lab_math.py",
+    SRC / "pop_lab_data.py",
+    SRC / "pop_lab_scan.py",
+    SRC / "pop_lab_ui.py",
 ]
 
 
@@ -88,6 +92,7 @@ REQUIRED_APP_IMPORTS = [
     "from src.tab_bar_v4 import render_terminal_tab_bar",
     "from src.verti_phone_ui import render_verti_phone",
     "from src.reverse_iron_condor_ui import render_reverse_iron_condor",
+    "from src.pop_lab_ui import render_pop_lab",
 ]
 
 
@@ -246,6 +251,8 @@ def main() -> int:
             errors.append("APP ROUTE MISSING: VERTI PHONE dispatch")
         if 'elif active_tab == "R.I.C.":' not in app_text:
             errors.append("APP ROUTE MISSING: R.I.C. dispatch")
+        if 'elif active_tab == "P.O.P LAB":' not in app_text:
+            errors.append("APP ROUTE MISSING: P.O.P LAB dispatch")
         if 'elif active_tab == "REBALANCE PORTFOLIO":' not in app_text:
             errors.append("APP ROUTE MISSING: REBALANCE PORTFOLIO dispatch")
         if "maybe_auto_watch_risk_entries(_live_etrade_client())" not in app_text:
@@ -268,6 +275,8 @@ def main() -> int:
             errors.append("NAV ROUTE MISSING: VERTI PHONE tab")
         if '"R.I.C."' not in nav_text:
             errors.append("NAV ROUTE MISSING: R.I.C. tab")
+        if '"P.O.P LAB"' not in nav_text:
+            errors.append("NAV ROUTE MISSING: P.O.P LAB tab")
 
     risk_route = SRC / "risk_sizing_ui_v7.py"
     if risk_route.exists():

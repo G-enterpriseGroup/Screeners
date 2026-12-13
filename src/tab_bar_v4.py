@@ -52,6 +52,7 @@ DEFAULT_TAB_ORDER = [
     "VERTICAL OPTIONS",
     "VERTI PHONE",
     "R.I.C.",
+    "P.O.P LAB",
     "PROTECTIVE PUTS",
     "SCHWAB RISK SIZING",
     "GEX",
@@ -62,6 +63,7 @@ DEFAULT_TAB_ORDER = [
 TAB_DISPLAY_LABELS = {
     # Keep the stable internal route key so existing saved tab state/order survives.
     "RISK SIZING": "E*TRADE RISK SIZING",
+    "P.O.P LAB": "P.O.P Lab",
 }
 
 NAV_FRAME_HEIGHT = 48
@@ -184,6 +186,8 @@ def _clean_order(order: Iterable[str] | None) -> list[str]:
         if insert_at < len(out) and out[insert_at] == "VERTI PHONE":
             insert_at += 1
         out.insert(insert_at, "R.I.C.")
+    if "P.O.P LAB" not in out and "R.I.C." in out:
+        out.insert(out.index("R.I.C.") + 1, "P.O.P LAB")
     for item in DEFAULT_TAB_ORDER:
         if item not in out:
             out.append(item)

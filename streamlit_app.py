@@ -101,6 +101,7 @@ from src.gex_workspace_v2 import (
 from src.holdings_snapshot_mode import build_manual_holdings_renderer
 from src.lock_screen_v2 import render_seamless_lock_screen
 from src.option_book_ui import render_option_book
+from src.pop_lab_ui import render_pop_lab
 from src.performance_ui import render_performance
 from src.fixed_income_ui import render_fixed_income
 from src.networth_ui import render_networth
@@ -591,6 +592,10 @@ _TERMINAL_PAGE_HEADERS = {
         "R.I.C. // REVERSE IRON CONDOR",
         "FOUR-LEG DEBIT CONDORS // MINIMUM RISK:REWARD 1:2 ON BOTH SIDES // MULTI-ACCOUNT REVIEW + EXPLICIT SEND",
     ),
+    "P.O.P LAB": (
+        "P.O.P LAB",
+        "PROBABILITY OF PROFIT SCANNER",
+    ),
     "VERTI PHONE": (
         "VERTI PHONE",
         "PHONE VERTICALS // ALL YEARS // PORTFOLIO + SCANNER // REVIEW + EXPLICIT SEND",
@@ -824,6 +829,9 @@ with _terminal_tab_layout(_trade_access_code_hash()) as (tab_order, active_tab):
 
     elif active_tab == "R.I.C.":
         render_reverse_iron_condor(_etrade_client(), _touch_etrade_session, vault_key=_trade_access_code_hash())
+
+    elif active_tab == "P.O.P LAB":
+        render_pop_lab(_etrade_client(), vault_key=_trade_access_code_hash())
 
     elif active_tab == "VERTI PHONE":
         render_verti_phone(_etrade_client(), _touch_etrade_session, vault_key=_trade_access_code_hash())

@@ -1614,12 +1614,23 @@ console.log('PASS both live quote bridges, visible polling, pending edits and in
     def test_renderer_column_filters_refresh_pricing_and_memory_in_one_update(self):
         from uuid import uuid4
         from streamlit.testing.v1 import AppTest
+        import src.vertical_options_ui as vo
+
+        # AppTest can rerun the fragment without re-executing the source's
+        # top-level `with` block. Keep its fixture hooks active for the whole
+        # test, then restore each production function even if an assertion fails.
+        fixture_hooks = (
+            "_SPREAD_SCROLL_COMPONENT", "_PRICING_PREFERENCE_COMPONENT",
+            "hydrate_gex_snapshots", "_cboe_wall_markup",
+            "_ticker_quote_preview", "_scan_all_years",
+        )
+        for hook in fixture_hooks:
+            self.addCleanup(setattr, vo, hook, getattr(vo, hook))
 
         source = '''
 from datetime import date
 import time
 import streamlit as st
-from unittest.mock import patch
 import src.vertical_options_ui as vo
 
 vault = "FIXTURE_VAULT"
@@ -1683,13 +1694,13 @@ if not restoring and "vo_scan_result" not in st.session_state and not st.session
         "candidates": store, "annual_ids": annual, "listed_years": 3,
         "loaded_expirations": 3, "listed_expirations": 3, "contract_count": len(raw["rows"]),
         "ranked_expirations": 3, "scan_complete": True, "errors": []}
-with (patch.object(vo, "_SPREAD_SCROLL_COMPONENT", side_effect=component),
-      patch.object(vo, "_PRICING_PREFERENCE_COMPONENT", return_value=None),
-      patch.object(vo, "hydrate_gex_snapshots", return_value=False),
-      patch.object(vo, "_cboe_wall_markup", return_value="<span></span>"),
-      patch.object(vo, "_ticker_quote_preview", return_value={"last": 110, "name": "Fixture QQQ"}),
-      patch.object(vo, "_scan_all_years", side_effect=refresh)):
-    vo.render_vertical_options(FixtureBroker(), lambda: None, vault_key=vault)
+vo._SPREAD_SCROLL_COMPONENT = component
+vo._PRICING_PREFERENCE_COMPONENT = lambda **kwargs: None
+vo.hydrate_gex_snapshots = lambda *args, **kwargs: False
+vo._cboe_wall_markup = lambda *args, **kwargs: "<span></span>"
+vo._ticker_quote_preview = lambda *args, **kwargs: {"last": 110, "name": "Fixture QQQ"}
+vo._scan_all_years = refresh
+vo.render_vertical_options(FixtureBroker(), lambda: None, vault_key=vault)
 '''.replace("FIXTURE_VAULT", "filter-renderer-" + uuid4().hex)
         app = AppTest.from_string(source, default_timeout=15).run()
         self.assertFalse(app.exception)

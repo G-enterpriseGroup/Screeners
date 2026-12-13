@@ -1,0 +1,409 @@
+"""P.O.P Lab UI safety and persistence checks; synthetic data, no broker orders."""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import unittest
+from contextlib import nullcontext
+from dataclasses import replace
+from datetime import date, datetime
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from zoneinfo import ZoneInfo
+
+from streamlit.testing.v1 import AppTest
+
+from src import pop_lab_ui as ui
+from src.pop_lab_math import Leg, PayoffLeg, evaluate_payoff
+from src.pop_lab_scan import Candidate, ScanResult
+
+
+def _render_fixture():
+    """Consistent live-time synthetic condor with POP between 85 and 90%."""
+    eastern = ZoneInfo("America/New_York")
+    now = datetime.now(eastern)
+    expiry = date(2026, 12, 18)
+    settlement = datetime(2026, 12, 18, 16, tzinfo=eastern)
+    payoffs = (PayoffLeg("BUY", "PUT", 660), PayoffLeg("SELL", "PUT", 665),
+               PayoffLeg("SELL", "CALL", 733), PayoffLeg("BUY", "CALL", 738))
+    analysis = evaluate_payoff(payoffs, entry_debit=-.5, spot=706.62, atm_iv=.26,
+                               valuation_time=now, settlement_time=settlement)
+    legs = tuple(Leg(leg.action, leg.kind, leg.strike, .20 if leg.action == "BUY" else .45,
+                     .20 if leg.action == "BUY" else .45, expiry,
+                     exercise_style="EUROPEAN", settlement="CASH",
+                     quote_time=now, volume=50, open_interest=500,
+                     delta=0, gamma=0, theta=0, vega=0, rho=0)
+                 for leg in payoffs)
+    quotes = tuple(SimpleNamespace(symbol="XSP", strike=leg.strike, kind=leg.kind,
+                                   expiration=expiry, bid=leg.bid, ask=leg.ask, issues=(),
+                                   root_symbol="XSP", osi_key="XSP261218P00660000",
+                                   open_interest=500, volume=50,
+                                   quote_time=now, quote_type="REALTIME") for leg in legs)
+    candidate = Candidate("XSP", 706.62, "Iron condor", expiry, legs, analysis, 30.0, (),
+                          .26, analysis.expected_move, 95.0, quotes,
+                          {k: 0.0 for k in ("delta", "gamma", "theta", "vega", "rho")},
+                          is_index=True, reliability_score=50.0, execution_score=90.0)
+    batch = ScanResult((candidate,), 1, 4, (), symbol="XSP")
+    return candidate, batch
+
+
+class PopLabUiTests(unittest.TestCase):
+    def test_watchlist_text_and_defaults(self) -> None:
+        state = ui._clean_state(None)
+        self.assertEqual(state["settings"]["min_pop"], 85)
+        self.assertEqual(state["settings"]["min_rr"], 2.0)
+        self.assertEqual(state["settings"]["max_risk"], 500.0)
+        self.assertEqual(state["selected_list"], "Cash-Settled Indexes")
+        self.assertEqual(state["watchlists"]["Cash-Settled Indexes"][0], "XSP")
+        self.assertEqual(ui._tickers("xsp,spy\nQQQ\nXSP; BAD!, RUT"), ["XSP", "SPY", "QQQ", "RUT"])
+
+    def test_clean_state_clamps_inputs_and_keeps_custom_watchlists(self) -> None:
+        restored = ui._clean_state({
+            "settings": {"min_pop": 105, "min_rr": float("nan"), "max_dte": -2,
+                         "max_contracts": 200, "mode": "unknown", "auto_refresh": True},
+            "watchlists": {"My symbols": ["aapl", "msft", "aapl", "bad!", "XSP"]},
+            "selected_list": "My symbols", "selected": ["msft", "aapl"],
+            "revision": 7,
+        })
+        self.assertEqual(restored["settings"]["min_pop"], 99)
+        self.assertEqual(restored["settings"]["max_contracts"], 100)
+        self.assertEqual(restored["settings"]["min_rr"], 2.0)
+        self.assertEqual(restored["settings"]["mode"], "Strict Mode")
+        self.assertEqual(restored["watchlists"]["My symbols"], ["AAPL", "MSFT", "XSP"])
+        self.assertEqual(restored["selected"], ["MSFT", "AAPL"])
+
+    def test_browser_memory_uses_independent_namespace_and_revision(self) -> None:
+        session = {}
+        writes = []
+
+        def memory(**kwargs):
+            writes.append(copy.deepcopy(kwargs))
+            return {"source": "browser", "state": {"settings": {"min_pop": 90},
+                                                    "watchlists": {"Cash-Settled Indexes": ["XSP"]},
+                                                    "selected": ["XSP"], "revision": 4}}
+
+        fake_st = SimpleNamespace(session_state=session, container=lambda **_: nullcontext(), rerun=Mock())
+        with patch.object(ui, "st", fake_st), patch.object(ui, "_MEMORY", side_effect=memory):
+            state, ready = ui._load("one-vault")
+            self.assertFalse(ready)
+            self.assertEqual(state["settings"]["min_pop"], 90)
+            state, ready = ui._load("one-vault")
+            self.assertTrue(ready)
+            saved = ui._save("one-vault", state,
+                             {**state, "settings": {**state["settings"], "min_pop": 75}})
+            self.assertEqual(saved["revision"], 5)
+            self.assertEqual(saved["settings"]["min_pop"], 75)
+            self.assertEqual(writes[-1]["server_state"], saved)
+            self.assertTrue(writes[-1]["storage_key"].startswith("raj-terminal-pop-lab-v1:"))
+            self.assertNotEqual(ui._memory_key("one-vault"), ui._memory_key("other-vault"))
+
+    def test_mobile_card_rules_are_scoped_to_pop_lab(self) -> None:
+        captured = []
+        with patch.object(ui.st, "markdown", side_effect=lambda markup, **kwargs: captured.append(markup)):
+            ui._style()
+        self.assertIn("@media(max-width:530px)", captured[0])
+        self.assertIn("grid-template-columns:repeat(2,minmax(0,1fr))", captured[0])
+        self.assertIn(".st-key-pop_lab .pl-card", captured[0])
+        self.assertNotIn("st.button =", captured[0])
+
+    def test_actual_streamlit_controls_change_pop_without_chain_download(self) -> None:
+        def browser_loaded(vault: str):
+            key = "_pop_state_" + ui._memory_key(vault)
+            return ui._clean_state(ui.st.session_state.get(key)), True
+
+        with patch.object(ui, "_load", side_effect=browser_loaded), \
+             patch.object(ui, "_MEMORY", return_value={"source": "empty"}), \
+             patch.object(ui, "load_symbol", side_effect=AssertionError("POP edit downloaded chain")):
+            app = AppTest.from_string("from src.pop_lab_ui import render_pop_lab\n"
+                                      "render_pop_lab(None, vault_key='synthetic')").run(timeout=20)
+            self.assertFalse(app.exception)
+            self.assertEqual(app.number_input(key="pop_lab_threshold").value, 85)
+            app.button(key="pop_preset_90").click().run(timeout=20)
+            self.assertFalse(app.exception)
+            self.assertEqual(app.number_input(key="pop_lab_threshold").value, 90)
+            key = "_pop_state_" + ui._memory_key("synthetic")
+            self.assertEqual(app.session_state[key]["settings"]["min_pop"], 90)
+            app.button(key="pop_reset").click().run(timeout=20)
+            self.assertFalse(app.exception)
+            self.assertEqual(app.number_input(key="pop_lab_threshold").value, 85)
+            self.assertEqual(app.session_state[key]["settings"]["min_pop"], 85)
+
+    def test_reset_restores_non_pop_number_and_toggle_with_new_widget_generation(self) -> None:
+        def browser_loaded(vault: str):
+            key = "_pop_state_" + ui._memory_key(vault)
+            return ui._clean_state(ui.st.session_state.get(key)), True
+
+        with patch.object(ui, "_load", side_effect=browser_loaded), \
+             patch.object(ui, "_MEMORY", return_value={"source": "empty"}), \
+             patch.object(ui, "load_symbol", side_effect=AssertionError("Controls called market data")):
+            app = AppTest.from_string("from src.pop_lab_ui import render_pop_lab\n"
+                                      "render_pop_lab(None, vault_key='reset-fixture')").run(timeout=20)
+            self.assertFalse(app.exception)
+            app.number_input(key="pop_control_max_risk_0").set_value(1200.0).run(timeout=20)
+            self.assertFalse(app.exception)
+            next(x for x in app.get("toggle") if x.key == "pop_control_cash_only_0").set_value(True).run(timeout=20)
+            self.assertFalse(app.exception)
+            key = "_pop_state_" + ui._memory_key("reset-fixture")
+            self.assertEqual(app.session_state[key]["settings"]["max_risk"], 1200.0)
+            self.assertTrue(app.session_state[key]["settings"]["cash_only"])
+            app.button(key="pop_reset").click().run(timeout=20)
+            self.assertFalse(app.exception, [repr(x) for x in app.exception])
+            self.assertEqual(app.number_input(key="pop_control_max_risk_1").value, 500.0)
+            self.assertFalse(next(x for x in app.get("toggle") if x.key == "pop_control_cash_only_1").value)
+            self.assertEqual(app.session_state[key]["settings"]["max_risk"], 500.0)
+            self.assertFalse(app.session_state[key]["settings"]["cash_only"])
+
+    def test_cached_winner_chart_monte_carlo_and_pop_reclassification(self) -> None:
+        candidate, batch = _render_fixture()
+        self.assertGreater(candidate.analysis.pop, .85)
+        self.assertLess(candidate.analysis.pop, .90)
+        initial = ui._clean_state({"watchlists": {"Cash-Settled Indexes": ["XSP"]},
+                                   "selected": ["XSP"],
+                                   "settings": {"mode": "High Probability Mode", "relax_rr": True}})
+        scope = hashlib.sha256(b"XSP:1:45").hexdigest()
+        mock_client = SimpleNamespace(is_offline=False, list_accounts=Mock(return_value=[]),
+                                      get_quote=Mock(), get_option_chain=Mock(),
+                                      get_option_expirations=Mock())
+        def browser_loaded(vault: str):
+            key = "_pop_state_" + ui._memory_key(vault)
+            return ui._clean_state(ui.st.session_state.get(key, initial)), True
+
+        script = ("import streamlit as st\n"
+                  "from src.pop_lab_ui import render_pop_lab\n"
+                  "from tests.test_pop_lab_ui import _render_fixture\n"
+                  "from tests.test_pop_lab_ui import _test_client\n"
+                  "if '_pop_batches' not in st.session_state:\n"
+                  "    candidate,batch = _render_fixture()\n"
+                  "    st.session_state['_pop_batches'] = [batch]\n"
+                  "    st.session_state['_pop_loaded'] = {'XSP': type('Loaded', (), {'quote_rows': candidate.quotes, 'spot_quote': type('Spot', (), {'quote_time': candidate.analysis.valuation_time, 'quote_status': 'REALTIME', 'earnings_date': None})(), 'spot': candidate.spot, 'snapshots': (), 'data_updated': candidate.analysis.valuation_time, 'complete': True})()}\n"
+                  "    st.session_state['_pop_scope'] = '" + scope + "'\n"
+                  "    st.session_state['_pop_math_signature'] = ('Natural', 'Automatic', 0.65, 0.0)\n"
+                  "render_pop_lab(_test_client, vault_key='synthetic-fixture')\n")
+        global _test_client
+        _test_client = mock_client
+        try:
+            with patch.object(ui, "_load", side_effect=browser_loaded), \
+                 patch.object(ui, "_MEMORY", return_value={"source": "empty"}), \
+                 patch.object(ui, "_verified_gex", return_value="UNVERIFIED"), \
+                 patch.object(ui, "load_symbol", side_effect=AssertionError("POP edit downloaded option chain")):
+                app = AppTest.from_string(script).run(timeout=30)
+                self.assertFalse(app.exception, [repr(x) for x in app.exception])
+                self.assertIn("WINNER", " ".join(m.value for m in app.markdown))
+                self.assertIn("Annualized IV", " ".join(m.value for m in app.markdown))
+                self.assertTrue(app.get("plotly_chart"))
+                self.assertGreaterEqual(len(app.dataframe), 3)  # qualification, stress, touches, shocks
+                app.button(key="pop_preset_90").click().run(timeout=30)
+                self.assertFalse(app.exception, [repr(x) for x in app.exception])
+                self.assertEqual(app.number_input(key="pop_lab_threshold").value, 90)
+                self.assertTrue(any("NO QUALIFYING TRADES" in x.value for x in app.error))
+                mock_client.get_quote.assert_not_called()
+                mock_client.get_option_chain.assert_not_called()
+                mock_client.get_option_expirations.assert_not_called()
+        finally:
+            del globals()["_test_client"]
+
+    def test_chart_profit_regions_condor_and_straddle(self) -> None:
+        condor, _ = _render_fixture()
+        captured = []
+        with patch.object(ui.st, "plotly_chart", side_effect=lambda fig, **_: captured.append(fig)), \
+             patch.object(ui, "_metric_cards"):
+            ui._show_chart(condor)
+        fig = captured[-1]
+        def region_color(price):
+            rects = [shape for shape in fig.layout.shapes
+                     if shape.type == "rect" and shape.y0 == 0 and shape.y1 == .055]
+            return next(shape.fillcolor for shape in rects if shape.x0 <= price <= shape.x1)
+        self.assertEqual(region_color(706.62), "#165f34")
+        self.assertEqual(region_color(650), "#a53434")
+        self.assertTrue(any(shape.type == "rect" and shape.fillcolor == "#8ee1a7"
+                            for shape in fig.layout.shapes))
+
+        expiry = date(2026, 12, 18)
+        buy_put = Leg("BUY", "PUT", 706, 15, 15, expiry)
+        buy_call = Leg("BUY", "CALL", 706, 15, 15, expiry)
+        analysis = evaluate_payoff((PayoffLeg("BUY", "PUT", 706), PayoffLeg("BUY", "CALL", 706)),
+                                   entry_debit=30, spot=706, atm_iv=.26,
+                                   valuation_time=datetime.now(ZoneInfo("America/New_York")),
+                                   settlement_time=datetime(2026, 12, 18, 16, tzinfo=ZoneInfo("America/New_York")))
+        straddle = SimpleNamespace(legs=(buy_put, buy_call), analysis=analysis,
+                                   expected_move=analysis.expected_move, spot=706, atm_iv=.26)
+        with patch.object(ui.st, "plotly_chart", side_effect=lambda new_fig, **_: captured.append(new_fig)), \
+             patch.object(ui, "_metric_cards"):
+            ui._show_chart(straddle)
+        fig = captured[-1]
+        self.assertEqual(region_color(706), "#a53434")
+        self.assertEqual(region_color(650), "#165f34")
+
+    def test_unbounded_long_straddle_does_not_crash_results_table(self) -> None:
+        expiry = date(2026, 12, 18)
+        candidate = SimpleNamespace(
+            symbol="XSP", strategy="Long straddle", spot=706.62, expiry=expiry,
+            expected_move=22, atm_iv=.224, liquidity_score=85, score=42,
+            analysis=SimpleNamespace(pop=.3, stress_pop=(("IV +15%", .4),),
+                                     entry_debit=20, max_profit=None, max_loss=2000,
+                                     reward_risk=None, expected_value=-25, breakevens=(680, 740)))
+        result = ui._rows([candidate]).iloc[0]
+        self.assertTrue(result["Max Profit"] is None or str(result["Max Profit"]) == "nan")
+        self.assertTrue(result["Reward/Risk"] is None or str(result["Reward/Risk"]) == "nan")
+
+    def test_optionstrat_prefills_verified_multi_leg_strategy_and_exact_root(self) -> None:
+        expiry = date(2026, 12, 18)
+        base, _ = _render_fixture()
+
+        def candidate(strategy, positions, *, symbol="XSP", root="XSP"):
+            legs = tuple(Leg(action, kind, strike, .25, .30, expiry, quantity=quantity)
+                         for action, kind, strike, quantity in positions)
+            quotes = tuple(SimpleNamespace(
+                strike=leg.strike, kind=leg.kind, expiration=leg.expiration,
+                root_symbol=root, issues=(),
+                osi_key=f"{root:<6}{expiry:%y%m%d}{leg.kind[0]}{round(leg.strike*1000):08d}",
+            ) for leg in legs)
+            return replace(base, strategy=strategy, symbol=symbol, legs=legs, quotes=quotes)
+
+        condor = candidate("Iron condor", (("BUY", "PUT", 660, 1), ("SELL", "PUT", 665, 1),
+                                            ("SELL", "CALL", 733, 1), ("BUY", "CALL", 738, 1)))
+        iron_fly = candidate("Iron butterfly", (("BUY", "PUT", 690, 1), ("SELL", "PUT", 700, 1),
+                                                ("SELL", "CALL", 700, 1), ("BUY", "CALL", 710, 1)))
+        straddle = candidate("Long straddle", (("BUY", "PUT", 700, 1), ("BUY", "CALL", 700, 1)))
+        strangle = candidate("Long strangle", (("BUY", "PUT", 690, 1), ("BUY", "CALL", 720, 1)))
+        butterfly = candidate("Defined-risk butterfly", (("BUY", "CALL", 690, 1),
+                                                          ("SELL", "CALL", 700, 2),
+                                                          ("BUY", "CALL", 710, 1)))
+        weekly = candidate("Bull call debit spread", (("BUY", "CALL", 7500, 1),
+                                                       ("SELL", "CALL", 7525, 1)), symbol="SPX", root="SPXW")
+        bear_put = candidate("Bear put debit spread", (("BUY", "PUT", 710, 1),
+                                                       ("SELL", "PUT", 700, 1)))
+        bull_put = candidate("Bull put credit spread", (("BUY", "PUT", 690, 1),
+                                                        ("SELL", "PUT", 700, 1)))
+        bear_call = candidate("Bear call credit spread", (("BUY", "CALL", 710, 1),
+                                                          ("SELL", "CALL", 700, 1)))
+        expected = (
+            (condor, "iron-condor/XSP/.XSP261218P660,-.XSP261218P665,-.XSP261218C733,.XSP261218C738"),
+            (iron_fly, "iron-butterfly/XSP/.XSP261218P690,-.XSP261218P700,-.XSP261218C700,.XSP261218C710"),
+            (straddle, "straddle/XSP/.XSP261218P700,.XSP261218C700"),
+            (strangle, "strangle/XSP/.XSP261218P690,.XSP261218C720"),
+            (butterfly, "custom/XSP/.XSP261218C690,-.XSP261218C700,-.XSP261218C700,.XSP261218C710"),
+            (weekly, "bull-call-spread/SPX/.SPXW261218C7500,-.SPXW261218C7525"),
+            (bear_put, "bear-put-spread/XSP/.XSP261218P710,-.XSP261218P700"),
+            (bull_put, "bull-put-spread/XSP/.XSP261218P690,-.XSP261218P700"),
+            (bear_call, "bear-call-spread/XSP/.XSP261218C710,-.XSP261218C700"),
+        )
+        for item, suffix in expected:
+            with self.subTest(strategy=item.strategy):
+                self.assertEqual(ui._optionstrat_url(item), "https://optionstrat.com/build/" + suffix)
+                self.assertEqual(ui._rows([item]).loc[0, "Actions"], ui._optionstrat_url(item))
+
+        unsupported = replace(condor, strategy="Defined-risk calendar")
+        self.assertEqual(ui._optionstrat_url(unsupported), "")
+        self.assertEqual(ui._rows([unsupported]).loc[0, "Actions"], "")
+        bad_identity = replace(condor, quotes=tuple(SimpleNamespace(**vars(q)) for q in condor.quotes))
+        bad_identity.quotes[1].osi_key = "XSP261218P00670000"
+        self.assertEqual(ui._optionstrat_url(bad_identity), "")
+        mixed_roots = replace(condor, quotes=tuple(SimpleNamespace(**vars(q)) for q in condor.quotes))
+        mixed_roots.quotes[1].root_symbol = "SPXW"
+        self.assertEqual(ui._optionstrat_url(mixed_roots), "")
+
+    def _butterfly(self, *, root: str = "XSP", underlying: str = "XSP"):
+        expiry = date(2026, 12, 18)
+        now = datetime.now(ZoneInfo("America/New_York"))
+        legs = (
+            Leg("BUY", "CALL", 690, 5, 5.05, expiry),
+            Leg("SELL", "CALL", 700, 3, 3.05, expiry, quantity=2),
+            Leg("BUY", "CALL", 710, 1, 1.05, expiry),
+        )
+        quotes = tuple(SimpleNamespace(bid=leg.bid, ask=leg.ask, issues=(), root_symbol=root) for leg in legs)
+        candidate = SimpleNamespace(
+            symbol=underlying, expiry=expiry, spot=706.62, legs=legs, quotes=quotes,
+            analysis=SimpleNamespace(valuation_time=now, entry_debit=1.10, max_loss=110),
+        )
+        return candidate
+
+    def test_preview_preserves_butterfly_center_ratio_and_never_places(self) -> None:
+        candidate = self._butterfly()
+        client = SimpleNamespace(get_quote=Mock(return_value={}), preview_order=Mock(return_value={
+            "PreviewOrderResponse": {"PreviewIds": [{"previewId": 12}], "estimatedCommission": 2.60}}),
+                                 place_order=Mock(side_effect=AssertionError("must not place")))
+        messages = []
+        fake_st = SimpleNamespace(button=lambda *_, **__: True,
+                                  caption=lambda *args, **__: None,
+                                  error=lambda *args, **__: messages.append(args),
+                                  warning=lambda *args, **__: None,
+                                  success=lambda *args, **__: None,
+                                  session_state={})
+        spot = SimpleNamespace(issues=(), price=candidate.spot)
+        with patch.object(ui, "st", fake_st), patch.object(ui, "normalize_spot", return_value=spot), \
+             patch.object(ui, "verify_contract", side_effect=lambda _client, q, **_: q), \
+             patch.object(ui, "_metric_cards"):
+            ui._preview_selected(client, candidate, 2, {"accountIdKey": "synthetic-key"}, "test account")
+        self.assertEqual(messages, [])
+        payload = client.preview_order.call_args.args[1]
+        instruments = payload["PreviewOrderRequest"]["Order"][0]["Instrument"]
+        self.assertEqual([item["orderedQuantity"] for item in instruments], [2, 4, 2])
+        self.assertEqual([item["orderAction"] for item in instruments], ["BUY_OPEN", "SELL_OPEN", "BUY_OPEN"])
+        self.assertEqual([item["Product"]["symbol"] for item in instruments], ["XSP"] * 3)
+        self.assertEqual(payload["PreviewOrderRequest"]["Order"][0]["priceType"], "NET_DEBIT")
+        client.place_order.assert_not_called()
+
+    def test_weekly_spxw_preview_preserves_exact_broker_root(self) -> None:
+        candidate = self._butterfly(root="SPXW", underlying="SPX")
+        client = SimpleNamespace(get_quote=Mock(return_value={}), preview_order=Mock(return_value={}),
+                                 place_order=Mock(side_effect=AssertionError("must not place")))
+        errors = []
+        fake_st = SimpleNamespace(button=lambda *_, **__: True,
+                                  caption=lambda *args, **__: None,
+                                  error=lambda value: errors.append(value),
+                                  warning=lambda *args, **__: None,
+                                  success=lambda *args, **__: None,
+                                  session_state={})
+        spot = SimpleNamespace(issues=(), price=candidate.spot)
+        with patch.object(ui, "st", fake_st), patch.object(ui, "normalize_spot", return_value=spot), \
+             patch.object(ui, "verify_contract", side_effect=lambda _client, q, **_: q), \
+             patch.object(ui, "_metric_cards"):
+            ui._preview_selected(client, candidate, 1, {"accountIdKey": "synthetic-key"}, "test account")
+        self.assertEqual(errors, [])
+        payload = client.preview_order.call_args.args[1]
+        instruments = payload["PreviewOrderRequest"]["Order"][0]["Instrument"]
+        self.assertEqual([item["Product"]["symbol"] for item in instruments], ["SPXW"] * 3)
+        client.place_order.assert_not_called()
+
+    def test_mixed_series_roots_are_rejected_before_broker_preview(self) -> None:
+        candidate = self._butterfly(root="SPXW", underlying="SPX")
+        candidate.quotes[1].root_symbol = "SPX"
+        client = SimpleNamespace(get_quote=Mock(return_value={}), preview_order=Mock(), place_order=Mock())
+        errors = []
+        fake_st = SimpleNamespace(button=lambda *_, **__: True,
+                                  caption=lambda *args, **__: None,
+                                  error=lambda value: errors.append(value),
+                                  warning=lambda *args, **__: None,
+                                  success=lambda *args, **__: None,
+                                  session_state={})
+        spot = SimpleNamespace(issues=(), price=candidate.spot)
+        with patch.object(ui, "st", fake_st), patch.object(ui, "normalize_spot", return_value=spot), \
+             patch.object(ui, "verify_contract", side_effect=lambda _client, q, **_: q):
+            ui._preview_selected(client, candidate, 1, {"accountIdKey": "synthetic-key"}, "test account")
+        self.assertTrue(any("roots differ" in reason for reason in errors))
+        client.preview_order.assert_not_called()
+        client.place_order.assert_not_called()
+
+    def test_changed_leg_quote_blocks_preview_without_any_order(self) -> None:
+        candidate = self._butterfly()
+        client = SimpleNamespace(get_quote=Mock(return_value={}), preview_order=Mock(), place_order=Mock())
+        errors = []
+        fake_st = SimpleNamespace(button=lambda *_, **__: True,
+                                  caption=lambda *args, **__: None,
+                                  error=lambda value: errors.append(value),
+                                  warning=lambda *args, **__: None,
+                                  success=lambda *args, **__: None,
+                                  session_state={})
+        spot = SimpleNamespace(issues=(), price=candidate.spot)
+        with patch.object(ui, "st", fake_st), patch.object(ui, "normalize_spot", return_value=spot), \
+             patch.object(ui, "verify_contract", side_effect=lambda _client, q, **_: SimpleNamespace(bid=q.bid, ask=q.ask + .10, issues=())):
+            ui._preview_selected(client, candidate, 1, {"accountIdKey": "synthetic-key"}, "test account")
+        self.assertIn("changed", errors[0])
+        client.preview_order.assert_not_called()
+        client.place_order.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

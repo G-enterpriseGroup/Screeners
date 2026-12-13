@@ -10,6 +10,7 @@ on:
       - "scripts/validate_architecture.py"
       - ".github/workflows/**"
       - "scripts/validate_workflows.py"
+      - "scripts/test_pop_lab_browser.py"
 
 permissions:
   contents: read
@@ -65,6 +66,16 @@ jobs:
 
       - name: Test Risk live-order helpers without broker submission
         run: python scripts/test_risk_live_order_helpers.py
+
+      - name: Test P.O.P Lab math, market data, scanner and preview-only UI
+        run: |
+          python -m py_compile src/pop_lab_math.py src/pop_lab_data.py src/pop_lab_scan.py src/pop_lab_ui.py
+          python -m unittest tests.test_pop_lab_math tests.test_pop_lab_data tests.test_pop_lab_scan tests.test_pop_lab_ui
+
+      - name: Test P.O.P Lab iPhone viewport with synthetic data
+        run: |
+          python -m pip install selenium==4.36.0
+          python scripts/test_pop_lab_browser.py
 
       - name: Test Vertical Options payloads and syntax
         run: |

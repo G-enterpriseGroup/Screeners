@@ -49,6 +49,7 @@ These are durable terminal preferences and should be checked on every UI change:
 | E*TRADE Risk Sizing production route | `src/risk_sizing_ui_v7.py` → `src/risk_sizing_ui_v10.py` | `src/risk_sizing_ui_v9.py`, `src/risk_sizing_ui_v2.py`, `src/ticker_autocomplete.py` | GEX, OAuth, Holdings, Schwab files |
 | Vertical Options live order ticket | `src/vertical_options_ui.py` | `src/vertical_options.py`, `src/yfinance_options.py` public chain fallback, read-only option-chain normalization from `src/option_book.py`, existing `src/etrade_client.py` Preview/Place transport | Risk Sizing, Option Book UI, OAuth, GEX, Holdings |
 | R.I.C. reverse iron condor scanner and order ticket | `src/reverse_iron_condor_ui.py` | `src/reverse_iron_condor.py`, `src/reverse_iron_condor_store.py`, private `ric_spread_scroller_v1` / `ric_pricing_preference_v1` components, unchanged quote bridge and existing market-data/E*TRADE transports | Original Vertical Options/Verti Phone owners, OAuth, Risk Sizing, shared theme |
+| P.O.P Lab probability scanner and broker preview | `src/pop_lab_ui.py` | `src/pop_lab_math.py` probability/payoff, `src/pop_lab_data.py` chain validation, `src/pop_lab_scan.py` enumeration/filtering, existing browser state component under a separate namespace, read-only `src/option_book.py` preview payload, existing E*TRADE market and preview transport | Vertical Options, R.I.C., OAuth, GEX, shared theme and other tabs |
 | Verti Phone independent mobile verticals | `src/verti_phone_ui.py` | `src/components/vp_spread_scroller_v1/index.html`, `src/components/vp_pricing_preference_v1/index.html`, unchanged canonical `src/vertical_options.py` math, `src/vertical_options_store.py` result storage, public fallback and E*TRADE transport | Original Vertical Options UI/components/state, Risk Sizing, OAuth, shared theme |
 | Protective Puts read-only analytics | `src/protective_puts_ui.py` | `src/protective_puts_portfolio_ui.py` portfolio proxy-put mode, `src/protective_puts.py` analytics/math, `src/protective_puts_sources.py` public fallback, read-only chain normalization from `src/option_book.py`, existing `src/etrade_client.py` quote/chain transport | Risk Sizing, Vertical Options ordering, OAuth, GEX, Holdings |
 | Schwab Risk Sizing shell / future broker route | `src/schwab_risk_sizing_ui.py` | `src/risk_sizing.py` formulas after Schwab API/holdings adapter is available | E*TRADE Risk Sizing, GEX, OAuth, Holdings files |
@@ -117,6 +118,10 @@ Production path:
 - Preserve fragment-scoped reruns for ticket edits; do not globally patch Streamlit or edit Risk Sizing to achieve live updates.
 - Reuse existing E*TRADE OAuth/session and `ETradeClient.preview_order/place_order` transport without changing OAuth UI.
 - Do not modify Option Book behavior; its existing UI remains disabled/preview-only unless separately requested.
+
+## P.O.P Lab edit map
+
+Production path: `streamlit_app.py` → `src/pop_lab_ui.py` → `src/pop_lab_data.py`, `src/pop_lab_scan.py`, `src/pop_lab_math.py`. The shared shell registers the new top-level route and title. P.O.P Lab owns its settings, market-data validation, mathematical models and display; its preferences use the existing browser-state component with a separate namespace. It may reuse the existing broker's option-chain/quote endpoints and `src/option_book.py` preview-only payload helper, but must never place an order, treat a public fallback as authenticated broker data, or modify other option scanners.
 
 ## R.I.C. edit map
 
