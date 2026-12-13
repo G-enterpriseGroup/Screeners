@@ -1459,6 +1459,16 @@ with (patch.object(feature, "_SPREAD_SCROLL_COMPONENT", side_effect=component),
                 initial_filter_scope, initial_component_key = args["filter_scope"], args["key"]
                 result_key = prefix + "_scan_result"
                 filter_key = "_" + prefix + "_column_filters"
+                def settled_component(view=None):
+                    # Streamlit's fragment rerun can commit the new scan/view
+                    # state before the mocked component receives its props.
+                    for _ in range(3):
+                        current = app.session_state["fixture_args"]
+                        if (current["scope"] == app.session_state[result_key]["scope"]
+                                and (view is None or current["sort_view"] == view)):
+                            return current
+                        app.run()
+                    self.fail("Mocked table did not receive the current pricing scope/view")
                 self.assertEqual([field.label for field in app.text_input],
                                  ["Ticker", "MIN RISK:REWARD 1:"])
                 self.assertNotIn(prefix + "_max_cost", app.session_state)
@@ -1534,6 +1544,7 @@ with (patch.object(feature, "_SPREAD_SCROLL_COMPONENT", side_effect=component),
                         self.assertEqual(len(controls), 3)
                         self.assertFalse(controls["EXPORT HTML // ALL" if prefix == "vo" else "HTML // ALL"])
                 app.toggle(key=prefix + "_smart_fill").set_value(True).run()
+                settled_component()
                 self.assertFalse(app.exception)
                 self.assertEqual(app.session_state["fixture_args"]["column_filters"], expected_edited)
                 self.assertEqual(app.session_state["fixture_args"]["filter_ack_revision"], 4)
@@ -1590,9 +1601,10 @@ with (patch.object(feature, "_SPREAD_SCROLL_COMPONENT", side_effect=component),
                 self.assertFalse(app.exception)
                 self.assertEqual(app.session_state["fixture_args"]["sort_by"], "COST")
                 app.radio[0].set_value("ALL QUALIFIED").run()
+                settled_component("ALL QUALIFIED")
                 self.assertEqual(app.session_state["fixture_args"]["sort_by"], "FILL + TARGET")
                 app.radio[0].set_value("BEST PER YEAR").run()
-                args = app.session_state["fixture_args"]
+                args = settled_component("BEST PER YEAR")
                 self.assertEqual((args["sort_by"], args["sort_direction"]), ("COST", "DESC"))
                 self.assertEqual(app.session_state["fixture_rank_caps"], ranks_before_sort)
                 self.assertEqual(app.session_state["fixture_scan_calls"], scans_before_sort)
@@ -1600,6 +1612,7 @@ with (patch.object(feature, "_SPREAD_SCROLL_COMPONENT", side_effect=component),
                 # A delayed BEST sort updates only that view after switching to ALL.
                 component_path = app.session_state["fixture_component_path"]
                 app.radio[0].set_value("ALL QUALIFIED").run()
+                settled_component("ALL QUALIFIED")
                 self.assertEqual(app.session_state["fixture_component_path"], component_path)
                 args = app.session_state["fixture_args"]
                 app.session_state["fixture_update"] = {
@@ -1612,14 +1625,14 @@ with (patch.object(feature, "_SPREAD_SCROLL_COMPONENT", side_effect=component),
                 self.assertEqual(app.session_state["fixture_args"]["sort_by"], "FILL + TARGET")
                 app.radio[0].set_value("BEST PER YEAR").run()
                 self.assertFalse(app.exception)
-                args = app.session_state["fixture_args"]
+                args = settled_component("BEST PER YEAR")
                 self.assertEqual((args["sort_by"], args["sort_direction"]), ("MAX PROFIT", "DESC"))
 
                 # Streamlit keeps a component's last value until the browser emits
                 # another one. Returning to NORMAL must not revive an old selection.
                 app.toggle(key=prefix + "_smart_fill").set_value(True).run()
                 app.toggle(key=prefix + "_smart_fill").set_value(False).run()
-                args = app.session_state["fixture_args"]
+                args = settled_component()
                 original_normal_scope = args["scope"]
                 selected_id = app.session_state[result_key]["candidates"].page(limit=1)[0]["id"]
                 app.session_state["fixture_persist_update"] = True
@@ -1633,12 +1646,12 @@ with (patch.object(feature, "_SPREAD_SCROLL_COMPONENT", side_effect=component),
                 old_pricing_revision = app.session_state[result_key]["pricing_revision"]
                 app.toggle(key=prefix + "_smart_fill").set_value(True).run()
                 self.assertFalse(app.exception)
-                smart_scope = app.session_state["fixture_args"]["scope"]
+                smart_scope = settled_component()["scope"]
                 self.assertEqual(app.session_state["fixture_args"]["selected_ids"], [])
                 app.toggle(key=prefix + "_smart_fill").set_value(False).run()
                 app.run()  # The same old payload is still returned on this rerun.
                 self.assertFalse(app.exception)
-                args = app.session_state["fixture_args"]
+                args = settled_component()
                 self.assertEqual(args["selected_ids"], [])
                 self.assertEqual(args["ack_revision"], 0)
                 self.assertNotIn(args["scope"], (original_normal_scope, smart_scope))
@@ -1660,7 +1673,7 @@ with (patch.object(feature, "_SPREAD_SCROLL_COMPONENT", side_effect=component),
                 current_revision = args["filter_ack_revision"]
                 app.toggle(key=prefix + "_smart_fill").set_value(True).run()
                 self.assertFalse(app.exception)
-                args = app.session_state["fixture_args"]
+                args = settled_component()
                 self.assertNotEqual(args["scope"], old_scope)
                 self.assertEqual(args["filter_scope"], current_filter_scope)
                 self.assertEqual(args["key"], component_key)
@@ -1781,7 +1794,7 @@ with (patch.object(feature, "_SPREAD_SCROLL_COMPONENT", side_effect=component),
                         self.assertFalse(app.session_state[filter_key].get("defaults_pending"))
                     app.toggle(key=prefix + "_smart_fill").set_value(False).run()
                     self.assertFalse(app.exception)
-                    args = app.session_state["fixture_args"]
+                    args = settled_component()
                     available = app.session_state[result_key]["candidates"].column_filter_choices()["expiry"]
                     default = (desktop if prefix == "vo" else phone)._default_column_filters(available)
                     self.assertEqual(args["column_filters"], {} if explicit_clear else default)
@@ -1791,6 +1804,7 @@ with (patch.object(feature, "_SPREAD_SCROLL_COMPONENT", side_effect=component),
                     self.assertGreater(args["total_rows"], 0)
                     app.toggle(key=prefix + "_smart_fill").set_value(True).run()
                     self.assertFalse(app.exception)
+                    settled_component()
                     self.assertEqual(app.session_state["fixture_args"]["column_filters"],
                                      {} if explicit_clear else default)
 
