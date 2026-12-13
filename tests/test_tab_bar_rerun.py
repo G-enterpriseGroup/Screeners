@@ -28,6 +28,14 @@ class TabBarRerunTest(TestCase):
         self.assertEqual(migrated[0], "R.I.C.")
         self.assertLess(migrated.index("GEX"), migrated.index("VERTICAL OPTIONS"))
 
+    def test_pop_lab_migrates_beside_ric_and_keeps_explicit_position(self):
+        saved = ["GEX", "HOLDINGS", "VERTICAL OPTIONS", "VERTI PHONE", "R.I.C."]
+        migrated = nav._clean_order(saved)
+        self.assertEqual(migrated.index("P.O.P LAB"), migrated.index("R.I.C.") + 1)
+        self.assertEqual(nav._clean_order(migrated), migrated)
+        explicitly_placed = nav._clean_order(["P.O.P LAB", *saved])
+        self.assertEqual(explicitly_placed[0], "P.O.P LAB")
+
     def test_selection_reruns_before_rendering_new_route(self):
         session = {"terminal_tab_state": {
             "order": list(nav.DEFAULT_TAB_ORDER), "active": "HOLDINGS",
