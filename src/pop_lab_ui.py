@@ -313,7 +313,7 @@ def _style() -> None:
         .st-key-pop_lab .st-key-pop_lab_presets [data-testid="stHorizontalBlock"]{display:grid!important;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px!important}
         .st-key-pop_lab .st-key-pop_lab_criteria [data-testid="stHorizontalBlock"]{display:grid!important;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px!important}
         .st-key-pop_lab :is(.st-key-pop_lab_presets,.st-key-pop_lab_criteria) [data-testid="stColumn"]{width:100%!important;min-width:0!important;flex:none!important}
-        .st-key-pop_lab .st-key-pop_lab_criteria [data-testid="stWidgetLabel"]{min-height:2.7em}
+        .st-key-pop_lab .st-key-pop_lab_criteria [data-testid="stWidgetLabel"]{min-height:3.5em}
         .st-key-pop_lab .pl-cards{grid-template-columns:repeat(2,minmax(0,1fr))}
         .st-key-pop_lab .pl-card strong{font-size:15px}
       }
