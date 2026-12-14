@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import math
 import unittest
 from contextlib import nullcontext
 from dataclasses import replace
@@ -25,9 +26,14 @@ def _render_fixture():
     now = datetime.now(eastern)
     expiry = date(2026, 12, 18)
     settlement = datetime(2026, 12, 18, 16, tzinfo=eastern)
+    # Keep the fixture's total volatility fixed as the expiry approaches, so
+    # its intended 85–90% POP remains stable during the regression window.
+    reference = datetime(2026, 12, 14, 16, tzinfo=eastern)
+    remaining = max((settlement - now).total_seconds(), 1)
+    atm_iv = .30 * math.sqrt((settlement - reference).total_seconds() / remaining)
     payoffs = (PayoffLeg("BUY", "PUT", 660), PayoffLeg("SELL", "PUT", 665),
                PayoffLeg("SELL", "CALL", 733), PayoffLeg("BUY", "CALL", 738))
-    analysis = evaluate_payoff(payoffs, entry_debit=-.5, spot=706.62, atm_iv=.26,
+    analysis = evaluate_payoff(payoffs, entry_debit=-.5, spot=706.62, atm_iv=atm_iv,
                                valuation_time=now, settlement_time=settlement)
     legs = tuple(Leg(leg.action, leg.kind, leg.strike, .20 if leg.action == "BUY" else .45,
                      .20 if leg.action == "BUY" else .45, expiry,
@@ -41,7 +47,7 @@ def _render_fixture():
                                    open_interest=500, volume=50,
                                    quote_time=now, quote_type="REALTIME") for leg in legs)
     candidate = Candidate("XSP", 706.62, "Iron condor", expiry, legs, analysis, 30.0, (),
-                          .26, analysis.expected_move, 95.0, quotes,
+                          atm_iv, analysis.expected_move, 95.0, quotes,
                           {k: 0.0 for k in ("delta", "gamma", "theta", "vega", "rho")},
                           is_index=True, reliability_score=50.0, execution_score=90.0)
     batch = ScanResult((candidate,), 1, 4, (), symbol="XSP")
@@ -102,9 +108,11 @@ class PopLabUiTests(unittest.TestCase):
         captured = []
         with patch.object(ui.st, "markdown", side_effect=lambda markup, **kwargs: captured.append(markup)):
             ui._style()
-        self.assertIn("@media(max-width:530px)", captured[0])
+        self.assertIn("@media(max-width:600px)", captured[0])
         self.assertIn("grid-template-columns:repeat(2,minmax(0,1fr))", captured[0])
         self.assertIn(".st-key-pop_lab .pl-card", captured[0])
+        self.assertIn("-webkit-text-fill-color:#f7f7f7!important", captured[0])
+        self.assertIn(".st-key-pop_lab_criteria", captured[0])
         self.assertNotIn("st.button =", captured[0])
 
     def test_actual_streamlit_controls_change_pop_without_chain_download(self) -> None:

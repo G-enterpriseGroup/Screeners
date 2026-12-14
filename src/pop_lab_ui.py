@@ -168,7 +168,7 @@ def _settings_controls(saved: dict[str, Any]) -> dict[str, Any]:
     def widget_key(name: str) -> str:
         return f"pop_control_{name}_{generation}"
     with st.expander("SCANNER SETTINGS", expanded=True):
-        presets = st.columns(8, gap="small")
+        presets = st.container(key="pop_lab_presets", gap=None).columns(8, gap="small")
         for col, pop in zip(presets, (50, 60, 70, 75, 80, 85, 90, 95)):
             if col.button(f"{pop}%", key=f"pop_preset_{pop}", width="stretch"):
                 st.session_state["pop_lab_threshold"] = pop
@@ -181,18 +181,19 @@ def _settings_controls(saved: dict[str, Any]) -> dict[str, Any]:
             st.session_state["pop_lab_threshold"] = st.session_state["pop_lab_slider"]
         def from_number() -> None:
             st.session_state["pop_lab_slider"] = st.session_state["pop_lab_threshold"]
-        first = st.columns((2, 1, 1, 1), gap="small")
+        criteria = st.container(key="pop_lab_criteria", gap=None)
+        first = criteria.columns((2, 1, 1, 1), gap="small")
         first[0].slider("MINIMUM POP", 1, 99, key="pop_lab_slider", on_change=from_slider)
         settings["min_pop"] = first[1].number_input("CUSTOM POP %", 1, 99,
                                                        key="pop_lab_threshold", on_change=from_number)
         settings["min_rr"] = first[2].number_input("MIN REWARD:RISK", 0.0, 100.0, float(settings["min_rr"]), step=0.1, key=widget_key("min_rr"))
         settings["max_risk"] = first[3].number_input("MAX RISK $", 1.0, 100000.0, float(settings["max_risk"]), step=50.0, key=widget_key("max_risk"))
-        second = st.columns(4, gap="small")
+        second = criteria.columns(4, gap="small")
         settings["mode"] = second[0].selectbox("TRADING MODE", ("Strict Mode", "High Probability Mode", "Custom Mode"), index=("Strict Mode", "High Probability Mode", "Custom Mode").index(settings["mode"]), key=widget_key("mode"))
         settings["strategy"] = second[1].selectbox("STRATEGY", STRATEGIES, index=STRATEGIES.index(settings["strategy"]), key=widget_key("strategy"))
         settings["pricing"] = second[2].selectbox("QUALIFICATION PRICE", ("Natural", "Midpoint"), index=("Natural", "Midpoint").index(settings["pricing"]), key=widget_key("pricing"))
         settings["max_contracts"] = second[3].number_input("MAX CONTRACTS", 1, 100, int(settings["max_contracts"]), key=widget_key("max_contracts"))
-        third = st.columns(5, gap="small")
+        third = criteria.columns(5, gap="small")
         for col, label, key, lower, upper in zip(third,
                 ("MIN DTE", "MAX DTE", "MIN OPEN INTEREST", "MIN VOLUME", "MAX SPREAD $"),
                 ("min_dte", "max_dte", "min_oi", "min_volume", "max_spread"),
@@ -201,19 +202,19 @@ def _settings_controls(saved: dict[str, Any]) -> dict[str, Any]:
                 settings[key] = col.number_input(label, float(lower), float(upper), float(settings[key]), step=0.05, key=widget_key(key))
             else:
                 settings[key] = col.number_input(label, int(lower), int(upper), int(settings[key]), key=widget_key(key))
-        fourth = st.columns(5, gap="small")
+        fourth = criteria.columns(5, gap="small")
         settings["max_abs_delta"] = fourth[0].number_input("MAX |NET DELTA|", 0.0, 100.0, float(settings["max_abs_delta"]), step=0.05, key=widget_key("max_abs_delta"))
         settings["min_em_protection"] = fourth[1].number_input("MIN MOVE PROTECTION %", 0.0, 500.0, float(settings["min_em_protection"]), step=1.0, key=widget_key("min_em_protection"))
         settings["credit_target"] = fourth[2].number_input("CREDIT PROFIT TARGET %", 1, 100, int(settings["credit_target"]), key=widget_key("credit_target"))
         settings["debit_target"] = fourth[3].number_input("DEBIT PROFIT TARGET %", 1, 1000, int(settings["debit_target"]), key=widget_key("debit_target"))
         settings["earnings_avoid_days"] = fourth[4].number_input("AVOID EARNINGS ±DAYS", 0, 90, int(settings["earnings_avoid_days"]), key=widget_key("earnings_avoid_days"))
-        flags = st.columns(5, gap="small")
+        flags = criteria.columns(5, gap="small", vertical_alignment="bottom")
         settings["assignment_free"] = flags[0].toggle("ASSIGNMENT-FREE", value=settings["assignment_free"], key=widget_key("assignment_free"))
         settings["cash_only"] = flags[1].toggle("CASH-SETTLED ONLY", value=settings["cash_only"], key=widget_key("cash_only"))
         settings["relax_rr"] = flags[2].toggle("RELAX REWARD:RISK", value=settings["relax_rr"], disabled=settings["mode"] != "High Probability Mode", key=widget_key("relax_rr"))
         settings["auto_refresh"] = flags[3].toggle("AUTO REFRESH", value=settings["auto_refresh"], key=widget_key("auto_refresh"))
         settings["refresh_seconds"] = flags[4].number_input("REFRESH SECONDS", 30, 3600, int(settings["refresh_seconds"]), step=30, key=widget_key("refresh_seconds"))
-        costs = st.columns(2, gap="small")
+        costs = criteria.columns(2, gap="small")
         settings["fee_per_contract"] = costs[0].number_input("ESTIMATED FEE PER LEG $", 0.0, 100.0, float(settings["fee_per_contract"]), step=0.05, key=widget_key("fee_per_contract"))
         settings["slippage_per_contract"] = costs[1].number_input("ESTIMATED SLIPPAGE PER LEG $", 0.0, 100.0, float(settings["slippage_per_contract"]), step=0.05, key=widget_key("slippage_per_contract"))
         def request_reset() -> None:
@@ -242,7 +243,7 @@ def _watchlist_controls(state: dict[str, Any]) -> tuple[dict[str, Any], list[str
         watchlists[selected_list] = _tickers(watchlists[selected_list] + _tickers(raw))
     if file is not None and st.button("IMPORT WATCHLIST", key="pop_import"):
         watchlists[selected_list] = _tickers(watchlists[selected_list] + _tickers(file.getvalue().decode("utf-8-sig", errors="replace")))
-    new_cols = st.columns((2, 1), gap="small")
+    new_cols = st.columns((2, 1), gap="small", vertical_alignment="bottom")
     new_name = new_cols[0].text_input("NEW CUSTOM WATCHLIST", value="", key="pop_new_watchlist")
     if new_cols[1].button("SAVE NEW WATCHLIST", key="pop_new_list") and new_name.strip():
         clean_name = new_name.strip()[:36]
@@ -283,6 +284,23 @@ def _metric_cards(items: list[tuple[str, str]]) -> None:
 
 def _style() -> None:
     st.markdown("""<style>
+      /* P.O.P Lab inputs must stay readable over the terminal's shared orange theme. */
+      .st-key-pop_lab :is([data-testid="stTextInput"],[data-testid="stNumberInput"],[data-testid="stSelectbox"],[data-testid="stMultiSelect"]) input:not(:disabled),
+      .st-key-pop_lab [data-testid="stTextArea"] textarea:not(:disabled){
+        background:#151515!important;background-color:#151515!important;
+        color:#f7f7f7!important;-webkit-text-fill-color:#f7f7f7!important;
+        caret-color:#fb8b1e!important
+      }
+      .st-key-pop_lab :is([data-testid="stTextInput"],[data-testid="stNumberInput"],[data-testid="stSelectbox"],[data-testid="stMultiSelect"]) input::placeholder{
+        color:#b9b9b9!important;-webkit-text-fill-color:#b9b9b9!important;opacity:1!important
+      }
+      .st-key-pop_lab :is([data-testid="stNumberInputContainer"],[data-testid="stSelectbox"],[data-testid="stMultiSelect"]) [role="group"],
+      .st-key-pop_lab [data-testid="stNumberInputContainer"]{
+        background:#151515!important;background-color:#151515!important
+      }
+      .st-key-pop_lab :is([data-testid="stNumberInputStepDown"],[data-testid="stNumberInputStepUp"]){
+        background:#242424!important;color:#f7f7f7!important
+      }
       .st-key-pop_lab .pl-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:6px;margin:6px 0}
       .st-key-pop_lab .pl-card{background:#101010;border:1px solid #fb8b1e;border-radius:6px;padding:7px 9px;min-height:49px}
       .st-key-pop_lab .pl-card small{display:block;color:#ffa84e;font:700 10px 'Courier New',monospace;text-transform:uppercase}
@@ -291,7 +309,14 @@ def _style() -> None:
       .st-key-pop_lab .pl-winner strong{color:#fb8b1e;font:800 17px 'Courier New',monospace}
       .st-key-pop_lab .pl-winner span{color:#f5f5f5;font:12px 'Courier New',monospace}
       .st-key-pop_lab_memory_reader,.st-key-pop_lab_memory_writer{display:none!important}
-      @media(max-width:530px){.st-key-pop_lab .pl-cards{grid-template-columns:repeat(2,minmax(0,1fr))}.st-key-pop_lab .pl-card strong{font-size:15px}}
+      @media(max-width:600px){
+        .st-key-pop_lab .st-key-pop_lab_presets [data-testid="stHorizontalBlock"]{display:grid!important;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px!important}
+        .st-key-pop_lab .st-key-pop_lab_criteria [data-testid="stHorizontalBlock"]{display:grid!important;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px!important}
+        .st-key-pop_lab :is(.st-key-pop_lab_presets,.st-key-pop_lab_criteria) [data-testid="stColumn"]{width:100%!important;min-width:0!important;flex:none!important}
+        .st-key-pop_lab .st-key-pop_lab_criteria [data-testid="stWidgetLabel"]{min-height:2.7em}
+        .st-key-pop_lab .pl-cards{grid-template-columns:repeat(2,minmax(0,1fr))}
+        .st-key-pop_lab .pl-card strong{font-size:15px}
+      }
     </style>""", unsafe_allow_html=True)
 
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Headless iPhone-sized P.O.P Lab render with synthetic option data.
+"""Headless desktop and iPhone P.O.P Lab render with production theme CSS.
 
 Runs the actual production renderer with a local Streamlit server. No broker
 credentials, network market data, previews or order submissions are available.
@@ -24,6 +24,8 @@ from selenium.webdriver.support.ui import WebDriverWait
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = '''
+import ast
+from pathlib import Path
 from datetime import date, datetime, timedelta, time
 import hashlib
 from zoneinfo import ZoneInfo
@@ -43,6 +45,21 @@ class NoBroker:
         return blocked
 
 st.set_page_config(page_title="P.O.P Lab mobile fixture", layout="wide")
+# Load the exact shared stylesheet without executing the legacy terminal core
+# (which would initialize broker and authentication flows in this fixture).
+core_path = Path(ui.__file__).with_name("terminal_core.py")
+core_ast = ast.parse(core_path.read_text(encoding="utf-8"))
+shared_style = next(
+    ast.literal_eval(node.args[0]) for node in ast.walk(core_ast)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+    and node.func.attr == "markdown" and node.args
+    and isinstance(node.args[0], ast.Constant)
+    and isinstance(node.args[0].value, str)
+    and "--bb-orange:" in node.args[0].value
+)
+st.markdown(shared_style, unsafe_allow_html=True)
+from src.theme import install_typing_caret_theme
+install_typing_caret_theme()
 now = datetime.now(ET)
 expiry = (now + timedelta(days=7)).date()
 settlement = datetime.combine(expiry, time(16, 0), ET)
@@ -125,44 +142,113 @@ def main() -> int:
             options.add_argument("--headless=new")
             options.add_argument("--no-sandbox")
             options.add_argument("--disable-dev-shm-usage")
-            options.add_argument("--window-size=440,956")
+            options.add_argument("--window-size=1440,900")
             if os.environ.get("POP_LAB_CHROME_BINARY"):
                 options.binary_location = os.environ["POP_LAB_CHROME_BINARY"]
             driver = webdriver.Chrome(options=options)
-            driver.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
-                "width": 440, "height": 956, "deviceScaleFactor": 3, "mobile": True,
-            })
-            driver.get(f"http://127.0.0.1:{port}/")
-            WebDriverWait(driver, 60).until(
-                lambda browser: "WINNER" in browser.find_element(By.TAG_NAME, "body").text
-            )
-            WebDriverWait(driver, 30).until(
-                lambda browser: len(browser.find_elements(By.CSS_SELECTOR, "[data-testid='stPlotlyChart']")) > 0
-            )
-            observed = driver.execute_script("""
+            for width, height, dpr, mobile in ((1440, 900, 1, False), (440, 956, 3, True)):
+                driver.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+                    "width": width, "height": height, "deviceScaleFactor": dpr,
+                    "mobile": mobile,
+                })
+                driver.get(f"http://127.0.0.1:{port}/")
+                WebDriverWait(driver, 60).until(
+                    lambda browser: "WINNER" in browser.find_element(By.TAG_NAME, "body").text
+                )
+                WebDriverWait(driver, 30).until(
+                    lambda browser: len(browser.find_elements(By.CSS_SELECTOR, "[data-testid='stPlotlyChart']")) > 0
+                )
+                observed = driver.execute_script("""
                 const viewport = document.documentElement.clientWidth;
                 const cards = [...document.querySelectorAll('.st-key-pop_lab .pl-card')];
                 const buttons = [...document.querySelectorAll('.st-key-pop_lab button')];
                 const chart = document.querySelector('.st-key-pop_lab [data-testid="stPlotlyChart"]');
                 const grid = document.querySelector('.st-key-pop_lab .pl-cards');
                 const cell = grid && getComputedStyle(grid).gridTemplateColumns.split(' ').length;
+                const root = document.querySelector('.st-key-pop_lab');
+                const selector = '[data-testid="stTextInput"] input,' +
+                    '[data-testid="stNumberInput"] input,' +
+                    '[data-testid="stSelectbox"] [role="combobox"],' +
+                    '[data-testid="stMultiSelect"] [role="combobox"]';
+                function rgba(value) {
+                    const parts = (value.match(/[\\d.]+/g) || []).map(Number);
+                    return parts.length >= 3 ? parts : [0, 0, 0, 0];
+                }
+                function luminance([r, g, b]) {
+                    const channels = [r,g,b].map(c => {
+                        const s = c / 255;
+                        return s <= .04045 ? s / 12.92 : Math.pow((s + .055) / 1.055, 2.4);
+                    });
+                    return .2126*channels[0] + .7152*channels[1] + .0722*channels[2];
+                }
+                function paintedBackground(node) {
+                    for (let el=node; el; el=el.parentElement) {
+                        const value=getComputedStyle(el).backgroundColor;
+                        if (rgba(value)[3] === undefined || rgba(value)[3] > .99) return value;
+                    }
+                    return 'rgb(0,0,0)';
+                }
+                const inputs = [...root.querySelectorAll(selector)].filter(el => {
+                    const rect=el.getBoundingClientRect();
+                    return rect.width >= 15 && rect.height >= 15;
+                }).map(el => {
+                    const rect=el.getBoundingClientRect();
+                    const style=getComputedStyle(el);
+                    const color=style.webkitTextFillColor || style.color;
+                    const background=paintedBackground(el);
+                    const a=luminance(rgba(color)), b=luminance(rgba(background));
+                    return {
+                        type:el.closest('[data-testid]')?.getAttribute('data-testid'),
+                        label:el.getAttribute('aria-label') || el.closest('[data-testid]')?.innerText?.slice(0,35),
+                        color, background, ratio:(Math.max(a,b)+.05)/(Math.min(a,b)+.05),
+                        left:rect.left,right:rect.right,width:rect.width,
+                    };
+                });
+                const alignmentGaps = [...root.querySelectorAll('[data-testid="stHorizontalBlock"]')]
+                    .map(row => [...row.querySelectorAll(':scope > [data-testid="stColumn"]')]
+                        .map(col => {
+                            const field=col.querySelector(
+                                '[data-testid="stNumberInput"] input,' +
+                                '[data-testid="stSelectbox"] [role="combobox"],' +
+                                '[data-testid="stTextInput"] input');
+                            if (!field || field.getBoundingClientRect().width < 15) return null;
+                            return {columnTop:col.getBoundingClientRect().top,
+                                    fieldTop:field.getBoundingClientRect().top};
+                        }).filter(Boolean))
+                    .flatMap(fields => {
+                        const sameLine = [];
+                        for (const field of fields) {
+                            const group = sameLine.find(g => Math.abs(g[0].columnTop-field.columnTop) <= 3);
+                            if (group) group.push(field); else sameLine.push([field]);
+                        }
+                        return sameLine.filter(g => g.length >= 2)
+                            .map(g => Math.max(...g.map(f => f.fieldTop))-
+                                      Math.min(...g.map(f => f.fieldTop)));
+                    });
                 return {
                   viewport, documentWidth: document.documentElement.scrollWidth,
                   bodyWidth: document.body.scrollWidth, cardCount: cards.length,
                   cardsWithinViewport: cards.every(el => el.getBoundingClientRect().right <= viewport+3),
                   controlCount: buttons.length, chartWidth: chart && chart.getBoundingClientRect().width,
-                  gridColumns: cell,
+                  gridColumns: cell, inputs, alignmentGaps,
                 };
-            """)
-            assert observed["viewport"] == 440, observed
-            assert observed["documentWidth"] <= observed["viewport"] + 3, observed
-            assert observed["bodyWidth"] <= observed["viewport"] + 3, observed
-            assert observed["cardsWithinViewport"] and observed["cardCount"] >= 9, observed
-            assert observed["controlCount"] >= 8, observed
-            assert observed["chartWidth"] and observed["chartWidth"] <= observed["viewport"], observed
-            assert observed["gridColumns"] == 2, observed
-            assert "E*TRADE PREVIEW ACCEPTED" not in driver.find_element(By.TAG_NAME, "body").text
-            print("P.O.P Lab iPhone 16 Pro Max browser layout PASS:", observed)
+                """)
+                assert observed["viewport"] == width, observed
+                assert observed["documentWidth"] <= width + 3, observed
+                assert observed["bodyWidth"] <= width + 3, observed
+                assert observed["cardsWithinViewport"] and observed["cardCount"] >= 9, observed
+                assert observed["controlCount"] >= 8, observed
+                assert observed["chartWidth"] and observed["chartWidth"] <= width, observed
+                assert (observed["gridColumns"] == 2 if mobile
+                        else observed["gridColumns"] >= 5), observed
+                assert len(observed["inputs"]) >= 15, observed
+                assert all(x["ratio"] >= 4.5 for x in observed["inputs"]), observed
+                assert all(x["left"] >= -2 and x["right"] <= width + 3 for x in observed["inputs"]), observed
+                if not mobile:
+                    assert len(observed["alignmentGaps"]) >= 3, observed
+                assert all(gap <= 6 for gap in observed["alignmentGaps"]), observed
+                assert "E*TRADE PREVIEW ACCEPTED" not in driver.find_element(By.TAG_NAME, "body").text
+                print(f"P.O.P Lab {width}px browser contrast/layout PASS:", observed)
             return 0
         finally:
             if driver:
