@@ -420,6 +420,14 @@ textarea:not(:disabled),
     border-color:__RAJ_DROPDOWN_ACCENT__ !important;
     background:#050505 !important;
 }
+
+/* The legacy shell draws a border around the whole status widget. Its native
+   Stop button already has its own border, so the outer one boxes the running
+   icon and visually collides with the button on narrow toolbars. */
+[data-testid="stStatusWidget"] {
+    border:0 !important;
+    background:transparent !important;
+}
 </style>
 """.replace("__RAJ_CARET_COLOR__", BB_ORANGE).replace("__RAJ_DROPDOWN_ACCENT__", BB_ORANGE)
 
