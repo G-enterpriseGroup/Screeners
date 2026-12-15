@@ -696,6 +696,9 @@ def _reasons(candidate: Any, settings: dict[str, Any]) -> tuple[str, ...]:
 def _show_results(client: Any, state: dict[str, Any], batches: list[Any], last_update: Any,
                   vault_key: str = "") -> None:
     settings = state["settings"]
+    warnings = tuple(st.session_state.get("_pop_load_warnings") or ())
+    scanned = bool(st.session_state.get("_pop_last_run") or batches)
+    contracts = sum(batch.contracts_analyzed for batch in batches)
     all_candidates = sorted((rescore(c, settings) for batch in batches for c in batch.candidates),
                             key=lambda c: c.score, reverse=True)
     winners = [c for c in all_candidates if not _reasons(c, settings)]
@@ -703,10 +706,26 @@ def _show_results(client: Any, state: dict[str, Any], batches: list[Any], last_u
     st.session_state["_pop_current_max_risk"] = float(settings["max_risk"])
     if winners:
         _winner(winners[0], vault_key)
+    elif not scanned:
+        st.info("SCAN NOT RUN // Select tickers and press SCAN NOW to load live E\\*TRADE chains.")
     else:
         st.error("NO QUALIFYING TRADES")
+        if not contracts and warnings:
+            quote_rejected = any("stale quote" in warning.lower() or
+                                 "unverified underlying quote status" in warning.lower()
+                                 for warning in warnings)
+            if quote_rejected:
+                statuses = sorted({str(loaded.spot_quote.quote_status or "MISSING")
+                                   for loaded in (st.session_state.get("_pop_loaded") or {}).values()
+                                   if loaded.spot_quote and loaded.spot_quote.issues})
+                suffix = f" (E\\*TRADE status: {', '.join(statuses)})" if statuses else ""
+                st.warning("LIVE DATA UNAVAILABLE // E\\*TRADE underlying quotes are stale or "
+                           f"unverified{suffix}. 0 validated contracts; scan again when live quotes resume.")
+            else:
+                st.warning("NO VALIDATED CONTRACTS // E\\*TRADE market data did not pass the "
+                           "checks below. No trade can be modeled from this scan.")
     _metric_cards([("Tickers scanned", str(len(batches))),
-                   ("Contracts analyzed", str(sum(b.contracts_analyzed for b in batches))),
+                   ("Contracts analyzed", str(contracts)),
                    ("Combinations evaluated", str(sum(b.evaluated for b in batches))),
                    ("Qualified", str(len(winners))),
                    ("Minimum POP", str(settings["min_pop"]) + "%"),
@@ -715,12 +734,13 @@ def _show_results(client: Any, state: dict[str, Any], batches: list[Any], last_u
                     else _number(max((c.analysis.reward_risk for c in all_candidates
                                       if c.analysis.reward_risk is not None), default=None))),
                    ("Last data update", str(last_update or "—")),
-                   ("Status", "INCOMPLETE" if any(b.truncated for b in batches) or
-                    any("incomplete" in w.lower() for w in st.session_state.get("_pop_load_warnings", ()))
+                   ("Status", "NO VALIDATED DATA" if scanned and not contracts and warnings else
+                    "INCOMPLETE" if any(b.truncated for b in batches) or
+                    any("incomplete" in w.lower() for w in warnings)
                     else "READY" if batches else "NO SCAN")])
     if any(b.truncated or any("scope capped" in d for d in b.diagnostics) for b in batches):
         st.warning("SCAN SCOPE BOUNDED // Results cover only the displayed strikes and combination limits; absence of a match is not an exhaustive market search.")
-    for warning in st.session_state.get("_pop_load_warnings", ()):
+    for warning in warnings:
         st.caption(warning)
     if winners:
         st.subheader("QUALIFYING TRADES")
@@ -737,13 +757,13 @@ def _show_results(client: Any, state: dict[str, Any], batches: list[Any], last_u
         for diagnostic in batch.diagnostics:
             st.caption(f"{batch.symbol if hasattr(batch, 'symbol') else 'SCAN'} // {diagnostic}")
     if not all_candidates:
-        if batches or st.session_state.get("_pop_load_warnings"):
+        if batches or warnings:
             with st.expander("REJECTED DATA / NEAR MATCHES", expanded=True):
                 st.write("No complete strategy could be modeled from the validated contracts and selected risk limits.")
                 for batch in batches:
                     for diagnostic in batch.diagnostics:
                         st.write(f"{batch.symbol}: {diagnostic}")
-                for warning in st.session_state.get("_pop_load_warnings", ()):
+                for warning in warnings:
                     st.write(warning)
         return
     lookup = [(c.symbol + " / " + c.strategy + " / " + c.expiry.isoformat() +
@@ -821,6 +841,8 @@ def render_pop_lab(client: Any, *, vault_key: str = "") -> None:
             st.session_state["_pop_scope"] = scope
             st.session_state.pop("_pop_batches", None)
             st.session_state.pop("_pop_loaded", None)
+            st.session_state.pop("_pop_load_warnings", None)
+            st.session_state.pop("_pop_last_update", None)
             st.session_state["_pop_last_run"] = 0
         math_signature = (settings["pricing"], settings["strategy"], settings["fee_per_contract"],
                           settings["slippage_per_contract"])
@@ -873,6 +895,7 @@ def render_pop_lab(client: Any, *, vault_key: str = "") -> None:
                                                      text=f"{symbol} // expiration {done}/{total}"))
                             if loaded.spot is None:
                                 warnings.append(f"{symbol} // no valid underlying quote")
+                                warnings.extend(f"{symbol} // {warning}" for warning in loaded.warnings)
                                 continue
                             event = st.session_state.get("_etrade_cache_last_event") or {}
                             if (event.get("stale") or getattr(client, "is_offline", False)
@@ -885,7 +908,7 @@ def render_pop_lab(client: Any, *, vault_key: str = "") -> None:
                             batch = scan_symbol(symbol, loaded.spot, loaded.quote_rows, datetime.now(_ET), batch_settings)
                             batches.append(batch)
                             loaded_by_symbol[symbol] = loaded
-                            if not loaded.complete:
+                            if not loaded.complete and loaded.expiries:
                                 warnings.append(f"{symbol} // incomplete E*TRADE expiration coverage; ranking is partial")
                             updates.append(loaded.data_updated)
                             for warning in loaded.warnings:

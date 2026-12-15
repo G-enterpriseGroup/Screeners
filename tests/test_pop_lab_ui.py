@@ -8,7 +8,7 @@ import math
 import unittest
 from contextlib import nullcontext
 from dataclasses import replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 from streamlit.testing.v1 import AppTest
 
 from src import pop_lab_ui as ui
+from src.pop_lab_data import LoadedSymbol, SpotQuote
 from src.pop_lab_math import Leg, PayoffLeg, evaluate_payoff
 from src.pop_lab_scan import Candidate, ScanResult
 
@@ -136,6 +137,45 @@ class PopLabUiTests(unittest.TestCase):
             self.assertFalse(app.exception)
             self.assertEqual(app.number_input(key="pop_lab_threshold").value, 85)
             self.assertEqual(app.session_state[key]["settings"]["min_pop"], 85)
+
+    def test_scan_distinguishes_no_scan_from_rejected_closing_quotes(self) -> None:
+        def browser_loaded(vault: str):
+            key = "_pop_state_" + ui._memory_key(vault)
+            return ui._clean_state(ui.st.session_state.get(key)), True
+
+        quoted = datetime.now(ZoneInfo("America/New_York")) - timedelta(hours=5)
+        spot = SpotQuote("XSP", 706.62, "LAST", quoted, "CLOSING", "INDEX", None,
+                         ("stale quote", "unverified underlying quote status"))
+        loaded = LoadedSymbol("XSP", 706.62, (), (),
+                              ("underlying: stale quote", "underlying: unverified underlying quote status"),
+                              quoted, spot, (), False)
+        client = SimpleNamespace(is_offline=False)
+        globals()["_closing_client"] = client
+        with patch.object(ui, "_load", side_effect=browser_loaded), \
+             patch.object(ui, "_MEMORY", return_value={"source": "empty"}), \
+             patch.object(ui, "load_symbol", return_value=loaded) as load, \
+             patch.object(ui, "scan_symbol", side_effect=lambda symbol, *_: ScanResult(
+                 (), 0, 0, ("No modeled same-expiration candidates from the verified chain",),
+                 symbol=symbol)):
+            app = AppTest.from_string("from src.pop_lab_ui import render_pop_lab\n"
+                                      "from tests.test_pop_lab_ui import _closing_client\n"
+                                      "render_pop_lab(_closing_client, vault_key='closing-fixture')").run(timeout=20)
+            self.assertFalse(app.exception)
+            self.assertTrue(any("SCAN NOT RUN" in item.value for item in app.info))
+            self.assertFalse(app.error)
+            try:
+                app.button(key="pop_run").click().run(timeout=30)
+                self.assertFalse(app.exception, [repr(item) for item in app.exception])
+                self.assertEqual(load.call_count, 6)
+                self.assertTrue(any("NO QUALIFYING TRADES" in item.value for item in app.error))
+                self.assertTrue(any("LIVE DATA UNAVAILABLE" in item.value and "CLOSING" in item.value
+                                    for item in app.warning))
+                self.assertTrue(any("E\\*TRADE" in item.value for item in app.warning))
+                self.assertFalse(any("incomplete E*TRADE expiration coverage" in item.value
+                                     for item in app.caption))
+                self.assertTrue(any("NO VALIDATED DATA" in item.value for item in app.markdown))
+            finally:
+                del globals()["_closing_client"]
 
     def test_reset_restores_non_pop_number_and_toggle_with_new_widget_generation(self) -> None:
         def browser_loaded(vault: str):
