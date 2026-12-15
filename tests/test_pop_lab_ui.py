@@ -170,6 +170,7 @@ class PopLabUiTests(unittest.TestCase):
                 self.assertTrue(any("NO QUALIFYING TRADES" in item.value for item in app.error))
                 self.assertTrue(any("LIVE DATA UNAVAILABLE" in item.value and "CLOSING" in item.value
                                     for item in app.warning))
+                self.assertTrue(any("E\\*TRADE" in item.value for item in app.warning))
                 self.assertFalse(any("incomplete E*TRADE expiration coverage" in item.value
                                      for item in app.caption))
                 self.assertTrue(any("NO VALIDATED DATA" in item.value for item in app.markdown))

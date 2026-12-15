@@ -707,7 +707,7 @@ def _show_results(client: Any, state: dict[str, Any], batches: list[Any], last_u
     if winners:
         _winner(winners[0], vault_key)
     elif not scanned:
-        st.info("SCAN NOT RUN // Select tickers and press SCAN NOW to load live E*TRADE chains.")
+        st.info("SCAN NOT RUN // Select tickers and press SCAN NOW to load live E\\*TRADE chains.")
     else:
         st.error("NO QUALIFYING TRADES")
         if not contracts and warnings:
@@ -718,11 +718,11 @@ def _show_results(client: Any, state: dict[str, Any], batches: list[Any], last_u
                 statuses = sorted({str(loaded.spot_quote.quote_status or "MISSING")
                                    for loaded in (st.session_state.get("_pop_loaded") or {}).values()
                                    if loaded.spot_quote and loaded.spot_quote.issues})
-                suffix = f" (E*TRADE status: {', '.join(statuses)})" if statuses else ""
-                st.warning("LIVE DATA UNAVAILABLE // E*TRADE underlying quotes are stale or "
+                suffix = f" (E\\*TRADE status: {', '.join(statuses)})" if statuses else ""
+                st.warning("LIVE DATA UNAVAILABLE // E\\*TRADE underlying quotes are stale or "
                            f"unverified{suffix}. 0 validated contracts; scan again when live quotes resume.")
             else:
-                st.warning("NO VALIDATED CONTRACTS // E*TRADE market data did not pass the "
+                st.warning("NO VALIDATED CONTRACTS // E\\*TRADE market data did not pass the "
                            "checks below. No trade can be modeled from this scan.")
     _metric_cards([("Tickers scanned", str(len(batches))),
                    ("Contracts analyzed", str(contracts)),
