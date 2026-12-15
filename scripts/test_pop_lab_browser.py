@@ -337,6 +337,7 @@ def main() -> int:
                 WebDriverWait(driver, 20).until(lambda _: cash_switch().is_selected() == initial)
                 mode = driver.find_element(By.CSS_SELECTOR,
                     '.st-key-pop_lab [data-testid="stSelectbox"] input[aria-label="TRADING MODE"]')
+                driver.execute_script("arguments[0].scrollIntoView({block:'center'})", mode)
                 mode.click()
                 WebDriverWait(driver, 20).until(lambda browser: browser.find_element(
                     By.XPATH, '//*[@role="option" and contains(.,"Strict Mode")]')).click()
@@ -371,6 +372,7 @@ def main() -> int:
                     # Keep the winner/card fixture intact for the next viewport.
                     mode = driver.find_element(By.CSS_SELECTOR,
                         '.st-key-pop_lab [data-testid="stSelectbox"] input[aria-label="TRADING MODE"]')
+                    driver.execute_script("arguments[0].scrollIntoView({block:'center'})", mode)
                     mode.click()
                     WebDriverWait(driver, 20).until(lambda browser: browser.find_element(
                         By.XPATH, '//*[@role="option" and contains(.,"High Probability Mode")]')).click()
