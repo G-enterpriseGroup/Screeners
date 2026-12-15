@@ -53,6 +53,7 @@ DEFAULT_TAB_ORDER = [
     "VERTI PHONE",
     "R.I.C.",
     "P.O.P LAB",
+    "EARNINGS CALENDARS",
     "PROTECTIVE PUTS",
     "SCHWAB RISK SIZING",
     "GEX",
@@ -188,6 +189,8 @@ def _clean_order(order: Iterable[str] | None) -> list[str]:
         out.insert(insert_at, "R.I.C.")
     if "P.O.P LAB" not in out and "R.I.C." in out:
         out.insert(out.index("R.I.C.") + 1, "P.O.P LAB")
+    if "EARNINGS CALENDARS" not in out and "P.O.P LAB" in out:
+        out.insert(out.index("P.O.P LAB") + 1, "EARNINGS CALENDARS")
     for item in DEFAULT_TAB_ORDER:
         if item not in out:
             out.append(item)

@@ -72,6 +72,9 @@ PRODUCTION_PYTHON_FILES = [
     SRC / "pop_lab_data.py",
     SRC / "pop_lab_scan.py",
     SRC / "pop_lab_ui.py",
+    SRC / "earnings_calendar.py",
+    SRC / "earnings_calendar_sources.py",
+    SRC / "earnings_calendar_ui.py",
 ]
 
 
@@ -93,6 +96,7 @@ REQUIRED_APP_IMPORTS = [
     "from src.verti_phone_ui import render_verti_phone",
     "from src.reverse_iron_condor_ui import render_reverse_iron_condor",
     "from src.pop_lab_ui import render_pop_lab",
+    "from src.earnings_calendar_ui import render_earnings_calendars",
 ]
 
 
@@ -253,6 +257,8 @@ def main() -> int:
             errors.append("APP ROUTE MISSING: R.I.C. dispatch")
         if 'elif active_tab == "P.O.P LAB":' not in app_text:
             errors.append("APP ROUTE MISSING: P.O.P LAB dispatch")
+        if 'elif active_tab == "EARNINGS CALENDARS":' not in app_text:
+            errors.append("APP ROUTE MISSING: EARNINGS CALENDARS dispatch")
         if 'elif active_tab == "REBALANCE PORTFOLIO":' not in app_text:
             errors.append("APP ROUTE MISSING: REBALANCE PORTFOLIO dispatch")
         if "maybe_auto_watch_risk_entries(_live_etrade_client())" not in app_text:
@@ -277,6 +283,8 @@ def main() -> int:
             errors.append("NAV ROUTE MISSING: R.I.C. tab")
         if '"P.O.P LAB"' not in nav_text:
             errors.append("NAV ROUTE MISSING: P.O.P LAB tab")
+        if '"EARNINGS CALENDARS"' not in nav_text:
+            errors.append("NAV ROUTE MISSING: EARNINGS CALENDARS tab")
 
     risk_route = SRC / "risk_sizing_ui_v7.py"
     if risk_route.exists():

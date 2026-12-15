@@ -202,6 +202,10 @@
         const ricIndex = out.indexOf("R.I.C.");
         if (ricIndex !== -1) out.splice(ricIndex + 1, 0, "P.O.P LAB");
       }
+      if (allowed.includes("EARNINGS CALENDARS") && !out.includes("EARNINGS CALENDARS")) {
+        const popLabIndex = out.indexOf("P.O.P LAB");
+        if (popLabIndex !== -1) out.splice(popLabIndex + 1, 0, "EARNINGS CALENDARS");
+      }
       allowed.forEach((item) => { if (!out.includes(item)) out.push(item); });
       return out;
     }

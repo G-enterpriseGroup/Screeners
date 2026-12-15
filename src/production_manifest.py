@@ -102,6 +102,11 @@ FEATURE_ROUTES = {
             "src/etrade_client.py",
         ],
     },
+    "earnings_calendars": {
+        "entry": "src/earnings_calendar_ui.py",
+        "owner": "src/earnings_calendar_ui.py",
+        "support": ["src/earnings_calendar.py", "src/earnings_calendar_sources.py", "src/option_book.py", "src/yfinance_options.py", "src/etrade_client.py"],
+    },
     "pop_lab": {
         "entry": "src/pop_lab_ui.py",
         "owner": "src/pop_lab_ui.py",

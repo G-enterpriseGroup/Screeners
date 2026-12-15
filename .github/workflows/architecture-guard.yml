@@ -67,6 +67,11 @@ jobs:
       - name: Test Risk live-order helpers without broker submission
         run: python scripts/test_risk_live_order_helpers.py
 
+      - name: Test Earnings Calendars history, modeling and reviewed orders
+        run: |
+          python -m py_compile src/earnings_calendar.py src/earnings_calendar_sources.py src/earnings_calendar_ui.py
+          python -m unittest tests.test_earnings_calendar tests.test_earnings_calendar_sources tests.test_earnings_calendar_navigation tests.test_earnings_calendar_ui
+
       - name: Test P.O.P Lab math, market data, scanner and preview-only UI
         run: |
           python -m py_compile src/pop_lab_math.py src/pop_lab_data.py src/pop_lab_scan.py src/pop_lab_ui.py

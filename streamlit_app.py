@@ -102,6 +102,7 @@ from src.holdings_snapshot_mode import build_manual_holdings_renderer
 from src.lock_screen_v2 import render_seamless_lock_screen
 from src.option_book_ui import render_option_book
 from src.pop_lab_ui import render_pop_lab
+from src.earnings_calendar_ui import render_earnings_calendars
 from src.performance_ui import render_performance
 from src.fixed_income_ui import render_fixed_income
 from src.networth_ui import render_networth
@@ -596,6 +597,10 @@ _TERMINAL_PAGE_HEADERS = {
         "P.O.P LAB",
         "PROBABILITY OF PROFIT SCANNER",
     ),
+    "EARNINGS CALENDARS": (
+        "EARNINGS CALENDARS",
+        "UPCOMING EARNINGS // STEADYOPTIONS HISTORY // VISUAL SPREAD BUILDER // REVIEW + EXPLICIT SEND",
+    ),
     "VERTI PHONE": (
         "VERTI PHONE",
         "PHONE VERTICALS // ALL YEARS // PORTFOLIO + SCANNER // REVIEW + EXPLICIT SEND",
@@ -832,6 +837,9 @@ with _terminal_tab_layout(_trade_access_code_hash()) as (tab_order, active_tab):
 
     elif active_tab == "P.O.P LAB":
         render_pop_lab(_etrade_client(), vault_key=_trade_access_code_hash())
+
+    elif active_tab == "EARNINGS CALENDARS":
+        render_earnings_calendars(_etrade_client(), _touch_etrade_session, vault_key=_trade_access_code_hash())
 
     elif active_tab == "VERTI PHONE":
         render_verti_phone(_etrade_client(), _touch_etrade_session, vault_key=_trade_access_code_hash())
