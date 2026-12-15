@@ -28,6 +28,7 @@ import streamlit.components.v1 as components
 from src.option_book import build_preview_payload, preview_details
 from src.pop_lab_data import load_symbol, normalize_spot, verify_contract
 from src.pop_lab_scan import qualification, rescore, scan_symbol
+from src.theme import install_native_switch_theme
 
 
 # ==============================
@@ -213,6 +214,8 @@ def _settings_controls(saved: dict[str, Any]) -> dict[str, Any]:
         settings["cash_only"] = flags[1].toggle("CASH-SETTLED ONLY", value=settings["cash_only"], key=widget_key("cash_only"))
         settings["relax_rr"] = flags[2].toggle("RELAX REWARD:RISK", value=settings["relax_rr"], disabled=settings["mode"] != "High Probability Mode", key=widget_key("relax_rr"))
         settings["auto_refresh"] = flags[3].toggle("AUTO REFRESH", value=settings["auto_refresh"], key=widget_key("auto_refresh"))
+        for name in ("assignment_free", "cash_only", "relax_rr", "auto_refresh"):
+            install_native_switch_theme(widget_key(name))
         settings["refresh_seconds"] = flags[4].number_input("REFRESH SECONDS", 30, 3600, int(settings["refresh_seconds"]), step=30, key=widget_key("refresh_seconds"))
         costs = criteria.columns(2, gap="small")
         settings["fee_per_contract"] = costs[0].number_input("ESTIMATED FEE PER LEG $", 0.0, 100.0, float(settings["fee_per_contract"]), step=0.05, key=widget_key("fee_per_contract"))
@@ -300,6 +303,35 @@ def _style() -> None:
       }
       .st-key-pop_lab :is([data-testid="stNumberInputStepDown"],[data-testid="stNumberInputStepUp"]){
         background:#242424!important;color:#f7f7f7!important
+      }
+      /* Keep selected tickers and their remove controls legible in every state. */
+      .st-key-pop_lab [data-testid="stMultiSelect"] [data-tag]{
+        background:#171717!important;color:#f7f7f7!important;
+        border:1px solid #fb8b1e!important
+      }
+      .st-key-pop_lab [data-testid="stMultiSelect"] [data-tag]:hover{
+        background:#292929!important;border-color:#fff!important
+      }
+      .st-key-pop_lab [data-testid="stMultiSelect"] [data-tag]:focus-visible,
+      .st-key-pop_lab [data-testid="stMultiSelect"] [data-tag] button:focus-visible{
+        outline:2px solid #0068ff!important;outline-offset:2px!important
+      }
+      .st-key-pop_lab [data-testid="stMultiSelect"] [data-tag] span[title]{
+        color:#f7f7f7!important;-webkit-text-fill-color:#f7f7f7!important
+      }
+      .st-key-pop_lab [data-testid="stMultiSelect"] [data-tag] button,
+      .st-key-pop_lab [data-testid="stMultiSelect"] [data-tag] button svg{
+        color:#ffb261!important;stroke:currentColor!important
+      }
+      .st-key-pop_lab [data-testid="stMultiSelect"] [data-tag] button:hover,
+      .st-key-pop_lab [data-testid="stMultiSelect"] [data-tag] button:hover svg{
+        color:#fff!important
+      }
+      .st-key-pop_lab .st-key-pop_lab_criteria label:has(input[role="switch"]:not(:disabled)):hover > div:first-of-type{
+        outline-color:#fff!important
+      }
+      .st-key-pop_lab .st-key-pop_lab_criteria label:has(input[role="switch"]:disabled){
+        opacity:.82!important
       }
       .st-key-pop_lab .pl-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:6px;margin:6px 0}
       .st-key-pop_lab .pl-card{background:#101010;border:1px solid #fb8b1e;border-radius:6px;padding:7px 9px;min-height:49px}

@@ -17,8 +17,10 @@ import time
 from urllib.request import urlopen
 
 from selenium import webdriver
+from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import WebDriverWait
 
 
@@ -102,6 +104,9 @@ if "_pop_batches" not in st.session_state:
     st.session_state["_pop_loaded"] = {"XSP": LoadedSymbol(
         "XSP", 706.62, tuple(quotes), (expiry,), (), now, spot, (), True)}
 ui.render_pop_lab(NoBroker(), vault_key="pop-browser-fixture")
+if st.button("RUNNING TOOLBAR TEST", key="fixture_running_toolbar"):
+    import time as _time
+    _time.sleep(8)
 '''
 
 
@@ -188,6 +193,10 @@ def main() -> int:
                     }
                     return 'rgb(0,0,0)';
                 }
+                function contrast(first, second) {
+                    const a=luminance(rgba(first)), b=luminance(rgba(second));
+                    return (Math.max(a,b)+.05)/(Math.min(a,b)+.05);
+                }
                 const inputs = [...root.querySelectorAll(selector)].filter(el => {
                     const rect=el.getBoundingClientRect();
                     return rect.width >= 15 && rect.height >= 15;
@@ -225,12 +234,50 @@ def main() -> int:
                             .map(g => Math.max(...g.map(f => f.fieldTop))-
                                       Math.min(...g.map(f => f.fieldTop)));
                     });
+                const switches = [...root.querySelectorAll('input[role="switch"]')]
+                    .map(input => {
+                        const label=input.closest('label');
+                        const track=label?.querySelector(':scope > div:first-of-type');
+                        const thumb=track?.querySelector(':scope > div:first-of-type');
+                        if (!track || !thumb) return {missingParts: true, label:label?.textContent};
+                        const surface=paintedBackground(track.parentElement);
+                        const style=getComputedStyle(track);
+                        const edge=Math.max(
+                            parseFloat(style.outlineWidth)>0 && style.outlineStyle!=='none'
+                                ? contrast(style.outlineColor,surface) : 0,
+                            parseFloat(style.borderTopWidth)>0 && style.borderTopStyle!=='none'
+                                ? contrast(style.borderTopColor,surface) : 0);
+                        const rect=track.getBoundingClientRect();
+                        return {
+                            label:label.textContent.trim(), checked:input.checked,
+                            disabled:input.disabled || input.getAttribute('aria-disabled')==='true',
+                            edgeRatio:edge,
+                            thumbRatio:contrast(paintedBackground(thumb),paintedBackground(track)),
+                            width:rect.width,height:rect.height,
+                            left:rect.left,right:rect.right,
+                            opacity:getComputedStyle(track).opacity,
+                        };
+                    });
+                const tags=[...root.querySelectorAll('[data-testid="stMultiSelect"] [data-tag]')]
+                    .map(tag => {
+                        const title=tag.querySelector('[title]');
+                        const remove=tag.querySelector('button[aria-label^="Remove"]');
+                        const backdrop=paintedBackground(tag);
+                        const rect=tag.getBoundingClientRect();
+                        const icon=remove?.querySelector('path');
+                        return {
+                            label:title?.textContent?.trim(),
+                            textRatio:title ? contrast(getComputedStyle(title).color,backdrop) : 0,
+                            removeRatio:icon ? contrast(getComputedStyle(icon).stroke,backdrop) : 0,
+                            hasRemove:!!remove, left:rect.left,right:rect.right,
+                        };
+                    });
                 return {
                   viewport, documentWidth: document.documentElement.scrollWidth,
                   bodyWidth: document.body.scrollWidth, cardCount: cards.length,
                   cardsWithinViewport: cards.every(el => el.getBoundingClientRect().right <= viewport+3),
                   controlCount: buttons.length, chartWidth: chart && chart.getBoundingClientRect().width,
-                  gridColumns: cell, inputs, alignmentGaps,
+                  gridColumns: cell, inputs, alignmentGaps, switches, tags,
                 };
                 """)
                 assert observed["viewport"] == width, observed
@@ -247,8 +294,124 @@ def main() -> int:
                 if not mobile:
                     assert len(observed["alignmentGaps"]) >= 3, observed
                 assert all(gap <= 6 for gap in observed["alignmentGaps"]), observed
+                assert len(observed["switches"]) >= 4, observed
+                assert {item["checked"] for item in observed["switches"]} == {True, False}, observed
+                assert all(item.get("edgeRatio", 0) >= 3 and
+                           item.get("thumbRatio", 0) >= 3 and
+                           item.get("width", 0) >= 32 and item.get("height", 0) >= 18 and
+                           item.get("left", -3) >= -2 and item.get("right", width+4) <= width+3
+                           for item in observed["switches"]), observed
+                assert observed["tags"] and all(item["label"] and item["hasRemove"] and
+                    item["textRatio"] >= 4.5 and item["removeRatio"] >= 3 and
+                    item["left"] >= -2 and item["right"] <= width+3
+                    for item in observed["tags"]), observed
                 assert "E*TRADE PREVIEW ACCEPTED" not in driver.find_element(By.TAG_NAME, "body").text
-                print(f"P.O.P Lab {width}px browser contrast/layout PASS:", observed)
+                switch_xpath = ("//div[contains(@class,'st-key-pop_lab')]"
+                                "//label[.//input[@role='switch']]"
+                                "[contains(.,'CASH-SETTLED ONLY')]")
+                def cash_switch():
+                    return driver.find_element(By.XPATH, switch_xpath).find_element(
+                        By.CSS_SELECTOR, "input[role='switch']")
+                cash_label = driver.find_element(By.XPATH, switch_xpath)
+                initial = cash_switch().is_selected()
+                track = cash_label.find_element(By.CSS_SELECTOR, ":scope > div:first-of-type")
+                idle = track.value_of_css_property("outline-color")
+                ActionChains(driver).move_to_element(cash_label).perform()
+                hover = track.value_of_css_property("outline-color")
+                assert hover != idle, {"idleOutline": idle, "hoverOutline": hover, "width": width}
+                cash_label.click()
+                WebDriverWait(driver, 20).until(lambda _: cash_switch().is_selected() != initial)
+                cash_input = cash_switch()
+                # Keyboard focus and Space must still work after the scoped CSS.
+                ActionChains(driver).send_keys(Keys.TAB).perform()
+                driver.execute_script("arguments[0].focus()", cash_input)
+                focus = driver.execute_script("""
+                    const input=arguments[0], track=input.closest('label').querySelector(':scope > div');
+                    return {active:document.activeElement===input,
+                            focusVisible:input.matches(':focus-visible'),
+                            outline:getComputedStyle(track).outlineColor};
+                """, cash_input)
+                assert focus["active"] and focus["outline"] != idle, focus
+                ActionChains(driver).send_keys(Keys.SPACE).perform()
+                WebDriverWait(driver, 20).until(lambda _: cash_switch().is_selected() == initial)
+                mode = driver.find_element(By.CSS_SELECTOR,
+                    '.st-key-pop_lab [data-testid="stSelectbox"] input[aria-label="TRADING MODE"]')
+                mode.click()
+                WebDriverWait(driver, 20).until(lambda browser: browser.find_element(
+                    By.XPATH, '//*[@role="option" and contains(.,"Strict Mode")]')).click()
+                disabled = WebDriverWait(driver, 20).until(lambda browser: browser.execute_script("""
+                    const input=[...document.querySelectorAll('.st-key-pop_lab input[role="switch"]')]
+                        .find(el=>el.closest('label')?.textContent.includes('RELAX REWARD'));
+                    if (!input || !input.disabled) return null;
+                    const track=input.closest('label').querySelector(':scope > div');
+                    const thumb=track?.querySelector(':scope > div');
+                    const a=getComputedStyle(track), b=getComputedStyle(thumb);
+                    const channels=value=>(value.match(/[\\d.]+/g)||[]).map(Number);
+                    const luminance=value=>{
+                        const rgb=channels(value).slice(0,3).map(v=>{
+                            v/=255;return v<=.04045?v/12.92:Math.pow((v+.055)/1.055,2.4);
+                        });
+                        return .2126*rgb[0]+.7152*rgb[1]+.0722*rgb[2];
+                    };
+                    const ratio=(x,y)=>{const a=luminance(x),b=luminance(y);
+                        return (Math.max(a,b)+.05)/(Math.min(a,b)+.05);};
+                    return {disabled:input.disabled,edge:a.outlineColor,
+                            outlineWidth:parseFloat(a.outlineWidth),
+                            thumb:b.backgroundColor,track:a.backgroundColor,
+                            edgeRatio:ratio(a.outlineColor,'rgb(0,0,0)'),
+                            thumbRatio:ratio(b.backgroundColor,a.backgroundColor),
+                            opacity:a.opacity,labelOpacity:getComputedStyle(input.closest('label')).opacity};
+                """))
+                assert (disabled["outlineWidth"] >= 1 and disabled["edgeRatio"] >= 3
+                        and disabled["thumbRatio"] >= 3
+                        and float(disabled["opacity"]) >= .75
+                        and float(disabled["labelOpacity"]) >= .75), disabled
+                if not mobile:
+                    # Keep the winner/card fixture intact for the next viewport.
+                    mode = driver.find_element(By.CSS_SELECTOR,
+                        '.st-key-pop_lab [data-testid="stSelectbox"] input[aria-label="TRADING MODE"]')
+                    mode.click()
+                    WebDriverWait(driver, 20).until(lambda browser: browser.find_element(
+                        By.XPATH, '//*[@role="option" and contains(.,"High Probability Mode")]')).click()
+                if mobile:
+                    remove = driver.find_element(By.CSS_SELECTOR,
+                        '.st-key-pop_lab [data-testid="stMultiSelect"] [data-tag] button[aria-label^="Remove"]')
+                    remove.click()
+                    WebDriverWait(driver, 20).until(lambda _: not driver.find_elements(
+                        By.CSS_SELECTOR, '.st-key-pop_lab [data-testid="stMultiSelect"] [data-tag]'))
+                driver.find_element(By.XPATH, '//button[normalize-space()="RUNNING TOOLBAR TEST"]').click()
+                WebDriverWait(driver, 5).until(lambda browser: browser.find_elements(
+                    By.CSS_SELECTOR, '[data-testid="stStatusWidget"]'))
+                toolbar = driver.execute_script("""
+                    const status=document.querySelector('[data-testid="stStatusWidget"]');
+                    const toolbar=document.querySelector('[data-testid="stToolbar"]');
+                    const bounds=node=>{const r=node.getBoundingClientRect();
+                        return {left:r.left,right:r.right,top:r.top,bottom:r.bottom};};
+                    const overlap=(a,b)=>Math.max(0,Math.min(a.right,b.right)-Math.max(a.left,b.left)) *
+                        Math.max(0,Math.min(a.bottom,b.bottom)-Math.max(a.top,b.top));
+                    const statusRect=bounds(status);
+                    const buttons=[...document.querySelectorAll('[data-testid="stToolbar"] button')]
+                        .filter(el=>el.getBoundingClientRect().width>0);
+                    const stop=buttons.find(el=>/stop/i.test(el.getAttribute('aria-label')||
+                        el.getAttribute('title')||el.textContent)) ||
+                        [...status.querySelectorAll('button')].find(el=>/stop/i.test(el.textContent));
+                    const others=buttons.filter(el=>el!==stop && !status.contains(el));
+                    return {status:statusRect, outerBorder:parseFloat(getComputedStyle(status).borderTopWidth),
+                        stop:stop&&bounds(stop), stopColor:stop&&getComputedStyle(stop).color,
+                        maxNeighborOverlap:Math.max(0,...others.map(el=>overlap(statusRect,bounds(el)))),
+                        toolbar:toolbar&&bounds(toolbar)};
+                """)
+                assert toolbar["outerBorder"] == 0, toolbar
+                assert toolbar["stop"] and toolbar["stopColor"] != "rgb(0, 0, 0)", toolbar
+                assert toolbar["maxNeighborOverlap"] <= 2, toolbar
+                assert (toolbar["status"]["left"] >= -2 and
+                        toolbar["status"]["right"] <= width + 3), toolbar
+                print(f"P.O.P Lab {width}px browser contrast/layout/interaction PASS:",
+                      {"alignmentGaps": observed["alignmentGaps"],
+                       "switches": observed["switches"], "tags": observed["tags"],
+                       "disabledSwitch": disabled,
+                       "runningToolbar": toolbar,
+                       "minimumInputContrast": min(x["ratio"] for x in observed["inputs"])})
             return 0
         finally:
             if driver:
