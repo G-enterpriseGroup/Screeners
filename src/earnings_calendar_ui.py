@@ -606,13 +606,38 @@ def _scenario(candidate, event):
                                    line=dict(color="#fb8b1e", width=3), name="Modeled P/L"))
         fig.add_hline(y=0, line_color="#8390a0")
         fig.add_vline(x=spot, line_dash="dot", line_color="#4af6c3")
-        fig.update_layout(height=320, margin=dict(l=5, r=5, t=15, b=5),
+        fig.update_layout(height=320, margin=dict(l=65, r=12, t=15, b=55),
                           paper_bgcolor="#000", plot_bgcolor="#0e141d", font_color="#ddd",
+                          modebar=dict(color="#c8d1dd", activecolor="#fb8b1e", bgcolor="#10151d"),
                           xaxis_title="Stock price on model date", yaxis_title="Modeled P/L · $ / one spread")
-        st.plotly_chart(fig, width="stretch", key="ec_model_chart")
+        fig.update_xaxes(tickfont_color="#ddd", title_font_color="#ddd", automargin=True)
+        fig.update_yaxes(tickfont_color="#ddd", title_font_color="#ddd", automargin=True)
+        st.plotly_chart(fig, width="stretch", key="ec_model_chart", theme=None)
     except (ValueError, KeyError) as exc:
         st.info(f"Model unavailable: {exc}")
     st.caption("Black–Scholes scenario, not a forecast, backtest or probability of profit. Each expiration's IV changes independently. Uses zero rate/dividend yield; calibrates changes to the observed mid debit with values floored at zero; excludes fees, American early exercise, discrete dividends, slippage and future IV term-structure changes. Before-earnings curves can differ sharply from expiration payoff diagrams.")
+
+
+def _leg_greek_rows(legs):
+    def display(value, spec=".3f"):
+        try:
+            number = float(value)
+            return format(number, spec) if math.isfinite(number) else "—"
+        except (TypeError, ValueError, OverflowError):
+            return "—"
+
+    rows = []
+    for leg in legs:
+        greeks = (leg.get("greeks") or {}) if leg.get("greeks_current") is not False else {}
+        rows.append({
+            "Action": "BUY later" if leg.get("action") == "BUY_OPEN" else "SELL near",
+            "Expiry": leg["expiry"].isoformat(), "Type": leg["call_put"],
+            "Strike": display(leg.get("strike"), "g"), "IV": display(greeks.get("iv"), ".1%"),
+            "Delta": display(greeks.get("delta")), "Gamma": display(greeks.get("gamma"), ".5f"),
+            "Theta/day": display(greeks.get("theta")), "Vega/IV pt": display(greeks.get("vega")),
+            "Volume": display(leg.get("volume"), ".0f"), "Open interest": display(leg.get("open_interest"), ".0f"),
+        })
+    return rows
 
 
 def _fresh_bundle(bundle, fingerprint, now=None):
@@ -1000,6 +1025,9 @@ def _builder(snapshot, client, touch_session, prefs, hydrated, vault_key):
     greek_rows = [{"Greek": k.title(), "Net · one spread, 100 multiplier": v} for k, v in candidate.get("net_greeks", {}).items()]
     with st.expander("Greeks, IV and liquidity · each exact leg"):
         st.dataframe(pd.DataFrame(greek_rows), hide_index=True, width="stretch")
+        st.dataframe(pd.DataFrame(_leg_greek_rows(candidate["legs"])), hide_index=True, width="stretch")
+        st.caption("Leg Greeks are broker values per share; net Greeks apply buy/sell signs and the 100-share multiplier. IV is a percentage. — means missing or marked noncurrent. Volume and open interest are snapshots.")
+    with st.expander("Contract source audit · exact broker fields"):
         st.dataframe(pd.DataFrame(candidate["legs"]), hide_index=True, width="stretch")
     st.caption("Midpoints are indicative and may not fill. Natural debit = long asks − short bids. This history lacks comparable entry RV and expiration gaps, so a historical win rate is not used as a buy signal.")
     _scenario(candidate, event)

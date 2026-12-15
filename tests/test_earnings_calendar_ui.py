@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import json
 from contextlib import ExitStack
 from datetime import date, datetime, timedelta
 import time
@@ -213,6 +214,58 @@ class EarningsCalendarUiTests(TestCase):
         self.assertTrue(app.button(key="ec_preview").disabled)
         self.assertEqual(broker.previews, [])
         self.assertEqual(broker.orders, [])
+
+    def test_scenario_axes_stay_readable_and_iv_changes_reprice_without_orders(self):
+        broker = Broker()
+        app = self.app(view="Build a calendar", broker=broker)
+        self.assertHealthy(app)
+        chart = app.get("plotly_chart")[0].proto
+        original = json.loads(chart.spec)
+        self.assertEqual(chart.theme, "")
+        self.assertEqual(original["layout"]["modebar"]["color"], "#c8d1dd")
+        for axis in ["xaxis", "yaxis"]:
+            self.assertEqual(original["layout"][axis]["tickfont"]["color"], "#ddd")
+            self.assertEqual(original["layout"][axis]["title"]["font"]["color"], "#ddd")
+            self.assertTrue(original["layout"][axis]["automargin"])
+        app.slider(key="ec_far_iv").set_value(5).run()
+        self.assertHealthy(app)
+        changed = json.loads(app.get("plotly_chart")[0].proto.spec)
+        self.assertNotEqual(original["data"][0]["y"], changed["data"][0]["y"])
+        self.assertEqual(broker.previews, [])
+        self.assertEqual(broker.orders, [])
+
+    def test_leg_greeks_show_percent_iv_and_each_exact_double_calendar_contract(self):
+        app = self.app(view="Build a calendar", broker=Broker())
+        self.assertHealthy(app)
+        details = next(frame.value for frame in app.dataframe if "IV" in frame.value.columns)
+        self.assertEqual(details["IV"].tolist(), ["35.0%", "35.0%"])
+        self.assertEqual(details["Expiry"].tolist(), [NEAR.isoformat(), FAR.isoformat()])
+        self.assertEqual(details["Theta/day"].tolist(), ["-0.100", "-0.080"])
+        self.assertTrue(any("osi" in frame.value.columns for frame in app.dataframe))
+        app.selectbox(key="ec_calendar_type").set_value("Double calendar · put + call").run()
+        self.assertHealthy(app)
+        details = next(frame.value for frame in app.dataframe if "IV" in frame.value.columns)
+        self.assertEqual(details["Type"].tolist(), ["PUT", "PUT", "CALL", "CALL"])
+        self.assertEqual(details["Action"].tolist(), ["SELL near", "BUY later"] * 2)
+        self.assertEqual(details["Delta"].tolist(), ["-0.500", "-0.500", "0.500", "0.500"])
+
+    def test_leg_greek_display_keeps_missing_zero_and_noncurrent_distinct(self):
+        legs = _candidate()["legs"]
+        legs[0]["greeks"]["delta"] = None
+        legs[0]["greeks"]["gamma"] = float("inf")
+        legs[1]["greeks"]["delta"] = 0
+        original = copy.deepcopy(legs)
+        rows = ui._leg_greek_rows(legs)
+        self.assertEqual(rows[0]["Delta"], "—")
+        self.assertEqual(rows[0]["Gamma"], "—")
+        self.assertEqual(rows[1]["Delta"], "0.000")
+        self.assertEqual(legs, original)
+        legs[1]["greeks_current"] = False
+        row = ui._leg_greek_rows(legs)[1]
+        for key in ["IV", "Delta", "Gamma", "Theta/day", "Vega/IV pt"]:
+            self.assertEqual(row[key], "—")
+        self.assertEqual(row["Volume"], "100")
+        self.assertEqual(row["Open interest"], "500")
 
     def test_invalid_chain_quotes_cannot_reach_broker_review(self):
         broker = Broker()
