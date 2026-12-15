@@ -330,6 +330,9 @@ def _style() -> None:
       .st-key-pop_lab .st-key-pop_lab_criteria label:has(input[role="switch"]:not(:disabled)):hover > div:first-of-type{
         outline-color:#fff!important
       }
+      .st-key-pop_lab .st-key-pop_lab_criteria label:has(input[role="switch"]:focus-visible):hover > div:first-of-type{
+        outline:2px solid #0068ff!important;outline-offset:2px!important
+      }
       .st-key-pop_lab .st-key-pop_lab_criteria label:has(input[role="switch"]:disabled){
         opacity:.82!important
       }

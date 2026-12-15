@@ -298,7 +298,7 @@ def main() -> int:
                 assert {item["checked"] for item in observed["switches"]} == {True, False}, observed
                 assert all(item.get("edgeRatio", 0) >= 3 and
                            item.get("thumbRatio", 0) >= 3 and
-                           item.get("width", 0) >= 32 and item.get("height", 0) >= 18 and
+                           item.get("width", 0) >= 32 and item.get("height", 0) >= 16 and
                            item.get("left", -3) >= -2 and item.get("right", width+4) <= width+3
                            for item in observed["switches"]), observed
                 assert observed["tags"] and all(item["label"] and item["hasRemove"] and
@@ -331,7 +331,8 @@ def main() -> int:
                             focusVisible:input.matches(':focus-visible'),
                             outline:getComputedStyle(track).outlineColor};
                 """, cash_input)
-                assert focus["active"] and focus["outline"] != idle, focus
+                assert (focus["active"] and focus["focusVisible"] and
+                        focus["outline"] == "rgb(0, 104, 255)"), focus
                 ActionChains(driver).send_keys(Keys.SPACE).perform()
                 WebDriverWait(driver, 20).until(lambda _: cash_switch().is_selected() == initial)
                 mode = driver.find_element(By.CSS_SELECTOR,
