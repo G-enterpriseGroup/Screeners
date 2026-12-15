@@ -9,7 +9,7 @@ import unittest
 from src.earnings_calendar_sources import (
     EARNINGS_GID, EARNINGS_HEADERS, HISTORY_HEADERS, SheetDataError,
     history_for_ticker, load_sheet_snapshot, parse_date, parse_earnings_grid,
-    parse_history_grid, parse_pl, refresh_broker_earnings, strategy_statistics, upcoming_earnings,
+    parse_history_grid, parse_pl, refresh_broker_earnings, refresh_calendar_scans, strategy_statistics, upcoming_earnings,
 )
 
 
@@ -372,6 +372,263 @@ class BrokerEarningsTests(unittest.TestCase):
         self.assertFalse(row["confirmed"])
         self.assertEqual(row["timing"], "Unknown")
         self.assertEqual(state["failed"], {})
+
+
+class CalendarScanJobTests(unittest.TestCase):
+    NOW = datetime(2026, 12, 15, 15, tzinfo=timezone.utc)
+    EVENT = date(2026, 12, 22)
+
+    def events(self, tickers=("ABC", "XYZ"), event=None):
+        return [{"ticker": ticker, "earnings_date": event or self.EVENT} for ticker in tickers]
+
+    def client(self, *, failing=False, no_expiries=False, oi=100, broker_event="12/22/2026", duplicate_quote=False):
+        clock = self.NOW
+        class ScanClient:
+            def __init__(self):
+                self.calls = []
+
+            def quote_payload(self, symbol):
+                raw = {"Product": {"symbol": symbol, "securityType": "EQ"}, "quoteStatus": "CLOSING",
+                       "All": {"lastTrade": 100, "nextEarningDate": broker_event}}
+                return {"QuoteResponse": {"QuoteData": [raw, raw] if duplicate_quote else [raw]}}
+
+            def _get(self, path, params):
+                self.calls.append(("quote", path, params))
+                if failing:
+                    raise OSError("private-transport-secret")
+                return self.quote_payload(path.rsplit("/", 1)[-1])
+
+            def get_quote(self, symbol):
+                self.calls.append(("fallback_quote", symbol))
+                return self.quote_payload(symbol)
+
+            def get_option_expirations(self, symbol):
+                self.calls.append(("expirations", symbol))
+                values = [] if no_expiries else [date(2026, 12, 22), date(2026, 12, 24), date(2027, 1, 1), date(2027, 1, 8), date(2027, 1, 15)]
+                return {"OptionExpireDateResponse": {"ExpirationDate": [{"year": d.year, "month": d.month, "day": d.day} for d in values]}}
+
+            def get_option_chain(self, symbol, year, month, day, no_of_strikes=None, chain_type=None):
+                self.calls.append(("chain", symbol, date(year, month, day), no_of_strikes, chain_type))
+                expiry = date(year, month, day)
+                bid, ask = (4, 4.2) if expiry == date(2026, 12, 24) else (5.2, 5.4)
+                pair = {}
+                for side in ("CALL", "PUT"):
+                    pair[side.title()] = dict(strikePrice=100, bid=bid, ask=ask,
+                        osiKey=f"{symbol}{expiry:%y%m%d}{side[0]}00100000", optionRootSymbol=symbol,
+                        optionCategory="STANDARD", adjustedFlag=False, optionMultiplier=100,
+                        openInterest=oi, volume=12, quoteType="DELAYED",
+                        timeStamp=int(clock.timestamp() * 1000),
+                        OptionGreeks=dict(iv=.4, delta=.5 if side == "CALL" else -.5,
+                                          gamma=.02, theta=-.1, vega=.2, rho=.01))
+                return {"OptionChainResponse": {"SelectedED": {"year": year, "month": month, "day": day},
+                                                "OptionPair": [pair], "quoteType": "DELAYED"}}
+
+            def preview_order(self, *args):
+                raise AssertionError("Scanner must never preview")
+
+            def place_order(self, *args):
+                raise AssertionError("Scanner must never trade")
+
+            def list_accounts(self, *args):
+                raise AssertionError("Scanner must never read account data")
+
+        return ScanClient()
+
+    def test_auto_scans_one_ticker_both_types_and_actual_two_expirations(self):
+        client, touches = self.client(), []
+        job = refresh_calendar_scans(self.events(), client, now=self.NOW, touch_session=lambda: touches.append(1))
+        self.assertEqual((job["done"], job["total"]), (1, 2))
+        self.assertEqual(job["progress"]["fraction"], .5)
+        self.assertEqual(set(job["records"]), {"ABC"})
+        record = job["records"]["ABC"]
+        self.assertEqual(record["status"], "QUALIFIED")
+        self.assertEqual(record["short_expiry"], date(2026, 12, 24))
+        self.assertEqual(record["long_expiry"], date(2027, 1, 8))
+        self.assertEqual(job["checked_by_type"], {"CALL": 1, "PUT": 1})
+        self.assertEqual({row["call_put"] for row in job["candidates"]}, {"CALL", "PUT"})
+        self.assertEqual({row["symbol"] for row in job["candidates"]}, {"ABC"})
+        self.assertTrue(all(row["earnings_date"] == self.EVENT for row in job["candidates"]))
+        self.assertTrue(all(not row["order_eligible"] for row in job["candidates"]))
+        self.assertEqual([c[4] for c in client.calls if c[0] == "chain"], ["CALLPUT", "CALLPUT"])
+        self.assertEqual(len(touches), 4)
+
+    def test_clock_throttle_and_manual_force_step(self):
+        client = self.client()
+        job = refresh_calendar_scans(self.events(), client, now=self.NOW)
+        original = copy.deepcopy(job)
+        again = refresh_calendar_scans(self.events(), client, job, now=self.NOW + timedelta(seconds=59))
+        self.assertEqual(len(client.calls), 4)
+        self.assertEqual(again["records"], original["records"])
+        job = refresh_calendar_scans(self.events(), client, job, now=self.NOW + timedelta(seconds=59), force=True)
+        self.assertEqual(len(client.calls), 8)
+        self.assertEqual(job["phase"], "COMPLETE")
+        self.assertEqual(job["checked_by_type"], {"CALL": 2, "PUT": 2})
+        self.assertEqual(original["done"], 1)
+
+    def test_normal_next_tick_advances_one_and_six_hour_recheck_marks_old_results_stale(self):
+        client = self.client()
+        job = refresh_calendar_scans(self.events(), client, now=self.NOW)
+        job = refresh_calendar_scans(self.events(), client, job, now=self.NOW + timedelta(seconds=60))
+        complete_at = self.NOW + timedelta(seconds=60)
+        job = refresh_calendar_scans(self.events(), client, job, now=complete_at + timedelta(hours=5))
+        self.assertEqual(len(client.calls), 8)
+        job = refresh_calendar_scans(self.events(), client, job, now=complete_at + timedelta(hours=6))
+        self.assertEqual(len(client.calls), 12)
+        self.assertEqual(job["done"], 1)
+        self.assertTrue(job["records"]["XYZ"]["stale"])
+        self.assertEqual({row["symbol"] for row in job["candidates"]}, {"ABC"})
+
+    def test_added_event_preserves_completed_records_removed_event_drops_results(self):
+        client = self.client()
+        job = refresh_calendar_scans(self.events(("ABC",)), client, now=self.NOW)
+        original = copy.deepcopy(job["records"]["ABC"])
+        added = refresh_calendar_scans(self.events(), client, job, now=self.NOW + timedelta(seconds=20), advance=False)
+        self.assertEqual(added["records"]["ABC"], original)
+        self.assertEqual(added["queue"], ["XYZ"])
+        self.assertEqual((added["done"], added["total"]), (1, 2))
+        removed = refresh_calendar_scans(self.events(("XYZ",)), client, added, now=self.NOW + timedelta(seconds=30), advance=False)
+        self.assertEqual(removed["records"], {})
+        self.assertEqual(removed["candidates"], [])
+        self.assertEqual(len(client.calls), 4)
+
+    def test_changed_date_and_paused_scope_changes_drop_old_results_without_reads(self):
+        client = self.client()
+        job = refresh_calendar_scans(self.events(("ABC",)), client, now=self.NOW, session_key="one")
+        changed = refresh_calendar_scans(self.events(("ABC",), date(2026, 12, 23)), client, job,
+                                          now=self.NOW, session_key="one", advance=False)
+        self.assertEqual(changed["candidates"], [])
+        self.assertEqual(changed["records"], {})
+        filters = refresh_calendar_scans(self.events(("ABC",)), client, job, now=self.NOW,
+                                          session_key="one", max_distance_pct=5, advance=False)
+        self.assertEqual(filters["records"], {})
+        session = refresh_calendar_scans(self.events(("ABC",)), client, job, now=self.NOW,
+                                          session_key="two", advance=False)
+        self.assertEqual(session["records"], {})
+        self.assertEqual(len(client.calls), 4)
+
+    def test_failures_and_no_expirations_are_completed_review_records_not_empty_success(self):
+        for client, status in ((self.client(failing=True), "DATA_ERROR"),
+                               (self.client(no_expiries=True), "NO_EXPIRATIONS"),
+                               (self.client(duplicate_quote=True), "DATA_ERROR")):
+            with self.subTest(status=status):
+                job = refresh_calendar_scans(self.events(("ABC",)), client, now=self.NOW)
+                self.assertEqual(job["records"]["ABC"]["status"], status)
+                self.assertEqual(job["phase"], "COMPLETE")
+                self.assertIn("ABC", job["errors"])
+                self.assertNotIn("private-transport-secret", str(job))
+                count = len(client.calls)
+                job = refresh_calendar_scans(self.events(("ABC",)), client, job, now=self.NOW + timedelta(minutes=5))
+                self.assertEqual(len(client.calls), count)
+
+    def test_zero_qualifying_preserves_checked_put_call_counts_and_rejections(self):
+        job = refresh_calendar_scans(self.events(("ABC",)), self.client(oi=1), now=self.NOW)
+        record = job["records"]["ABC"]
+        self.assertEqual(record["status"], "NO_QUALIFYING")
+        self.assertEqual(record["checked_by_type"], {"CALL": 1, "PUT": 1})
+        self.assertEqual({row["type"] for row in record["rejected"]}, {"CALL", "PUT"})
+        self.assertIn("filters", record["error"])
+
+    def test_empty_missing_and_null_chain_data_are_explicitly_unavailable(self):
+        for payload in ({}, {"OptionChainResponse": {}}, {"OptionChainResponse": {"OptionPair": []}}, None):
+            with self.subTest(payload=payload):
+                client = self.client()
+                client.get_option_chain = lambda *args, **kwargs: copy.deepcopy(payload)
+                job = refresh_calendar_scans(self.events(("ABC",)), client, now=self.NOW)
+                record = job["records"]["ABC"]
+                self.assertEqual(record["status"], "NO_CHAIN_DATA")
+                self.assertEqual(record["checked_by_type"], {"CALL": 0, "PUT": 0})
+                self.assertEqual({row["type"] for row in record["rejected"]}, {"CALL", "PUT"})
+                self.assertIn("unavailable", record["error"])
+                self.assertIn("ABC", job["errors"])
+                self.assertEqual(job["candidates"], [])
+
+    def test_single_expiration_missing_retains_other_chain_counts_and_rejections(self):
+        for missing in (date(2026, 12, 24), date(2027, 1, 8)):
+            with self.subTest(missing=missing):
+                client = self.client()
+                original = client.get_option_chain
+                def missing_chain(symbol, year, month, day, **kwargs):
+                    return {} if date(year, month, day) == missing else original(symbol, year, month, day, **kwargs)
+                client.get_option_chain = missing_chain
+                job = refresh_calendar_scans(self.events(("ABC",)), client, now=self.NOW)
+                record = job["records"]["ABC"]
+                self.assertEqual(record["status"], "NO_CHAIN_DATA")
+                self.assertEqual(record["checked_by_type"], {"CALL": 1, "PUT": 1})
+                self.assertEqual({row["type"] for row in record["rejected"]}, {"CALL", "PUT"})
+                self.assertIn(missing.isoformat(), record["error"])
+                self.assertEqual(job["candidates"], [])
+
+    def test_only_one_option_type_with_both_dates_remains_a_valid_scan(self):
+        for retained in ("Call", "Put"):
+            with self.subTest(retained=retained):
+                client = self.client()
+                original = client.get_option_chain
+                def one_type_chain(*args, **kwargs):
+                    payload = original(*args, **kwargs)
+                    for pair in payload["OptionChainResponse"]["OptionPair"]:
+                        for side in ("Call", "Put"):
+                            if side != retained:
+                                pair.pop(side, None)
+                    return payload
+                client.get_option_chain = one_type_chain
+                job = refresh_calendar_scans(self.events(("ABC",)), client, now=self.NOW)
+                record = job["records"]["ABC"]
+                self.assertEqual(record["status"], "QUALIFIED")
+                self.assertEqual({row["call_put"] for row in job["candidates"]}, {retained.upper()})
+                self.assertEqual(record["checked_by_type"][retained.upper()], 1)
+                self.assertEqual(record["checked_by_type"]["PUT" if retained == "Call" else "CALL"], 0)
+
+    def test_new_broker_event_uses_effective_date_and_remains_unconfirmed(self):
+        job = refresh_calendar_scans(self.events(("ABC",)), self.client(broker_event="12/23/2026"), now=self.NOW)
+        record = job["records"]["ABC"]
+        self.assertEqual(record["input_earnings_date"], "2026-12-22")
+        self.assertEqual(record["effective_earnings_date"], "2026-12-23")
+        self.assertFalse(record["confirmed"])
+        self.assertTrue(any("changed" in warning for warning in record["warnings"]))
+        self.assertTrue(all(candidate["earnings_date"] == date(2026, 12, 23) for candidate in job["candidates"]))
+
+    def test_today_past_invalid_and_conflicting_events_do_not_contact_broker(self):
+        client = self.client()
+        events = [{"ticker": "ABC", "earnings_date": self.NOW.date()},
+                  {"ticker": "XYZ", "earnings_date": "bad-date"},
+                  {"ticker": "IN/VALID", "earnings_date": self.EVENT},
+                  {"ticker": "CF", "earnings_date": self.EVENT},
+                  {"ticker": "CF", "earnings_date": self.EVENT + timedelta(days=1)}]
+        job = refresh_calendar_scans(events, client, now=self.NOW)
+        self.assertEqual(client.calls, [])
+        self.assertEqual(job["candidates"], [])
+        self.assertEqual({record["status"] for record in job["records"].values()}, {"INVALID_EVENT"})
+        corrected = refresh_calendar_scans(self.events(("CF",), self.EVENT + timedelta(days=1)), client, job,
+                                            now=self.NOW + timedelta(seconds=60))
+        self.assertEqual(corrected["records"]["CF"]["status"], "QUALIFIED")
+
+    def test_new_broker_same_day_event_blocks_chains(self):
+        client = self.client(broker_event="12/15/2026")
+        job = refresh_calendar_scans(self.events(("ABC",)), client, now=self.NOW)
+        self.assertEqual(job["records"]["ABC"]["status"], "INVALID_EVENT")
+        self.assertEqual(len(client.calls), 1)
+        refresh_calendar_scans(self.events(("ABC",)), client, job, now=self.NOW + timedelta(minutes=1))
+        self.assertEqual(len(client.calls), 1)
+
+    def test_get_quote_fallback_and_no_client_or_paused_no_network(self):
+        client = self.client()
+        client._get = None
+        job = refresh_calendar_scans(self.events(("ABC",)), client, now=self.NOW)
+        self.assertEqual(job["records"]["ABC"]["status"], "QUALIFIED")
+        self.assertEqual(client.calls[0][0], "fallback_quote")
+        paused = refresh_calendar_scans(self.events(), client, now=self.NOW, advance=False)
+        self.assertEqual(paused["done"], 0)
+        offline = refresh_calendar_scans(self.events(), None, now=self.NOW)
+        self.assertEqual(offline["phase"], "WAITING_CONNECTION")
+        self.assertEqual(offline["done"], 0)
+
+    def test_nan_and_infinite_filter_values_are_rejected_before_reads(self):
+        client = self.client()
+        for values in ({"max_distance_pct": float("nan")}, {"max_width_pct": float("inf")},
+                       {"min_open_interest": -1}, {"max_debit_dollars": 0}):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                refresh_calendar_scans(self.events(), client, now=self.NOW, **values)
+        self.assertEqual(client.calls, [])
 
 
 if __name__ == "__main__":

@@ -256,6 +256,82 @@ def build_calendar(*, symbol: str, spot: float, short_expiry: date, long_expiry:
     }
 
 
+def scan_calendars(*, symbol: str, spot: float, short_expiry: date, long_expiry: date,
+                   earnings_date: date, near_rows: list[dict[str, Any]], far_rows: list[dict[str, Any]],
+                   max_distance_pct: float = 10, min_open_interest: float = 100,
+                   max_width_pct: float = 100, max_debit_dollars: float = 1000,
+                   today: date | None = None) -> dict[str, Any]:
+    """Independently inspect every call and put calendar in one expiration pair.
+
+    Checked counts cover unique positive finite strikes offered by either chain;
+    unmatched strikes are therefore counted and rejected visibly. Each setup
+    passes the existing calendar validator before the requested distance, OI,
+    bid/ask-width and one-spread midpoint cost filters. Zero minimum OI disables
+    that filter without inventing unavailable liquidity. Ordering by distance
+    from spot is descriptive, never a predicted-profit or probability ranking.
+    This function performs no market-data reads, previews or order submission.
+    """
+    spot_value = _number(spot, positive=True)
+    distance_limit, oi_limit, width_limit = (_number(value) for value in
+                                            (max_distance_pct, min_open_interest, max_width_pct))
+    cost_limit = _number(max_debit_dollars, positive=True)
+    if (spot_value is None or cost_limit is None or any(value is None or value < 0
+            for value in (distance_limit, oi_limit, width_limit))):
+        raise ValueError("Scanner needs positive spot/cost cap and finite nonnegative distance, OI and width limits.")
+    if not isinstance(near_rows, (list, tuple)) or not isinstance(far_rows, (list, tuple)):
+        raise ValueError("Both scanner expiration chains must be lists of contract rows.")
+    checked = {"CALL": 0, "PUT": 0}
+    strikes = {"CALL": set(), "PUT": set()}
+    rejected, candidates = [], []
+    clean_chains = []
+    for chain in (near_rows, far_rows):
+        clean = []
+        for row in chain:
+            if not isinstance(row, dict):
+                rejected.append({"type": "UNKNOWN", "strike": None, "reason": "Invalid contract row; expected an option record."})
+                continue
+            side = str(row.get("call_put") or "").upper()
+            strike = _number(row.get("strike"), positive=True)
+            if side not in strikes or strike is None:
+                rejected.append({"type": side or "UNKNOWN", "strike": strike,
+                                 "reason": "Contract needs CALL/PUT type and a positive finite strike."})
+                continue
+            strikes[side].add(strike)
+            clean.append(row)
+        clean_chains.append(clean)
+    for side in ("CALL", "PUT"):
+        if not strikes[side]:
+            rejected.append({"type": side, "strike": None,
+                             "reason": f"No {side} contracts available across either selected expiration."})
+        for strike in sorted(strikes[side]):
+            checked[side] += 1
+            try:
+                candidate = build_calendar(
+                    symbol=symbol, spot=spot_value, short_expiry=short_expiry,
+                    long_expiry=long_expiry, earnings_date=earnings_date,
+                    near_rows=clean_chains[0], far_rows=clean_chains[1],
+                    call_strike=strike if side == "CALL" else None,
+                    put_strike=strike if side == "PUT" else None, today=today,
+                )
+                distance = abs(strike - spot_value) / spot_value * 100
+                width = (candidate["spread_ask"] - candidate["spread_bid"]) / candidate["spread_mid"] * 100
+                if distance > distance_limit + 1e-9:
+                    raise ValueError(f"Strike distance {distance:.3f}% exceeds {distance_limit:g}% from spot.")
+                interests = [_number(leg.get("open_interest")) for leg in candidate["legs"]]
+                if oi_limit > 0 and any(value is None or value < oi_limit for value in interests):
+                    raise ValueError(f"Open interest is missing or below {oi_limit:g} on a calendar leg.")
+                if width > width_limit + 1e-9:
+                    raise ValueError(f"Calendar bid/ask width {width:.3f}% exceeds {width_limit:g}% of midpoint.")
+                if candidate["spread_mid"] * 100 > cost_limit + 1e-9:
+                    raise ValueError(f"Midpoint cost per spread exceeds the {cost_limit:g} dollar cap.")
+                candidate.update(call_put=side, strike=strike, distance_pct=distance, width_pct=width)
+                candidates.append(candidate)
+            except (ValueError, TypeError, KeyError, AttributeError) as error:
+                rejected.append({"type": side, "strike": strike, "reason": str(error)})
+    candidates.sort(key=lambda row: (row["distance_pct"], row["call_put"], row["strike"]))
+    return {"candidates": candidates, "checked_by_type": checked, "rejected": rejected}
+
+
 def build_calendar_preview_payload(candidate: dict[str, Any], *, quantity: int, limit_price: float,
                                    order_term: str = "GOOD_FOR_DAY", closing: bool = False,
                                    client_order_id: str | None = None, today: date | None = None) -> dict[str, Any]:

@@ -6,7 +6,7 @@ import unittest
 
 from src.earnings_calendar import (
     bs_price, build_calendar, build_calendar_preview_payload, comparable_history,
-    normalize_chain, review_fingerprint, scenario_curve,
+    normalize_chain, review_fingerprint, scan_calendars, scenario_curve,
 )
 
 
@@ -289,6 +289,108 @@ class ScenarioTests(unittest.TestCase):
         values=scenario_curve(candidate,[.01,20,100,500,10000],valuation_date=NEAR,near_iv_shift=.5,far_iv_shift=-.3)
         self.assertTrue(all(value["modeled_value"]>=0 for value in values))
         self.assertTrue(all(value["pnl"]>=-1-1e-8 for value in values))
+
+
+class CalendarScannerTests(unittest.TestCase):
+    def scan(self, **overrides):
+        values = dict(symbol="ABC", spot=100, short_expiry=NEAR, long_expiry=FAR,
+                      earnings_date=EARNINGS, today=TODAY,
+                      near_rows=[row(NEAR, side, strike) for side in ("CALL", "PUT") for strike in (95,100,105)],
+                      far_rows=[row(FAR, side, strike, bid=5,ask=5.2) for side in ("CALL", "PUT") for strike in (95,100,105)])
+        values.update(overrides)
+        return scan_calendars(**values)
+
+    def test_scans_both_call_and_put_strikes_and_orders_by_distance_not_return(self):
+        result=self.scan()
+        self.assertEqual(result["checked_by_type"],{"CALL":3,"PUT":3})
+        self.assertEqual(len(result["candidates"]),6)
+        self.assertEqual([(value["call_put"],value["strike"]) for value in result["candidates"]],
+                         [("CALL",100),("PUT",100),("CALL",95),("CALL",105),("PUT",95),("PUT",105)])
+        self.assertEqual(result["rejected"],[])
+        for candidate in result["candidates"]:
+            self.assertEqual(len(candidate["legs"]),2)
+            self.assertAlmostEqual(candidate["spread_mid"],1)
+            self.assertAlmostEqual(candidate["width_pct"],40)
+            self.assertEqual({leg["call_put"] for leg in candidate["legs"]},{candidate["call_put"]})
+
+    def test_puts_only_market_is_scanned_even_without_calls(self):
+        result=self.scan(near_rows=[row(NEAR,"PUT")],far_rows=[row(FAR,"PUT",bid=5,ask=5.2)])
+        self.assertEqual(result["checked_by_type"],{"CALL":0,"PUT":1})
+        self.assertEqual([value["call_put"] for value in result["candidates"]],["PUT"])
+        self.assertTrue(any(value["type"]=="CALL" and "No CALL" in value["reason"] for value in result["rejected"]))
+
+    def test_missing_oi_is_rejected_when_required_but_not_invented_when_disabled(self):
+        kwargs=dict(near_rows=[row(NEAR,open_interest=None)],far_rows=[row(FAR,bid=5,ask=5.2)])
+        rejected=self.scan(**kwargs)
+        self.assertEqual(rejected["candidates"],[])
+        self.assertTrue(any("Open interest is missing" in value["reason"] for value in rejected["rejected"]))
+        permitted=self.scan(**kwargs,min_open_interest=0)
+        self.assertEqual(len(permitted["candidates"]),1)
+        self.assertIsNone(permitted["candidates"][0]["min_open_interest"])
+        self.assertIsNone(kwargs["near_rows"][0]["open_interest"])
+
+    def test_crossed_call_does_not_hide_valid_put_calendar(self):
+        result=self.scan(near_rows=[row(NEAR,bid=5,ask=4),row(NEAR,"PUT")],
+                         far_rows=[row(FAR,bid=6,ask=6.2),row(FAR,"PUT",bid=5,ask=5.2)])
+        self.assertEqual(result["checked_by_type"],{"CALL":1,"PUT":1})
+        self.assertEqual([value["call_put"] for value in result["candidates"]],["PUT"])
+        self.assertTrue(any(value["type"]=="CALL" and "noncrossed" in value["reason"] for value in result["rejected"]))
+
+    def test_unmatched_or_duplicate_contracts_are_visible_rejections(self):
+        missing=self.scan(near_rows=[row(NEAR)],far_rows=[row(FAR,strike=105,bid=5,ask=5.2)])
+        self.assertEqual(missing["checked_by_type"],{"CALL":2,"PUT":0})
+        self.assertEqual(missing["candidates"],[])
+        self.assertEqual(len([r for r in missing["rejected"] if r["type"]=="CALL"]),2)
+        duplicate=self.scan(near_rows=[row(NEAR),row(NEAR)],far_rows=[row(FAR,bid=5,ask=5.2)])
+        self.assertTrue(any("exactly one CALL" in value["reason"] for value in duplicate["rejected"]))
+
+    def test_exact_expiration_and_event_order_are_enforced_per_candidate(self):
+        wrong=self.scan(near_rows=[row(NEAR+timedelta(days=1))],far_rows=[row(FAR,bid=5,ask=5.2)])
+        self.assertEqual(wrong["candidates"],[])
+        self.assertTrue(any("selected expiration" in value["reason"] for value in wrong["rejected"]))
+        for changes in (dict(earnings_date=NEAR),dict(short_expiry=FAR),dict(earnings_date="invalid")):
+            result=self.scan(**changes)
+            self.assertEqual(result["candidates"],[])
+            self.assertTrue(all("after the earnings date" in value["reason"] for value in result["rejected"]))
+
+    def test_bad_identity_is_rejected_without_promoting_other_side_or_source(self):
+        result=self.scan(near_rows=[row(NEAR,osi=f"XYZ{NEAR:%y%m%d}C00100000")],far_rows=[row(FAR,bid=5,ask=5.2)])
+        self.assertEqual(result["candidates"],[])
+        self.assertTrue(any("identity/root" in value["reason"] for value in result["rejected"]))
+        public=self.scan(near_rows=[row(NEAR,source="YFINANCE",quote_type="")],far_rows=[row(FAR,bid=5,ask=5.2)])
+        self.assertEqual(len(public["candidates"]),1)
+        self.assertFalse(public["candidates"][0]["order_eligible"])
+
+    def test_limits_are_inclusive_and_outside_values_are_explained(self):
+        boundary=self.scan(max_distance_pct=5,min_open_interest=100,max_width_pct=40,max_debit_dollars=100)
+        self.assertEqual(len(boundary["candidates"]),6)
+        for changes,reason in ((dict(max_distance_pct=4.9),"Strike distance"),
+                               (dict(min_open_interest=101),"Open interest"),
+                               (dict(max_width_pct=39.9),"bid/ask width"),
+                               (dict(max_debit_dollars=99.9),"dollar cap")):
+            result=self.scan(**changes)
+            self.assertTrue(any(reason in value["reason"] for value in result["rejected"]),result)
+        self.assertEqual(len(self.scan(max_distance_pct=0)["candidates"]),2)
+
+    def test_missing_greeks_stay_unknown_and_inputs_are_unchanged(self):
+        near=[row(NEAR,"CALL"),row(NEAR,"PUT")]
+        far=[row(FAR,"CALL",bid=5,ask=5.2),row(FAR,"PUT",bid=5,ask=5.2)]
+        near[0]["greeks"]["delta"]=None
+        before=deepcopy((near,far))
+        result=self.scan(near_rows=near,far_rows=far)
+        self.assertEqual((near,far),before)
+        call=next(value for value in result["candidates"] if value["call_put"]=="CALL")
+        self.assertIsNone(call["net_greeks"]["delta"])
+        self.assertTrue(any("missing" in warning.lower() for warning in call["warnings"]))
+
+    def test_malformed_rows_and_invalid_limits_fail_visibly(self):
+        result=self.scan(near_rows=[None,{"call_put":"PUT","strike":float("nan")}],far_rows=[])
+        self.assertEqual(result["candidates"],[])
+        self.assertTrue(any("Invalid contract row" in value["reason"] for value in result["rejected"]))
+        self.assertTrue(any("positive finite strike" in value["reason"] for value in result["rejected"]))
+        for changes in (dict(spot=0),dict(max_distance_pct=-1),dict(min_open_interest=float("nan")),
+                        dict(max_width_pct=float("inf")),dict(max_debit_dollars=0)):
+            with self.subTest(changes=changes),self.assertRaises(ValueError):self.scan(**changes)
 
 
 class ComparableHistoryTests(unittest.TestCase):

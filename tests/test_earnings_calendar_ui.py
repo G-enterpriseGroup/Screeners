@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import json
 from contextlib import ExitStack
 from datetime import date, datetime, timedelta
 import time
@@ -214,6 +215,58 @@ class EarningsCalendarUiTests(TestCase):
         self.assertEqual(broker.previews, [])
         self.assertEqual(broker.orders, [])
 
+    def test_scenario_axes_stay_readable_and_iv_changes_reprice_without_orders(self):
+        broker = Broker()
+        app = self.app(view="Build a calendar", broker=broker)
+        self.assertHealthy(app)
+        chart = app.get("plotly_chart")[0].proto
+        original = json.loads(chart.spec)
+        self.assertEqual(chart.theme, "")
+        self.assertEqual(original["layout"]["modebar"]["color"], "#c8d1dd")
+        for axis in ["xaxis", "yaxis"]:
+            self.assertEqual(original["layout"][axis]["tickfont"]["color"], "#ddd")
+            self.assertEqual(original["layout"][axis]["title"]["font"]["color"], "#ddd")
+            self.assertTrue(original["layout"][axis]["automargin"])
+        app.slider(key="ec_far_iv").set_value(5).run()
+        self.assertHealthy(app)
+        changed = json.loads(app.get("plotly_chart")[0].proto.spec)
+        self.assertNotEqual(original["data"][0]["y"], changed["data"][0]["y"])
+        self.assertEqual(broker.previews, [])
+        self.assertEqual(broker.orders, [])
+
+    def test_leg_greeks_show_percent_iv_and_each_exact_double_calendar_contract(self):
+        app = self.app(view="Build a calendar", broker=Broker())
+        self.assertHealthy(app)
+        details = next(frame.value for frame in app.dataframe if "IV" in frame.value.columns)
+        self.assertEqual(details["IV"].tolist(), ["35.0%", "35.0%"])
+        self.assertEqual(details["Expiry"].tolist(), [NEAR.isoformat(), FAR.isoformat()])
+        self.assertEqual(details["Theta/day"].tolist(), ["-0.100", "-0.080"])
+        self.assertTrue(any("osi" in frame.value.columns for frame in app.dataframe))
+        app.selectbox(key="ec_calendar_type").set_value("Double calendar · put + call").run()
+        self.assertHealthy(app)
+        details = next(frame.value for frame in app.dataframe if "IV" in frame.value.columns)
+        self.assertEqual(details["Type"].tolist(), ["PUT", "PUT", "CALL", "CALL"])
+        self.assertEqual(details["Action"].tolist(), ["SELL near", "BUY later"] * 2)
+        self.assertEqual(details["Delta"].tolist(), ["-0.500", "-0.500", "0.500", "0.500"])
+
+    def test_leg_greek_display_keeps_missing_zero_and_noncurrent_distinct(self):
+        legs = _candidate()["legs"]
+        legs[0]["greeks"]["delta"] = None
+        legs[0]["greeks"]["gamma"] = float("inf")
+        legs[1]["greeks"]["delta"] = 0
+        original = copy.deepcopy(legs)
+        rows = ui._leg_greek_rows(legs)
+        self.assertEqual(rows[0]["Delta"], "—")
+        self.assertEqual(rows[0]["Gamma"], "—")
+        self.assertEqual(rows[1]["Delta"], "0.000")
+        self.assertEqual(legs, original)
+        legs[1]["greeks_current"] = False
+        row = ui._leg_greek_rows(legs)[1]
+        for key in ["IV", "Delta", "Gamma", "Theta/day", "Vega/IV pt"]:
+            self.assertEqual(row[key], "—")
+        self.assertEqual(row["Volume"], "100")
+        self.assertEqual(row["Open interest"], "500")
+
     def test_invalid_chain_quotes_cannot_reach_broker_review(self):
         broker = Broker()
         broker.invalid_quotes = True
@@ -221,6 +274,134 @@ class EarningsCalendarUiTests(TestCase):
         self.assertHealthy(app)
         self.assertIn("noncrossed", _messages(app, "info"))
         self.assertFalse(any(button.key in {"ec_preview", "ec_send"} for button in app.button))
+        self.assertEqual(broker.previews, [])
+        self.assertEqual(broker.orders, [])
+
+    def test_radar_automatically_scans_call_and_put_calendars_without_orders(self):
+        broker = Broker()
+        app = self.app(broker=broker)
+        self.assertHealthy(app)
+        rows = next(frame.value for frame in app.dataframe if "Mid debit / spread" in frame.value.columns)
+        self.assertEqual(set(rows["Type"]), {"CALL", "PUT"})
+        self.assertEqual(len(rows), 6)
+        job = app.session_state["_ec_calendar_scan"]
+        self.assertEqual(job["checked_by_type"], {"CALL": 3, "PUT": 3})
+        reads = len(broker.market_reads)
+        app.run()
+        self.assertHealthy(app)
+        self.assertEqual(len(broker.market_reads), reads)
+        app.checkbox(key="ec_scan_auto").uncheck().run()
+        self.assertHealthy(app)
+        self.assertEqual(len(broker.market_reads), reads)
+        self.assertEqual(broker.previews, [])
+        self.assertEqual(broker.orders, [])
+
+    def test_scanned_put_loads_its_exact_strike_dates_and_before_earnings_plan(self):
+        broker = Broker()
+        app = self.app(broker=broker)
+        self.assertHealthy(app)
+        candidate = next(c for c in app.session_state["_ec_calendar_scan"]["candidates"]
+                         if c["call_put"] == "PUT" and c["strike"] == 105)
+        app.selectbox(key="ec_scan_result").set_value(ui._scan_result_key(candidate)).run()
+        app.session_state["_ec_review"] = {"old": True}
+        app.button(key="ec_scan_load").click().run()
+        self.assertHealthy(app)
+        self.assertEqual(app.radio(key="ec_view").value, "Build a calendar")
+        self.assertEqual(app.selectbox(key="ec_calendar_type").value, "Put calendar")
+        self.assertEqual(next(x.value for x in app.selectbox if x.key.startswith("ec_strike_PUT")), 105)
+        self.assertEqual(next(x.value for x in app.selectbox if x.key.startswith("ec_short_")), NEAR)
+        self.assertEqual(next(x.value for x in app.selectbox if x.key.startswith("ec_long_")), FAR)
+        markup = "\n".join(h.value for h in app.get("html"))
+        self.assertIn("105 PUT", markup)
+        self.assertIn("EXIT PLAN", markup)
+        self.assertNotIn("_ec_review", app.session_state)
+        self.assertNotIn("_ec_pending_calendar", app.session_state)
+        self.assertFalse(app.checkbox(key="ec_verified_AAPL_" + EVENT.isoformat()).value)
+        app.run()
+        self.assertHealthy(app)
+        self.assertEqual(next(x.value for x in app.selectbox if x.key.startswith("ec_strike_PUT")), 105)
+        self.assertEqual(broker.previews, [])
+        self.assertEqual(broker.orders, [])
+
+    def test_scanner_bad_quotes_report_rejections_and_never_offer_a_result(self):
+        broker = Broker()
+        broker.invalid_quotes = True
+        app = self.app(broker=broker)
+        self.assertHealthy(app)
+        self.assertIn("No calendar candidates passed", _messages(app, "info"))
+        self.assertFalse(any(button.key == "ec_scan_load" for button in app.button))
+        job = app.session_state["_ec_calendar_scan"]
+        self.assertEqual(job["done"], 1)
+        self.assertEqual(len(job["records"]["AAPL"]["rejected"]), 6)
+        self.assertEqual(broker.previews, [])
+        self.assertEqual(broker.orders, [])
+
+    def test_scanner_filters_refreshed_effective_event_date_and_displays_it(self):
+        event = TODAY + timedelta(days=45)
+        short, long = event + timedelta(days=3), event + timedelta(days=10)
+        original = _candidate()
+        def moved_leg(leg, expiry):
+            return dict(leg, expiry=expiry, osi=f"AAPL{expiry:%y%m%d}C00100000")
+        candidate = build_calendar(symbol="AAPL", spot=100, earnings_date=event,
+            short_expiry=short, long_expiry=long,
+            near_rows=[moved_leg(original["legs"][0], short)],
+            far_rows=[moved_leg(original["legs"][1], long)], call_strike=100, today=TODAY)
+        candidate.update(call_put="CALL", strike=100, distance_pct=0, width_pct=40)
+        job = dict(candidates=[candidate], checked_by_type={"CALL":1,"PUT":0},
+                   done=1,total=1,phase="COMPLETE",records={})
+        self.stack.enter_context(patch.object(ui, "refresh_calendar_scans", return_value=job))
+        app = self.app(view="Earnings radar", broker=Broker())
+        self.assertHealthy(app)
+        self.assertFalse(any(button.key == "ec_scan_load" for button in app.button))
+        app.selectbox(key="ec_horizon").set_value("Within 90 days").run()
+        self.assertHealthy(app)
+        displayed = next(frame.value for frame in app.dataframe if "Type" in frame.value.columns and "Earnings" in frame.value.columns)
+        self.assertEqual(displayed["Earnings"].tolist(), [event.isoformat()])
+        self.assertTrue(any(button.key == "ec_scan_load" for button in app.button))
+
+    def test_initial_chain_without_live_metadata_can_explicitly_requote_before_preview(self):
+        actual_review = ui._review_quote
+        app, broker = self.orders(ExactQuoteBroker())
+        self.stack.enter_context(patch.object(ui, "_test_candidate", _exact_candidate()))
+        self.requote.side_effect = actual_review
+        app.run()
+        self.assertHealthy(app)
+        self.assertFalse(ui._test_candidate["order_eligible"])
+        self.assertFalse(app.button(key="ec_preview").disabled)
+        app.button(key="ec_preview").click().run()
+        self.assertHealthy(app)
+        self.assertEqual(len(broker.previews), 1)
+        self.assertTrue(any(button.key == "ec_send" for button in app.button))
+        self.assertTrue(app.button(key="ec_send").disabled)
+        self.assertEqual(broker.orders, [])
+
+    def test_exact_closing_quote_cannot_preview_or_reach_send(self):
+        actual_review = ui._review_quote
+        app, broker = self.orders(ExactQuoteBroker())
+        broker.option_payload["QuoteResponse"]["QuoteData"][0]["quoteStatus"] = "CLOSING"
+        self.stack.enter_context(patch.object(ui, "_test_candidate", _exact_candidate()))
+        self.requote.side_effect = actual_review
+        app.run()
+        app.button(key="ec_preview").click().run()
+        self.assertHealthy(app)
+        self.assertIn("REALTIME within 120 seconds", _messages(app, "error"))
+        self.assertFalse(any(button.key == "ec_send" for button in app.button))
+        self.assertEqual(broker.previews, [])
+        self.assertEqual(broker.orders, [])
+
+    def test_research_failure_and_public_legs_cannot_use_exact_quote_review(self):
+        app, broker = self.orders()
+        for reason in ["research_stale", "public"]:
+            with self.subTest(reason=reason):
+                candidate = _candidate()
+                if reason == "research_stale":
+                    candidate["research_stale"] = True
+                else:
+                    candidate["legs"][0]["source"] = "YFINANCE"
+                with patch.object(ui, "_test_candidate", candidate):
+                    app.run()
+                    self.assertHealthy(app)
+                    self.assertTrue(app.button(key="ec_preview").disabled)
         self.assertEqual(broker.previews, [])
         self.assertEqual(broker.orders, [])
 
@@ -329,14 +510,13 @@ class EarningsCalendarUiTests(TestCase):
         self.assertFalse(ui._fresh_bundle(dict(fresh, previewed_at=float("nan")), "exact", now=1050))
 
     def test_actual_live_requote_rejects_stale_leg_timestamps(self):
-        broker = Broker()
-        candidate = _candidate()
-        stale = copy.deepcopy(candidate["legs"])
-        for leg in stale:
-            leg["quote_timestamp"] = time.time() - 121
-        with patch.object(ui, "_chain", side_effect=[[stale[0]], [stale[1]]]):
-            with self.assertRaisesRegex(ValueError, "recent quote timestamp"):
-                ui._review_quote(broker, lambda: None, candidate)
+        broker = ExactQuoteBroker()
+        for row in broker.option_payload["QuoteResponse"]["QuoteData"]:
+            row["dateTimeUTC"] = time.time() - 121
+        with self.assertRaisesRegex(ValueError, "REALTIME within 120 seconds"):
+            ui._review_quote(broker, lambda: None, _exact_candidate())
+        self.assertEqual(broker.previews, [])
+        self.assertEqual(broker.orders, [])
 
     def test_close_mode_previews_and_sends_opposite_actions_after_signed_inventory_checks(self):
         app, broker = self.orders()
@@ -558,6 +738,71 @@ class EarningsCalendarUiTests(TestCase):
         self.assertFalse(any(button.key == "ec_send" for button in app.button))
         self.assertEqual(broker.orders, [])
 
+    def test_changed_provider_date_preserves_manual_date_but_revokes_confirmation_and_review(self):
+        broker = Broker()
+        provider = {"event": EVENT}
+        quote = broker.get_quote
+        def dated_quote(symbol):
+            payload = quote(symbol)
+            payload["QuoteResponse"]["QuoteData"][0]["All"]["nextEarningDate"] = provider["event"].strftime("%m/%d/%Y")
+            return payload
+        broker.get_quote = dated_quote
+        self.stack.enter_context(patch.object(ui, "_review_quote", side_effect=lambda *args: args[-1]))
+        app = self.app(view="Build a calendar", broker=broker)
+        manual = EVENT + timedelta(days=1)
+        app.date_input(key="ec_event_AAPL").set_value(manual).run()
+        verified_key = "ec_verified_AAPL_" + manual.isoformat()
+        app.checkbox(key=verified_key).check().run()
+        app.button(key="ec_preview").click().run()
+        app.checkbox(key="ec_confirm_send").check().run()
+        self.assertHealthy(app)
+        self.assertIn("_ec_review", app.session_state)
+        self.assertEqual(len(broker.previews), 1)
+        provider["event"] = EVENT - timedelta(days=1)
+        app.session_state["_ec_market"]["loaded_at"] -= 61
+        app.session_state["_ec_market_attempt"]["at"] -= 61
+        app.run()
+        self.assertHealthy(app)
+        self.assertEqual(app.session_state["_ec_market"]["broker_event"], provider["event"])
+        self.assertEqual(app.date_input(key="ec_event_AAPL").value, manual)
+        self.assertFalse(app.checkbox(key=verified_key).value)
+        self.assertNotIn("_ec_review", app.session_state)
+        self.assertFalse(any(button.key == "ec_send" for button in app.button))
+        self.assertEqual(len(broker.previews), 1)
+        self.assertEqual(broker.orders, [])
+
+    def test_scanner_handoff_forces_new_quote_despite_fresh_old_ticker_cache(self):
+        broker = Broker()
+        provider = {"event": EVENT}
+        quote = broker.get_quote
+        def dated_quote(symbol):
+            payload = quote(symbol)
+            payload["QuoteResponse"]["QuoteData"][0]["All"]["nextEarningDate"] = provider["event"].strftime("%m/%d/%Y")
+            return payload
+        broker.get_quote = dated_quote
+        app = self.app(view="Build a calendar", broker=broker)
+        self.assertHealthy(app)
+        self.assertEqual(app.session_state["_ec_market"]["broker_event"], EVENT)
+        before = sum(read[0] == "quote" for read in broker.market_reads)
+        self.assertLess(time.time() - app.session_state["_ec_market"]["loaded_at"], 60)
+        provider["event"] = EVENT + timedelta(days=1)
+        app.session_state["_ec_pending_symbol"] = "AAPL"
+        app.session_state["_ec_pending_calendar"] = dict(symbol="AAPL", call_put="PUT", strike=95,
+            earnings_date=provider["event"], short_expiry=NEAR, long_expiry=FAR)
+        app.run()
+        self.assertHealthy(app)
+        self.assertEqual(sum(read[0] == "quote" for read in broker.market_reads), before + 1)
+        self.assertEqual(app.session_state["_ec_market"]["broker_event"], provider["event"])
+        self.assertEqual(app.date_input(key="ec_event_AAPL").value, provider["event"])
+        self.assertEqual(app.selectbox(key="ec_calendar_type").value, "Put calendar")
+        strikes = [field.value for field in app.selectbox if str(field.key).startswith("ec_strike_PUT")]
+        self.assertEqual(strikes, [95])
+        self.assertNotIn("_ec_pending_calendar", app.session_state)
+        self.assertNotIn("changed since the scan", _messages(app, "warning"))
+        self.assertFalse(app.checkbox(key="ec_verified_AAPL_" + provider["event"].isoformat()).value)
+        self.assertEqual(broker.previews, [])
+        self.assertEqual(broker.orders, [])
+
     def test_rendered_month_calendar_places_each_plan_and_expiration_on_its_day(self):
         app = self.app(view="Build a calendar", broker=Broker())
         self.assertHealthy(app)
@@ -664,3 +909,189 @@ class EarningsCalendarUiTests(TestCase):
         receipt = app.session_state["_ec_send_receipt"]
         self.assertIn("Not sent", receipt[1]["Status"])
         self.assertIn("entry window expired", receipt[1]["Status"])
+
+
+_EXACT_NOW = time.time()
+
+
+def _exact_chain(expiry):
+    pair = {}
+    for side in ["CALL", "PUT"]:
+        pair[side.title()] = {"optionCategory": "STANDARD", "optionRootSymbol": "AAPL",
+            "adjustedFlag": False, "strikePrice": 100, "bid": 5 if expiry == NEAR else 6,
+            "ask": 5.2 if expiry == NEAR else 6.2, "volume": 100, "openInterest": 500,
+            "osiKey": f"AAPL--{expiry:%y%m%d}{side[0]}00100000",
+            "OptionGreeks": {"delta": .5, "gamma": .01, "theta": -.1, "vega": .2, "rho": .03, "iv": .4, "currentValue": True}}
+    # Real contract fields with deliberately absent chain quoteType/timeStamp.
+    return {"OptionChainResponse": {"OptionPair": [pair], "SelectedED": {"year": expiry.year, "month": expiry.month, "day": expiry.day}}}
+
+
+def _exact_candidate():
+    return build_calendar(symbol="AAPL", spot=100, short_expiry=NEAR, long_expiry=FAR,
+        earnings_date=EVENT, near_rows=normalize_chain(_exact_chain(NEAR), NEAR, "AAPL"),
+        far_rows=normalize_chain(_exact_chain(FAR), FAR, "AAPL"), call_strike=100)
+
+
+def _exact_quote_row(expiry, kind="CALL"):
+    bid = 4.9 if expiry == NEAR else 6.1
+    return {"dateTimeUTC": _EXACT_NOW, "quoteStatus": "REALTIME", "ahFlag": "false",
+        "Product": {"symbol": "AAPL", "securityType": "OPTN", "callPut": kind,
+                    "expiryYear": expiry.year, "expiryMonth": expiry.month, "expiryDay": expiry.day, "strikePrice": 100},
+        "All": {"bid": bid, "ask": bid + .2, "adjustedFlag": False, "optionMultiplier": 100,
+                "contractSize": 100, "optionUnderlier": "AAPL", "osiKey": f"AAPL--{expiry:%y%m%d}{kind[0]}00100000"}}
+
+
+def _exact_payload():
+    return {"QuoteResponse": {"QuoteData": [_exact_quote_row(FAR), _exact_quote_row(NEAR)]}}
+
+
+class ExactQuoteBroker(Broker):
+    def __init__(self):
+        super().__init__()
+        self.reads = []
+        self.option_payload = _exact_payload()
+
+    def get_option_chain(self, symbol, year, month, day, **kwargs):
+        self.reads.append(("chain", symbol, date(year, month, day)))
+        return _exact_chain(date(year, month, day))
+
+    def get_quote(self, symbols):
+        self.reads.append(("quote", symbols))
+        if symbols == "AAPL":
+            return {"QuoteResponse": {"QuoteData": [{"Product": {"symbol": "AAPL", "securityType": "EQ"}, "All": {"lastTrade": 100}}]}}
+        return self.option_payload
+
+
+class ExactQuoteTests(TestCase):
+    def setUp(self):
+        self.wanted = {("AAPL", NEAR, "CALL", 100.0), ("AAPL", FAR, "CALL", 100.0)}
+
+    def check(self, value):
+        return ui._calendar_quote_batch(value, self.wanted, now=_EXACT_NOW)
+
+    def test_actual_shaped_out_of_order_quote_records_match_exact_products(self):
+        found = self.check(_exact_payload())
+        self.assertEqual(set(found), self.wanted)
+        self.assertEqual(found[("AAPL", NEAR, "CALL", 100.0)]["bid"], 4.9)
+        self.assertEqual(found[("AAPL", FAR, "CALL", 100.0)]["bid"], 6.1)
+
+    def test_missing_chain_metadata_can_be_refreshed_from_exact_option_quotes(self):
+        analysis = _exact_candidate()
+        self.assertFalse(analysis["order_eligible"])
+        broker = ExactQuoteBroker()
+        fresh = ui._review_quote(broker, lambda: None, analysis)
+        self.assertTrue(fresh["order_eligible"])
+        self.assertAlmostEqual(fresh["spread_mid"], 1.2)
+        self.assertEqual([leg["greeks"] for leg in fresh["legs"]], [leg["greeks"] for leg in analysis["legs"]])
+        self.assertEqual(len(broker.reads), 4)
+        self.assertEqual(broker.reads[-1][0], "quote")
+        self.assertIn(f"AAPL:{NEAR.year}:{NEAR.month}:{NEAR.day}:CALL:100", broker.reads[-1][1])
+        self.assertIn(f"AAPL:{FAR.year}:{FAR.month}:{FAR.day}:CALL:100", broker.reads[-1][1])
+        self.assertFalse(analysis["order_eligible"], "Original analysis must not be promoted in place")
+
+    def test_put_and_double_calendars_refresh_every_exact_selected_leg(self):
+        for kinds in [("PUT",), ("PUT", "CALL")]:
+            with self.subTest(kinds=kinds):
+                analysis = build_calendar(symbol="AAPL", spot=100, short_expiry=NEAR, long_expiry=FAR,
+                    earnings_date=EVENT, near_rows=normalize_chain(_exact_chain(NEAR), NEAR, "AAPL"),
+                    far_rows=normalize_chain(_exact_chain(FAR), FAR, "AAPL"),
+                    call_strike=100 if "CALL" in kinds else None, put_strike=100)
+                broker = ExactQuoteBroker()
+                broker.option_payload = {"QuoteResponse": {"QuoteData": [_exact_quote_row(expiry, kind)
+                    for expiry in [FAR, NEAR] for kind in reversed(kinds)]}}
+                fresh = ui._review_quote(broker, lambda: None, analysis)
+                self.assertTrue(fresh["order_eligible"])
+                self.assertEqual(len(fresh["legs"]), 2 * len(kinds))
+                self.assertEqual({leg["call_put"] for leg in fresh["legs"]}, set(kinds))
+                self.assertAlmostEqual(fresh["spread_mid"], 1.2 * len(kinds))
+
+    def test_missing_returned_status_or_timestamp_is_not_inferred(self):
+        for key in ["quoteStatus", "dateTimeUTC"]:
+            with self.subTest(key=key):
+                value = _exact_payload(); value["QuoteResponse"]["QuoteData"][0].pop(key)
+                with self.assertRaisesRegex(ValueError, "REALTIME"):
+                    self.check(value)
+
+    def test_stale_future_and_nonfinite_quote_times_fail(self):
+        for stamp in [_EXACT_NOW - 121, _EXACT_NOW + 1, float("nan"), None]:
+            with self.subTest(stamp=stamp):
+                value = _exact_payload(); value["QuoteResponse"]["QuoteData"][0]["dateTimeUTC"] = stamp
+                with self.assertRaises(ValueError):
+                    self.check(value)
+
+    def test_closing_delayed_and_extended_hours_statuses_fail(self):
+        for status in ["CLOSING", "DELAYED", "EH_REALTIME", "INDICATIVE_REALTIME", ""]:
+            with self.subTest(status=status):
+                value = _exact_payload(); value["QuoteResponse"]["QuoteData"][0]["quoteStatus"] = status
+                with self.assertRaises(ValueError):
+                    self.check(value)
+
+    def test_wrong_type_strike_symbol_and_expiration_fail(self):
+        for key, replacement in [("securityType", "EQ"), ("callPut", "PUT"), ("strikePrice", 101), ("symbol", "MSFT"), ("expiryDay", 0)]:
+            with self.subTest(key=key):
+                value = _exact_payload(); value["QuoteResponse"]["QuoteData"][0]["Product"][key] = replacement
+                with self.assertRaises(ValueError):
+                    self.check(value)
+
+    def test_missing_returned_product_fields_are_not_filled_from_requested_ids(self):
+        for key in ["symbol", "securityType", "callPut", "expiryYear", "expiryMonth", "expiryDay", "strikePrice"]:
+            with self.subTest(key=key):
+                value = _exact_payload(); value["QuoteResponse"]["QuoteData"][0]["Product"].pop(key)
+                with self.assertRaises(ValueError):
+                    self.check(value)
+
+    def test_adjusted_unknown_or_missing_adjusted_flags_fail(self):
+        for adjusted in [True, "UNKNOWN", None]:
+            with self.subTest(adjusted=adjusted):
+                value = _exact_payload(); value["QuoteResponse"]["QuoteData"][0]["All"]["adjustedFlag"] = adjusted
+                with self.assertRaises(ValueError):
+                    self.check(value)
+
+    def test_conflicting_osi_and_multiplier_and_underlier_fail(self):
+        for key, replacement in [("osiKey", f"AAPL1{FAR:%y%m%d}C00100000"), ("optionMultiplier", 10), ("contractSize", 150), ("optionUnderlier", "MSFT")]:
+            with self.subTest(key=key):
+                value = _exact_payload(); value["QuoteResponse"]["QuoteData"][0]["All"][key] = replacement
+                with self.assertRaises(ValueError):
+                    self.check(value)
+
+    def test_product_adjusted_evidence_cannot_override_unadjusted_all_details(self):
+        for adjusted in [True, "UNKNOWN"]:
+            with self.subTest(adjusted=adjusted):
+                value = _exact_payload()
+                row = value["QuoteResponse"]["QuoteData"][0]
+                self.assertIs(row["All"]["adjustedFlag"], False)
+                row["Product"]["adjustedFlag"] = adjusted
+                with self.assertRaises(ValueError):
+                    self.check(value)
+
+    def test_missing_duplicate_and_extra_rows_fail(self):
+        for rows in [[_exact_quote_row(FAR)], [_exact_quote_row(FAR), _exact_quote_row(FAR)], [_exact_quote_row(FAR), _exact_quote_row(NEAR), _exact_quote_row(NEAR)]]:
+            with self.subTest(count=len(rows)):
+                with self.assertRaises(ValueError):
+                    self.check({"QuoteResponse": {"QuoteData": rows}})
+
+    def test_positive_non_crossed_prices_are_required(self):
+        for bid, ask in [(0, 1), (-1, 1), (2, 1), (1, 0), (1, float("nan"))]:
+            with self.subTest(bid=bid, ask=ask):
+                value = _exact_payload(); value["QuoteResponse"]["QuoteData"][0]["All"].update(bid=bid, ask=ask)
+                with self.assertRaises(ValueError):
+                    self.check(value)
+
+    def test_exact_millisecond_quote_timestamps_are_normalized(self):
+        value = _exact_payload()
+        for record in value["QuoteResponse"]["QuoteData"]:
+            record["dateTimeUTC"] = _EXACT_NOW * 1000
+        self.assertEqual(self.check(value)[("AAPL", FAR, "CALL", 100.0)]["quote_timestamp"], _EXACT_NOW)
+
+    def test_public_and_offline_clients_are_rejected_before_reads(self):
+        for field in ["is_offline", "is_yfinance_options_fallback"]:
+            broker = ExactQuoteBroker(); setattr(broker, field, True)
+            with self.assertRaises(ValueError):
+                ui._review_quote(broker, lambda: None, _exact_candidate())
+            self.assertEqual(broker.reads, [])
+
+    def test_invalid_exact_quote_never_returns_an_eligible_candidate(self):
+        broker = ExactQuoteBroker()
+        broker.option_payload["QuoteResponse"]["QuoteData"][0]["quoteStatus"] = "CLOSING"
+        with self.assertRaises(ValueError):
+            ui._review_quote(broker, lambda: None, _exact_candidate())
