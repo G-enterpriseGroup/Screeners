@@ -431,3 +431,200 @@ def refresh_broker_earnings(snapshot, client, state=None, *, now=None, force=Fal
             if not current["failed"] and not current["invalid_symbols"]:
                 current["last_full_success"] = timestamp
     return _overlay_broker_earnings(snapshot, current, today, stamp), current
+
+
+def _calendar_scan_record(symbol, event, client, touch_session, now, filters):
+    from src.earnings_calendar import normalize_chain, scan_calendars
+    from src.etrade_client import option_expiration_dates, quote_summary
+
+    stamp, today = now.isoformat(), now.astimezone(ET).date()
+    record = {"ticker": symbol, "input_earnings_date": event.isoformat(),
+              "effective_earnings_date": event.isoformat(), "as_of": stamp,
+              "source": "E*TRADE", "quote_status": "UNKNOWN", "stale": False,
+              "status": "DATA_ERROR", "error": "", "warnings": [], "candidates": [],
+              "checked_by_type": {"CALL": 0, "PUT": 0}, "rejected": [],
+              "short_expiry": None, "long_expiry": None, "spot": None,
+              "confirmed": False, "timing": "Unknown"}
+    try:
+        if callable(getattr(client, "_get", None)):
+            payload = client._get("/v1/market/quote/" + quote(symbol, safe=""),
+                                  {"detailFlag": "ALL", "requireEarningsDate": "true"})
+        else:
+            payload = client.get_quote(symbol)
+        touch_session()
+        quote_data = payload.get("QuoteResponse", {}).get("QuoteData", [])
+        quote_data = quote_data if isinstance(quote_data, list) else [quote_data]
+        matches = [row for row in quote_data if isinstance(row, dict)
+                   and isinstance(row.get("Product"), dict) and row["Product"].get("symbol") == symbol]
+        if len(matches) != 1 or len(quote_data) != 1:
+            raise SheetDataError("Underlying quote identity is missing, ambiguous or mismatched.")
+        raw_quote = matches[0]
+        if raw_quote["Product"].get("securityType") not in (None, "EQ") or raw_quote.get("quoteStatus") == "INVALID":
+            raise SheetDataError("Underlying quote is not a valid equity quote.")
+        summary = quote_summary(payload)
+        if summary.get("symbol") != symbol:
+            raise SheetDataError("Underlying quote does not match the selected ticker.")
+        spot = summary.get("last")
+        if isinstance(spot, bool) or not isinstance(spot, (int, float)) or not math.isfinite(spot) or spot <= 0:
+            raise SheetDataError("Underlying quote has no positive finite stock price.")
+        record["spot"] = float(spot)
+        record["quote_status"] = _text(raw_quote.get("quoteStatus")) or "UNKNOWN"
+        record["source"] = "Yahoo public / delayed" if _text(payload.get("_source")).upper() == "YFINANCE" else "E*TRADE"
+        all_fields = raw_quote.get("All") if isinstance(raw_quote.get("All"), dict) else {}
+        raw_event = all_fields.get("nextEarningDate")
+        if raw_event:
+            refreshed = _broker_date(raw_event)
+            if refreshed is None:
+                raise SheetDataError("Broker supplied an invalid earnings date; previous event needs review.")
+            if refreshed <= today:
+                record.update(status="INVALID_EVENT", error="Broker earnings date is today or past; no new pre-earnings calendar was scanned.")
+                return record
+            if refreshed != event:
+                record["warnings"].append("Provider earnings date changed; verify the company announcement and session.")
+            event = refreshed
+        else:
+            record["warnings"].append("No fresh earnings date supplied; using the saved provider date, pending company verification.")
+        record["effective_earnings_date"] = event.isoformat()
+        record["warnings"].append("Provider dates and report sessions are not company-confirmed. Research only; re-quote before order review.")
+        expiry_payload = client.get_option_expirations(symbol)
+        touch_session()
+        expiries = []
+        for parts in option_expiration_dates(expiry_payload):
+            try:
+                expiry = date(*parts)
+            except (TypeError, ValueError):
+                continue
+            if expiry > event:
+                expiries.append(expiry)
+        expiries = sorted(set(expiries))
+        if len(expiries) < 2:
+            record.update(status="NO_EXPIRATIONS", error="Two listed expirations strictly after earnings are unavailable.")
+            return record
+        short = expiries[0]
+        target = short + timedelta(days=14)
+        long = min(expiries[1:], key=lambda expiry: (abs((expiry - target).days), expiry))
+        record.update(short_expiry=short, long_expiry=long)
+        near = client.get_option_chain(symbol, short.year, short.month, short.day, no_of_strikes=None, chain_type="CALLPUT")
+        touch_session()
+        far = client.get_option_chain(symbol, long.year, long.month, long.day, no_of_strikes=None, chain_type="CALLPUT")
+        touch_session()
+        near_rows = normalize_chain(near or {}, short, symbol)
+        far_rows = normalize_chain(far or {}, long, symbol)
+        scanned = scan_calendars(symbol=symbol, spot=float(spot), earnings_date=event,
+                                 short_expiry=short, long_expiry=long,
+                                 near_rows=near_rows, far_rows=far_rows, today=today, **filters)
+        record["candidates"] = scanned["candidates"]
+        record["checked_by_type"] = scanned["checked_by_type"]
+        record["rejected"] = scanned["rejected"]
+        record["status"] = "QUALIFIED" if record["candidates"] else "NO_QUALIFYING"
+        if not near_rows or not far_rows:
+            missing = ([f"nearer {short.isoformat()}"] if not near_rows else []) + ([f"later {long.isoformat()}"] if not far_rows else [])
+            record.update(status="NO_CHAIN_DATA", error="Option-chain data is unavailable for " + " and ".join(missing) + ". Review the provider response before scanning again.")
+        elif not record["candidates"]:
+            record["error"] = "No calendar passed the stated strike, liquidity and debit filters; inspect rejection reasons."
+        return record
+    except Exception as error:
+        record["error"] = str(error) if isinstance(error, SheetDataError) else "Market-data read or calendar analysis failed; no result was inferred."
+        return record
+
+
+def _calendar_scan_summary(current):
+    records = current["records"]
+    current["total"] = len(current["events"])
+    current["done"] = current["total"] - len(current["queue"])
+    current["progress"] = {"done": current["done"], "total": current["total"],
+                           "fraction": current["done"] / current["total"] if current["total"] else 0.0}
+    current["candidates"] = [candidate for record in records.values() if not record.get("stale")
+                             for candidate in record.get("candidates", [])]
+    current["checked_by_type"] = {kind: sum(record.get("checked_by_type", {}).get(kind, 0)
+                                             for record in records.values() if not record.get("stale"))
+                                    for kind in ("CALL", "PUT")}
+    current["errors"] = {ticker: record["error"] for ticker, record in records.items()
+                         if record.get("error") and record.get("status") != "NO_QUALIFYING"}
+    return current
+
+
+def refresh_calendar_scans(events, client, state=None, *, touch_session=lambda: None,
+                           session_key="", max_distance_pct=10, min_open_interest=100,
+                           max_width_pct=100, max_debit_dollars=1000, force=False,
+                           now=None, advance=True):
+    """Reconcile a radar universe and advance at most one CALL+PUT ticker scan.
+
+    All state belongs to the caller's feature session. Ordinary reruns retain
+    records; date changes, removed events, filter changes and session changes
+    cannot retain actionable results from a different scope. `advance=False`
+    still reconciles scope but performs no reads. Force is a manual immediate
+    step, never a background retry or an order action.
+    """
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    timestamp, today = now.timestamp(), now.astimezone(ET).date()
+    filters = {"max_distance_pct": float(max_distance_pct), "min_open_interest": float(min_open_interest),
+               "max_width_pct": float(max_width_pct), "max_debit_dollars": float(max_debit_dollars)}
+    if (any(not math.isfinite(value) or value < 0 for value in filters.values())
+            or filters["max_debit_dollars"] <= 0):
+        raise ValueError("Calendar scan filters must be finite and nonnegative, with a positive maximum debit.")
+    current = copy.deepcopy(state or {})
+    if current.get("session_key") != session_key or current.get("filters") != filters:
+        current = {"session_key": session_key, "filters": filters, "records": {},
+                   "events": {}, "queue": [], "last_attempt": current.get("last_attempt"),
+                   "completed_at": None, "cycle_started_at": timestamp}
+    normalized, invalid, conflicts = {}, {}, set()
+    for raw in events:
+        ticker = _text(raw.get("ticker")).upper()
+        event = parse_date(raw.get("earnings_date"))
+        raw_day = event.isoformat() if event else _text(raw.get("earnings_date"))
+        if ticker in normalized and normalized[ticker] != raw_day:
+            conflicts.add(ticker)
+        normalized[ticker] = raw_day
+        if not _SYMBOL.fullmatch(ticker):
+            invalid[ticker] = "Invalid ticker; no broker request was made."
+        elif event is None or event <= today:
+            invalid[ticker] = "Earnings date is invalid, today or past; no new pre-earnings scan was proposed."
+    for ticker in conflicts:
+        invalid[ticker] = "Conflicting earnings dates for this ticker; verify the source before scanning."
+    old_events = current.get("events", {})
+    current["records"] = {ticker: record for ticker, record in current.get("records", {}).items()
+                          if ticker in normalized and old_events.get(ticker) == normalized[ticker]}
+    current["events"] = normalized
+    for ticker, error in invalid.items():
+        current["records"][ticker] = {"ticker": ticker, "input_earnings_date": normalized[ticker],
+            "effective_earnings_date": normalized[ticker], "as_of": now.isoformat(),
+            "source": "Input event review", "status": "INVALID_EVENT", "error": error,
+            "candidates": [], "checked_by_type": {"CALL": 0, "PUT": 0}, "rejected": [], "stale": False}
+    for ticker in list(current["records"]):
+        if (ticker not in invalid and current["records"][ticker].get("status") == "INVALID_EVENT"
+                and current["records"][ticker].get("source") == "Input event review"):
+            del current["records"][ticker]
+    completed = current.get("completed_at")
+    refresh_due = completed is not None and timestamp - completed >= 6 * 3600
+    manual_new_cycle = force and not current.get("queue")
+    if refresh_due or manual_new_cycle:
+        for ticker, record in current["records"].items():
+            if ticker not in invalid:
+                record["stale"] = True
+        current.update(completed_at=None, cycle_started_at=timestamp)
+    pending = {ticker for ticker in normalized if ticker not in invalid and
+               (ticker not in current["records"] or current["records"][ticker].get("stale"))}
+    queue = [ticker for ticker in current.get("queue", []) if ticker in pending]
+    queue.extend(sorted(pending - set(queue), key=lambda ticker: (normalized[ticker], ticker)))
+    current["queue"] = queue
+    current["phase"] = "SCANNING" if queue else "COMPLETE" if normalized else "EMPTY"
+    if not advance or not queue:
+        if not queue and current.get("completed_at") is None:
+            current["completed_at"] = timestamp
+        return _calendar_scan_summary(current)
+    last_attempt = current.get("last_attempt")
+    if not force and last_attempt is not None and timestamp - last_attempt < 60:
+        return _calendar_scan_summary(current)
+    if client is None:
+        current["phase"] = "WAITING_CONNECTION"
+        return _calendar_scan_summary(current)
+    ticker = queue.pop(0)
+    current["last_attempt"] = timestamp
+    current["records"][ticker] = _calendar_scan_record(ticker, date.fromisoformat(normalized[ticker]),
+                                                       client, touch_session, now, filters)
+    if not queue:
+        current.update(phase="COMPLETE", completed_at=timestamp)
+    return _calendar_scan_summary(current)

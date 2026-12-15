@@ -26,7 +26,7 @@ from src.earnings_calendar import (
     review_fingerprint, scenario_curve,
 )
 from src.earnings_calendar_sources import (
-    load_sheet_snapshot, history_for_ticker, strategy_statistics, upcoming_earnings, parse_date, refresh_broker_earnings,
+    load_sheet_snapshot, history_for_ticker, strategy_statistics, upcoming_earnings, parse_date, refresh_broker_earnings, refresh_calendar_scans,
 )
 from src.etrade_client import option_expiration_dates, quote_summary
 from src.option_book import preview_details
@@ -283,7 +283,7 @@ def _sheet_data() -> dict:
     return snapshot
 
 
-def _radar(snapshot) -> None:
+def _radar(snapshot, client=None, touch_session=lambda: None) -> None:
     earnings = snapshot.get("earnings", [])
     if not earnings:
         st.info("No earnings snapshot loaded. Refresh Sheets to retry.")
@@ -342,8 +342,103 @@ def _radar(snapshot) -> None:
         st.caption("E*TRADE automatically refreshes earnings for history tickers in batches while this tab is open. Other rows retain the Sheet snapshot. Source/status and pull times distinguish fresh, retained and failed dates; company report times still require verification.")
     else:
         st.caption("Connect E*TRADE for automatic earnings-date pulls. Without a live connection, Terminal reads the saved Sheet snapshot; the original Sheet connector can also refresh that source. Provider dates are not company-confirmed report times. Missing dates and failed lookups stay visible below.")
+    _calendar_scanner(rows, client, touch_session, start_days=start_days, end_days=days)
     with st.expander("Source audit · all statuses"):
         st.dataframe(pd.DataFrame(earnings), hide_index=True, width="stretch")
+
+
+def _scan_result_key(candidate):
+    return "|".join(str(candidate[key]) for key in
+                    ("symbol", "call_put", "strike", "earnings_date", "short_expiry", "long_expiry"))
+
+
+def _scan_result_rows(candidates):
+    def number(value):
+        try:
+            return f"{float(value):.2f}" if math.isfinite(float(value)) else "—"
+        except (TypeError, ValueError, OverflowError):
+            return "—"
+
+    rows = []
+    for candidate in candidates:
+        legs = _leg_greek_rows(candidate["legs"])
+        net = candidate.get("net_greeks", {})
+        rows.append({"Ticker": candidate["symbol"], "Type": candidate["call_put"], "Earnings": candidate["earnings_date"].isoformat(),
+                     "Strike": f"{candidate['strike']:g}", "SELL expiry": candidate["short_expiry"].isoformat(),
+                     "BUY expiry": candidate["long_expiry"].isoformat(),
+                     "Mid debit / spread": _money(candidate["spread_mid"] * 100),
+                     "RV": f"{candidate['rv_pct']:.3f}%", "Short IV": legs[0]["IV"], "Long IV": legs[1]["IV"],
+                     "Net Delta": number(net.get("delta")), "Net Theta/day": number(net.get("theta")),
+                     "Net Vega/IV pt": number(net.get("vega")),
+                     "Quote review": "Realtime snapshot" if candidate.get("order_eligible") else "Refresh required"})
+    return rows
+
+
+def _calendar_scanner(rows, client, touch_session, *, start_days=0, end_days=30):
+    _section("CALL + PUT CALENDAR SCANNER · UPCOMING TICKERS")
+    st.caption("Both types are scanned independently for every future earnings ticker matching the radar filters. Each ticker uses its first listed expiration after earnings and a later expiration nearest two weeks beyond it. This is a research shortlist; no trade or order is automatic.")
+    if not _live(client):
+        st.info("Connect E*TRADE to scan actual CALL and PUT calendar spreads across the upcoming tickers.")
+        return
+    with st.expander("Scanner filters · both CALL and PUT are always included"):
+        controls = st.columns(4)
+        distance = controls[0].number_input("Strike distance from stock · %", 0.0, 100.0, 10.0, step=1.0, key="ec_scan_distance")
+        minimum_oi = controls[1].number_input("Minimum OI · each leg", 0, 10000000, 100, step=50, key="ec_scan_min_oi")
+        maximum_width = controls[2].number_input("Maximum bid/ask width · % of mid", 0.0, 1000.0, 100.0, step=5.0, key="ec_scan_max_width")
+        maximum_cost = controls[3].number_input("Maximum debit · $ / spread", 1.0, 1000000.0, 1000.0, step=100.0, key="ec_scan_max_cost")
+    controls = st.columns([2, 1])
+    automatic = controls[0].checkbox("Auto-scan CALL + PUT calendars", value=True, key="ec_scan_auto")
+    advance = controls[1].button("SCAN NEXT TICKER NOW", key="ec_scan_next")
+    events = [{"ticker": row["Ticker"], "earnings_date": row["Earnings"]} for row in rows if row["Earnings"] > _today()]
+    session_key = hashlib.sha256(str(st.session_state.get("etrade_access_token", "")).encode()).hexdigest()
+    job = refresh_calendar_scans(events, _raw(client), st.session_state.get("_ec_calendar_scan"),
+                                 touch_session=touch_session, session_key=session_key,
+                                 max_distance_pct=distance, min_open_interest=minimum_oi,
+                                 max_width_pct=maximum_width, max_debit_dollars=maximum_cost,
+                                 force=advance, advance=automatic or advance)
+    st.session_state["_ec_calendar_scan"] = job
+    candidates = sorted((candidate for candidate in job.get("candidates", [])
+                         if start_days <= (candidate["earnings_date"] - _today()).days <= end_days),
+                        key=lambda c: (c["earnings_date"], c["symbol"], c.get("distance_pct", 0), c["call_put"], c["strike"]))
+    checked = job.get("checked_by_type", {})
+    calls = sum(c["call_put"] == "CALL" for c in candidates)
+    puts = sum(c["call_put"] == "PUT" for c in candidates)
+    _cards([("CALL candidates", calls), ("PUT candidates", puts),
+            ("Tickers checked", f"{job.get('done', 0)}/{job.get('total', 0)}"),
+            ("Strike pairs checked · CALL / PUT", f"{checked.get('CALL', 0)} / {checked.get('PUT', 0)}")])
+    st.caption(f"{'AUTOMATIC' if automatic else 'PAUSED'} · one ticker per minute while Earnings radar is open; SCAN NEXT advances one immediately. Complete passes recheck after six hours. Phase: {job.get('phase', 'waiting')}. Results use indicative snapshot prices and current filters, not historical win-rate predictions.")
+    if candidates:
+        st.dataframe(pd.DataFrame(_scan_result_rows(candidates)), hide_index=True, width="stretch",
+                     height=min(420, 38 * (len(candidates) + 1) + 3))
+        by_key = {_scan_result_key(candidate): candidate for candidate in candidates}
+        if st.session_state.get("ec_scan_result") not in by_key:
+            st.session_state["ec_scan_result"] = next(iter(by_key))
+        selected = st.selectbox("Calendar result to inspect", list(by_key), key="ec_scan_result",
+                                format_func=lambda key: f"{by_key[key]['symbol']} · {by_key[key]['call_put']} · {by_key[key]['strike']:g} · SELL {by_key[key]['short_expiry']} / BUY {by_key[key]['long_expiry']} · {_money(by_key[key]['spread_mid'] * 100)}")
+        if st.button("OPEN EXACT CALENDAR & EXIT PLAN", key="ec_scan_load"):
+            candidate = by_key[selected]
+            st.session_state["_ec_pending_symbol"] = candidate["symbol"]
+            st.session_state["_ec_pending_calendar"] = {key: candidate[key] for key in
+                ("symbol", "call_put", "strike", "earnings_date", "short_expiry", "long_expiry")}
+            st.session_state.pop("_ec_review", None)
+            st.session_state.pop("ec_confirm_send", None)
+            st.rerun()
+    elif not events:
+        st.info("No future earnings tickers in this radar window. Same-day events are excluded from opening a pre-earnings calendar.")
+    elif not job.get("done"):
+        st.info("Waiting for the next scanner read. Auto-scan checks one ticker per minute; SCAN NEXT can advance immediately.")
+    elif any(record.get("status") in {"NO_CHAIN_DATA", "DATA_ERROR", "NO_EXPIRATIONS", "INVALID_EVENT"}
+             for record in job.get("records", {}).values()):
+        st.warning("No calendar candidates to display, and scan coverage is incomplete. Review the per-ticker date and market-data failures below.")
+    else:
+        st.info("No calendar candidates passed the current filters in the tickers checked so far. Review scan coverage and rejected contracts below.")
+    with st.expander("CALL + PUT scan coverage · failures and rejected contracts"):
+        records = list(job.get("records", {}).values())
+        st.dataframe(pd.DataFrame([{key: record.get(key) for key in
+            ("ticker", "status", "input_earnings_date", "effective_earnings_date", "short_expiry", "long_expiry", "quote_status", "as_of", "error", "warnings", "stale")} for record in records]), hide_index=True, width="stretch")
+        rejected = [{"Ticker": record.get("ticker"), **rejection} for record in records for rejection in record.get("rejected", [])]
+        if rejected:
+            st.dataframe(pd.DataFrame(rejected), hide_index=True, width="stretch")
 
 
 def _history(snapshot) -> None:
@@ -655,27 +750,149 @@ def _account_label(account):
     return f"{account.get('accountName') or account.get('accountDesc') or 'Account'} · {last}"
 
 
+def _calendar_quote_field(value, name):
+    if not isinstance(value, dict):
+        return None
+    matches = [item for key, item in value.items() if str(key).casefold() == name.casefold()]
+    if len(matches) > 1:
+        raise ValueError("Conflicting duplicate fields in exact option quote.")
+    return matches[0] if matches else None
+
+
+def _calendar_quote_number(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _calendar_quote_identity(product):
+    if str(_calendar_quote_field(product, "securityType") or "").upper() != "OPTN":
+        raise ValueError("Exact option quote must identify an OPTN product.")
+    root = str(_calendar_quote_field(product, "symbol") or "").strip().upper()
+    kind = str(_calendar_quote_field(product, "callPut") or "").upper()
+    parts = [_calendar_quote_number(_calendar_quote_field(product, key))
+             for key in ("expiryYear", "expiryMonth", "expiryDay")]
+    strike = _calendar_quote_number(_calendar_quote_field(product, "strikePrice"))
+    if (not re.fullmatch(r"[A-Z][A-Z.\-]{0,5}", root) or kind not in {"CALL", "PUT"}
+            or any(value is None or not value.is_integer() for value in parts)
+            or strike is None or strike <= 0):
+        raise ValueError("Exact option quote has incomplete product identity.")
+    try:
+        expiry = date(*(int(value) for value in parts))
+    except (TypeError, ValueError):
+        raise ValueError("Exact option quote has an invalid expiration.") from None
+    return root, expiry, kind, strike
+
+
+def _calendar_quote_batch(payload, wanted, *, now=None):
+    """Validate one unique QuoteData record per exact requested contract.
+
+    An explicit false adjustedFlag is required. Fresh metadata must come from
+    QuoteData itself; no fallback to request/retrieval/last-trade timestamps.
+    Supplied OSI, underlier, multiplier, contract-size or after-hours metadata
+    must not contradict the already verified standard chain contract.
+    """
+    now = time.time() if now is None else now
+    response = _calendar_quote_field(payload, "QuoteResponse")
+    if not isinstance(response, dict) or _calendar_quote_field(response, "Messages"):
+        raise ValueError("Exact option QuoteAPI response is missing or reports a problem.")
+    rows = _calendar_quote_field(response, "QuoteData")
+    rows = rows if isinstance(rows, list) else [rows]
+    if len(rows) != len(wanted):
+        raise ValueError("Exact option quotes do not cover every selected leg uniquely.")
+    found = {}
+    for row in rows:
+        product = _calendar_quote_field(row, "Product")
+        identity = _calendar_quote_identity(product)
+        if identity not in wanted or identity in found:
+            raise ValueError("Exact option quote identity is unexpected or duplicated.")
+        details = _calendar_quote_field(row, "All")
+        if not isinstance(details, dict):
+            raise ValueError("Exact option quote is missing ALL quote details.")
+        adjusted = _calendar_quote_field(details, "adjustedFlag")
+        if str(adjusted).strip().lower() not in {"false", "0", "no", "n"}:
+            raise ValueError("Exact option quote does not prove an unadjusted contract.")
+        for source in (product, details):
+            for key in ("adjustedFlag", "optionsAdjustedFlag", "adjusted", "nonstandard"):
+                value = _calendar_quote_field(source, key)
+                if value is not None and str(value).strip().lower() not in {"false", "0", "no", "n"}:
+                    raise ValueError("Exact option quote has conflicting adjustment metadata.")
+            for key in ("optionMultiplier", "contractSize", "multiplier"):
+                value = _calendar_quote_field(source, key)
+                if value is not None and _calendar_quote_number(value) != 100:
+                    raise ValueError("Exact option quote contradicts the standard 100-share contract.")
+        underlier = _calendar_quote_field(details, "optionUnderlier")
+        if underlier not in (None, "") and str(underlier).strip().upper() != identity[0]:
+            raise ValueError("Exact option quote underlier contradicts its product.")
+        osi = _calendar_quote_field(details, "osiKey")
+        if osi not in (None, ""):
+            match = re.fullmatch(r"([A-Z][A-Z.\-]{0,5}?)-{0,5}(\d{6})([CP])(\d{8})",
+                                 str(osi).strip().upper().replace(" ", ""))
+            if (not match or match[1] != identity[0] or match[2] != identity[1].strftime("%y%m%d")
+                    or match[3] != identity[2][0] or int(match[4]) / 1000 != identity[3]):
+                raise ValueError("Exact option quote OSI contradicts its product.")
+        status = str(_calendar_quote_field(row, "quoteStatus") or "").upper()
+        stamp = _calendar_quote_number(_calendar_quote_field(row, "dateTimeUTC"))
+        if stamp is not None and stamp > 100000000000:
+            stamp /= 1000
+        if (status != "REALTIME" or stamp is None or not 946684800 <= stamp <= 4102444800
+                or not 0 <= now - stamp <= 120):
+            raise ValueError("Exact option quote is not verified REALTIME within 120 seconds.")
+        after_hours = _calendar_quote_field(row, "ahFlag")
+        if after_hours is not None and str(after_hours).strip().lower() not in {"false", "0", "no", "n"}:
+            raise ValueError("Exact option quote has conflicting after-hours metadata.")
+        bid = _calendar_quote_number(_calendar_quote_field(details, "bid"))
+        ask = _calendar_quote_number(_calendar_quote_field(details, "ask"))
+        if bid is None or ask is None or not 0 < bid <= ask:
+            raise ValueError("Exact option quote needs a positive noncrossed bid and ask.")
+        found[identity] = {"bid": bid, "ask": ask, "quote_type": status, "quote_timestamp": stamp}
+    if set(found) != set(wanted):
+        raise ValueError("Exact option QuoteAPI response is incomplete.")
+    return found
+
+
 def _review_quote(client, touch_session, candidate):
+    """Read/refetch exact selected legs and return strictly validated quotes."""
     current = _raw(client)
+    if (current is None or getattr(current, "is_offline", False)
+            or getattr(current, "is_yfinance_options_fallback", False)):
+        raise ValueError("Exact calendar review requires the live E*TRADE client.")
     near = _chain(current, candidate["symbol"], candidate["short_expiry"], touch_session)
     far = _chain(current, candidate["symbol"], candidate["long_expiry"], touch_session)
     quote = quote_summary(current.get_quote(candidate["symbol"]))
+    touch_session()
     if str(quote.get("symbol", "")).upper() != candidate["symbol"]:
         raise ValueError("Underlying quote symbol does not match the ticket.")
+    call = next((leg["strike"] for leg in candidate["legs"] if leg["call_put"] == "CALL"), None)
+    put = next((leg["strike"] for leg in candidate["legs"] if leg["call_put"] == "PUT"), None)
+    analysis = build_calendar(symbol=candidate["symbol"], spot=quote["last"],
+                              short_expiry=candidate["short_expiry"], long_expiry=candidate["long_expiry"],
+                              earnings_date=candidate["earnings_date"], near_rows=near, far_rows=far,
+                              call_strike=call, put_strike=put)
+    if any(leg.get("source") != "ETRADE" for leg in analysis["legs"]):
+        raise ValueError("Public chain data cannot authorize calendar order review.")
+    wanted = {(leg["root"], leg["expiry"], leg["call_put"], leg["strike"]) for leg in analysis["legs"]}
+    symbols = ",".join(f"{root}:{expiry.year}:{expiry.month}:{expiry.day}:{kind}:{strike:g}"
+                       for root, expiry, kind, strike in sorted(wanted))
+    payload = current.get_quote(symbols)
     touch_session()
-    call = next((l["strike"] for l in candidate["legs"] if l["call_put"] == "CALL"), None)
-    put = next((l["strike"] for l in candidate["legs"] if l["call_put"] == "PUT"), None)
-    fresh = build_calendar(symbol=candidate["symbol"], spot=quote["last"], short_expiry=candidate["short_expiry"],
-                           long_expiry=candidate["long_expiry"], earnings_date=candidate["earnings_date"],
-                           near_rows=near, far_rows=far, call_strike=call, put_strike=put)
+    exact = _calendar_quote_batch(payload, wanted, now=time.time())
+    selected = []
+    for leg in analysis["legs"]:
+        identity = leg["root"], leg["expiry"], leg["call_put"], leg["strike"]
+        selected.append(dict(leg, **exact[identity]))
+    fresh = build_calendar(symbol=candidate["symbol"], spot=quote["last"],
+                           short_expiry=candidate["short_expiry"], long_expiry=candidate["long_expiry"],
+                           earnings_date=candidate["earnings_date"],
+                           near_rows=[leg for leg in selected if leg["expiry"] == candidate["short_expiry"]],
+                           far_rows=[leg for leg in selected if leg["expiry"] == candidate["long_expiry"]],
+                           call_strike=call, put_strike=put)
     if not fresh.get("order_eligible"):
         raise ValueError("Exact-leg live quotes failed the calendar order checks.")
-    # Downloading a response now does not prove the exchange quotes are current.
-    # A live ticket requires explicit near/far quote timestamps from the broker.
-    for leg in fresh["legs"]:
-        stamp = leg.get("quote_timestamp") or leg.get("timestamp")
-        if not isinstance(stamp, (int, float)) or not 0 <= time.time() - stamp <= 120:
-            raise ValueError("A leg has no verified recent quote timestamp. Refresh during market hours.")
     return fresh
 
 
@@ -784,7 +1001,10 @@ def _orders(client, touch_session, candidate, prefs, hydrated, vault_key, confir
     window_open = closing or _opening_allowed(candidate["earnings_date"])
     if not window_open:
         st.warning("The conservative pre-earnings exit session has ended. New openings are disabled; close any matching position instead.")
-    blocked = not window_open or not account_keys or not confirmed_event or not candidate.get("order_eligible") or (not closing and limit * 100 * quantity > budget) or not hydrated
+    can_requote = (not candidate.get("research_stale") and all(
+        leg.get("source") == "ETRADE" and leg.get("identity_valid") and leg.get("standard")
+        and leg.get("multiplier") == 100 and not leg.get("adjusted") for leg in candidate["legs"]))
+    blocked = not window_open or not account_keys or not confirmed_event or not can_requote or (not closing and limit * 100 * quantity > budget) or not hydrated
     if not confirmed_event:
         st.info("Verify the earnings date and exit plan above before broker review.")
     if st.button("1 · REFRESH EXACT LEGS & PREVIEW", key="ec_preview", disabled=blocked, type="primary"):
@@ -901,6 +1121,10 @@ def _builder(snapshot, client, touch_session, prefs, hydrated, vault_key):
         st.session_state["_ec_symbol"] = pending
     symbol = smart_ticker_selector(st.selectbox, label="Ticker / company", current=st.session_state.get("_ec_symbol", prefs.get("symbol", "AAPL")), key="ec_builder_ticker")
     st.session_state["_ec_symbol"] = symbol
+    scan_selection = st.session_state.get("_ec_pending_calendar")
+    if scan_selection and scan_selection.get("symbol") != symbol:
+        st.session_state.pop("_ec_pending_calendar", None)
+        scan_selection = None
     if not symbol or len(symbol) > 15 or any(c not in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-" for c in symbol):
         st.info("Choose a valid ticker.")
         return
@@ -914,7 +1138,7 @@ def _builder(snapshot, client, touch_session, prefs, hydrated, vault_key):
     last_attempt = st.session_state.get("_ec_market_attempt", {})
     due = not same_scope or time.time() - cache.get("loaded_at", 0) >= 60
     retry_ready = last_attempt.get("scope") != (symbol, source) or time.time() - last_attempt.get("at", 0) >= 60
-    if refresh or (due and retry_ready):
+    if refresh or scan_selection or (due and retry_ready):
         st.session_state["_ec_market_attempt"] = {"scope": (symbol, source), "at": time.time()}
         try:
             with st.spinner("Automatically loading ticker, earnings and expirations…"):
@@ -955,6 +1179,23 @@ def _builder(snapshot, client, touch_session, prefs, hydrated, vault_key):
     event_key = "ec_event_" + symbol
     default_key = "_ec_event_default_" + symbol
     suggested = event or _today() + timedelta(days=14)
+    previous_suggestion = st.session_state.get(default_key)
+    if previous_suggestion is not None and previous_suggestion != suggested:
+        for previous_day in (st.session_state.get(event_key), suggested):
+            previous_day = parse_date(previous_day)
+            if previous_day:
+                st.session_state["ec_verified_" + symbol + "_" + previous_day.isoformat()] = False
+        st.session_state.pop("_ec_review", None)
+        st.session_state.pop("ec_confirm_send", None)
+        st.warning(f"The provider earnings date changed to {suggested:%b %d, %Y}. Verify the date and exit plan again; any manual date is retained for review.")
+    if scan_selection:
+        if parse_date(scan_selection.get("earnings_date")) == suggested:
+            st.session_state[event_key] = suggested
+            st.session_state["ec_verified_" + symbol + "_" + suggested.isoformat()] = False
+        else:
+            st.warning("The provider earnings date changed since the scan. Review the current date and a newly built setup.")
+            st.session_state.pop("_ec_pending_calendar", None)
+            scan_selection = None
     if event_key not in st.session_state or st.session_state[event_key] == st.session_state.get(default_key):
         st.session_state[event_key] = suggested
     st.session_state[default_key] = suggested
@@ -976,6 +1217,17 @@ def _builder(snapshot, client, touch_session, prefs, hydrated, vault_key):
     if len(near_dates) < 2 or event <= _today():
         st.info("Need future earnings and at least two listed expirations after that date.")
         return
+    if scan_selection:
+        requested_short = parse_date(scan_selection.get("short_expiry"))
+        requested_long = parse_date(scan_selection.get("long_expiry"))
+        if requested_short in near_dates[:-1] and requested_long in near_dates and requested_long > requested_short:
+            st.session_state["ec_short_" + symbol + event.isoformat()] = requested_short
+            st.session_state["ec_long_" + symbol + requested_short.isoformat()] = requested_long
+            st.session_state["ec_calendar_type"] = "Call calendar" if scan_selection["call_put"] == "CALL" else "Put calendar"
+        else:
+            st.warning("The scanned expirations are no longer listed. Review the available dates below.")
+            st.session_state.pop("_ec_pending_calendar", None)
+            scan_selection = None
     cols = st.columns(3)
     short = cols[0].selectbox("SELL · nearer expiration", near_dates[:-1], key="ec_short_" + symbol + event.isoformat())
     far_dates = [x for x in cache["expiries"] if x > short]
@@ -1001,7 +1253,15 @@ def _builder(snapshot, client, touch_session, prefs, hydrated, vault_key):
             st.info(f"No matching {kind} strikes in both expiration chains.")
             return
         target = spot * (0.99 if kind == "PUT" and mode.startswith("Double") else 1.01 if kind == "CALL" and mode.startswith("Double") else 1)
-        selected[kind] = controls[idx].selectbox(f"{kind} strike · same on both dates", strikes, index=min(range(len(strikes)), key=lambda i: abs(strikes[i] - target)), key="ec_strike_" + kind + str(chain_key))
+        strike_key = "ec_strike_" + kind + str(chain_key)
+        if scan_selection and scan_selection["call_put"] == kind:
+            if scan_selection["strike"] in strikes:
+                st.session_state.pop(strike_key, None)
+                target = scan_selection["strike"]
+            else:
+                st.warning("The scanned strike is no longer available on both dates. Review the current strike selection.")
+        selected[kind] = controls[idx].selectbox(f"{kind} strike · same on both dates", strikes, index=min(range(len(strikes)), key=lambda i: abs(strikes[i] - target)), key=strike_key)
+    st.session_state.pop("_ec_pending_calendar", None)
     try:
         candidate = build_calendar(symbol=symbol, spot=spot, short_expiry=short, long_expiry=long, earnings_date=event, near_rows=chains["near"], far_rows=chains["far"], call_strike=selected.get("CALL"), put_strike=selected.get("PUT"))
     except ValueError as exc:
@@ -1009,6 +1269,7 @@ def _builder(snapshot, client, touch_session, prefs, hydrated, vault_key):
         return
     if cache.get("stale"):
         candidate["order_eligible"] = False
+        candidate["research_stale"] = True
     st.caption("AUTOMATIC SETUP · first listed expiration after earnings, later expiration nearest two weeks beyond it, and strikes nearest spot. These are starting points for review, not a signal to trade. Selected-ticker research refreshes every 60 seconds while active.")
     _compare_expirations(market, symbol, spot, event, short, chains["near"], far_dates, selected, touch_session)
     _timeline(candidate, event)
@@ -1058,7 +1319,7 @@ def render_earnings_calendars(client, touch_session, *, vault_key="default") -> 
             st.session_state["ec_view"] = "Build a calendar"
         view = st.radio("Workspace", ["Earnings radar", "Build a calendar", "History & lookup", "Learn visually"], horizontal=True, key="ec_view", label_visibility="collapsed")
         if view == "Earnings radar":
-            _radar(snapshot)
+            _radar(snapshot, client, touch_session)
         elif view == "Build a calendar" and not hydrated:
             st.info("Restoring saved preferences before opening the builder…")
         elif view == "Build a calendar":
