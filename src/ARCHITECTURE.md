@@ -49,6 +49,7 @@ These are durable terminal preferences and should be checked on every UI change:
 | E*TRADE Risk Sizing production route | `src/risk_sizing_ui_v7.py` → `src/risk_sizing_ui_v10.py` | `src/risk_sizing_ui_v9.py`, `src/risk_sizing_ui_v2.py`, `src/ticker_autocomplete.py` | GEX, OAuth, Holdings, Schwab files |
 | Vertical Options live order ticket | `src/vertical_options_ui.py` | `src/vertical_options.py`, `src/yfinance_options.py` public chain fallback, read-only option-chain normalization from `src/option_book.py`, existing `src/etrade_client.py` Preview/Place transport | Risk Sizing, Option Book UI, OAuth, GEX, Holdings |
 | R.I.C. reverse iron condor scanner and order ticket | `src/reverse_iron_condor_ui.py` | `src/reverse_iron_condor.py`, `src/reverse_iron_condor_store.py`, private `ric_spread_scroller_v1` / `ric_pricing_preference_v1` components, unchanged quote bridge and existing market-data/E*TRADE transports | Original Vertical Options/Verti Phone owners, OAuth, Risk Sizing, shared theme |
+| Earnings Calendars visual builder and order ticket | `src/earnings_calendar_ui.py` | `src/earnings_calendar.py` calendar validation/scenarios, `src/earnings_calendar_sources.py` read-only Sheets history/earnings, unchanged option-chain normalization, public fallback and E*TRADE transport | P.O.P Lab, Vertical Options, R.I.C., Risk, OAuth, GEX, shared theme |
 | P.O.P Lab probability scanner and broker preview | `src/pop_lab_ui.py` | `src/pop_lab_math.py` probability/payoff, `src/pop_lab_data.py` chain validation, `src/pop_lab_scan.py` enumeration/filtering, existing browser state component under a separate namespace, read-only `src/option_book.py` preview payload, existing E*TRADE market and preview transport | Vertical Options, R.I.C., OAuth, GEX, shared theme and other tabs |
 | Verti Phone independent mobile verticals | `src/verti_phone_ui.py` | `src/components/vp_spread_scroller_v1/index.html`, `src/components/vp_pricing_preference_v1/index.html`, unchanged canonical `src/vertical_options.py` math, `src/vertical_options_store.py` result storage, public fallback and E*TRADE transport | Original Vertical Options UI/components/state, Risk Sizing, OAuth, shared theme |
 | Protective Puts read-only analytics | `src/protective_puts_ui.py` | `src/protective_puts_portfolio_ui.py` portfolio proxy-put mode, `src/protective_puts.py` analytics/math, `src/protective_puts_sources.py` public fallback, read-only chain normalization from `src/option_book.py`, existing `src/etrade_client.py` quote/chain transport | Risk Sizing, Vertical Options ordering, OAuth, GEX, Holdings |
@@ -118,6 +119,15 @@ Production path:
 - Preserve fragment-scoped reruns for ticket edits; do not globally patch Streamlit or edit Risk Sizing to achieve live updates.
 - Reuse existing E*TRADE OAuth/session and `ETradeClient.preview_order/place_order` transport without changing OAuth UI.
 - Do not modify Option Book behavior; its existing UI remains disabled/preview-only unless separately requested.
+
+## Earnings Calendars edit map
+
+Production path: `streamlit_app.py` → `src/earnings_calendar_ui.py` → `src/earnings_calendar.py` and `src/earnings_calendar_sources.py`, with unchanged E*TRADE market-data and order transport.
+
+- Keep the upcoming-earnings view, ticker/strategy lookup, complete available Sheets history, timeline, leg builder, Greek display and independent-expiration IV scenarios inside these feature owners. Preserve source timestamps, malformed/unknown data and actual coverage; historical win rates and theoretical curves are not forecasts.
+- The pre-earnings calendar plan closes before the earnings announcement. Both expirations must fall after the earnings date when announcement timing is unknown, and each matched short/long pair uses the same type/strike with the long expiring later. Unknown event timing must require review rather than imply a safe hold.
+- Live orders require fresh exact-contract broker quotes, a successful preview for every selected account, a matching current review fingerprint, separate confirmation and an explicit live Send click. Discovery, history refresh, scenarios and exports never submit orders. Public fallback data never enables broker submission. Keep account selection and review state feature-local; default to available suffix `5474` and preserve an explicit empty selection.
+- Shared shell changes only register the tab key, standard header, dispatch and missing-only saved-order migrations. Do not edit shared styling, authentication/OAuth, broker transport or other option workspaces to implement this tab.
 
 ## P.O.P Lab edit map
 

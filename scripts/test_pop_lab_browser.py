@@ -63,7 +63,8 @@ st.markdown(shared_style, unsafe_allow_html=True)
 from src.theme import install_typing_caret_theme
 install_typing_caret_theme()
 now = datetime.now(ET)
-expiry = (now + timedelta(days=7)).date()
+# Six calendar days keeps this render fixture above 85% POP even at midnight.
+expiry = (now + timedelta(days=6)).date()
 settlement = datetime.combine(expiry, time(16, 0), ET)
 quotes = []
 for action, kind, strike in (("BUY", "PUT", 660), ("SELL", "PUT", 665),
