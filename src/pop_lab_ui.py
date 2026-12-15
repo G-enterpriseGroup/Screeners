@@ -304,6 +304,9 @@ def _style() -> None:
       .st-key-pop_lab :is([data-testid="stNumberInputStepDown"],[data-testid="stNumberInputStepUp"]){
         background:#242424!important;color:#f7f7f7!important
       }
+      .st-key-pop_lab [data-testid="stFileUploaderDropzoneInstructions"] span{
+        color:#d0d0d0!important;-webkit-text-fill-color:#d0d0d0!important
+      }
       /* Keep selected tickers and their remove controls legible in every state. */
       .st-key-pop_lab [data-testid="stMultiSelect"] [data-tag]{
         background:#171717!important;color:#f7f7f7!important;

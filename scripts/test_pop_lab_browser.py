@@ -272,12 +272,17 @@ def main() -> int:
                             hasRemove:!!remove, left:rect.left,right:rect.right,
                         };
                     });
+                const uploaderHints=[...root.querySelectorAll(
+                    '[data-testid="stFileUploaderDropzoneInstructions"] span')]
+                    .map(el=>({text:el.textContent.trim(),ratio:contrast(
+                        getComputedStyle(el).webkitTextFillColor || getComputedStyle(el).color,
+                        paintedBackground(el))}));
                 return {
                   viewport, documentWidth: document.documentElement.scrollWidth,
                   bodyWidth: document.body.scrollWidth, cardCount: cards.length,
                   cardsWithinViewport: cards.every(el => el.getBoundingClientRect().right <= viewport+3),
                   controlCount: buttons.length, chartWidth: chart && chart.getBoundingClientRect().width,
-                  gridColumns: cell, inputs, alignmentGaps, switches, tags,
+                  gridColumns: cell, inputs, alignmentGaps, switches, tags, uploaderHints,
                 };
                 """)
                 assert observed["viewport"] == width, observed
@@ -305,6 +310,8 @@ def main() -> int:
                     item["textRatio"] >= 4.5 and item["removeRatio"] >= 3 and
                     item["left"] >= -2 and item["right"] <= width+3
                     for item in observed["tags"]), observed
+                assert observed["uploaderHints"] and all(item["text"] and
+                    item["ratio"] >= 4.5 for item in observed["uploaderHints"]), observed
                 assert "E*TRADE PREVIEW ACCEPTED" not in driver.find_element(By.TAG_NAME, "body").text
                 switch_xpath = ("//div[contains(@class,'st-key-pop_lab')]"
                                 "//label[.//input[@role='switch']]"
