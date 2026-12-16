@@ -800,6 +800,14 @@ def _reasons(candidate: Any, settings: dict[str, Any]) -> tuple[str, ...]:
     return tuple(failures)
 
 
+def _result_key(candidate: Any) -> str:
+    identity = (candidate.symbol, candidate.strategy, candidate.expiry.isoformat(),
+                tuple((leg.action, leg.kind, leg.strike, leg.quantity,
+                       getattr(quote, "root_symbol", ""))
+                      for leg, quote in zip(candidate.legs, candidate.quotes)))
+    return hashlib.sha256(repr(identity).encode()).hexdigest()
+
+
 def _show_results(client: Any, state: dict[str, Any], batches: list[Any], last_update: Any,
                   vault_key: str = "", *, coverage: dict[str, Any] | None = None) -> None:
     settings = state["settings"]
@@ -891,13 +899,21 @@ def _show_results(client: Any, state: dict[str, Any], batches: list[Any], last_u
     if not all_candidates:
         _data_details(batches, warnings, research, coverage=coverage)
         return
-    lookup = [(c.symbol + " / " + c.strategy + " / " + c.expiry.isoformat() +
-               " / " + ", ".join(f"{leg.action[0]}{leg.kind[0]}{leg.strike:g}" for leg in c.legs), c)
-              for c in (winners + [c for c, _ in rejected[:100]])]
-    labels = [row[0] for row in lookup]
-    chosen_index = st.selectbox("EXPAND TRADE / ACTIONS", range(len(labels)),
-                                format_func=lambda i: labels[i], key="pop_selected_result")
-    chosen = lookup[chosen_index][1]
+    lookup = {_result_key(c): c for c in (winners + [c for c, _ in rejected[:100]])}
+    previous = st.session_state.get("_pop_selected_candidate")
+    selected = st.session_state.get("pop_selected_result")
+    if previous is not None and _result_key(previous) == selected:
+        lookup.setdefault(selected, previous)
+    if selected not in lookup:
+        st.session_state.pop("pop_selected_result", None)
+    def label(identity: str) -> str:
+        candidate = lookup[identity]
+        return (candidate.symbol + " / " + candidate.strategy + " / " + candidate.expiry.isoformat() +
+                " / " + ", ".join(f"{leg.action[0]}{leg.kind[0]}{leg.strike:g}" for leg in candidate.legs))
+    chosen_key = st.selectbox("EXPAND TRADE / ACTIONS", list(lookup),
+                               format_func=label, key="pop_selected_result")
+    chosen = lookup[chosen_key]
+    st.session_state["_pop_selected_candidate"] = chosen
     _data_details(batches, warnings, research, chosen, coverage)
     if coverage and not st.toggle("SHOW SELECTED TRADE ANALYSIS / ACTIONS", value=False, key="pop_show_analysis"):
         return
@@ -954,6 +970,22 @@ def _show_results(client: Any, state: dict[str, Any], batches: list[Any], last_u
         st.caption("Broker preview unavailable for more than four legs.")
 
 
+def _capture_results(job: ScanJob, summary: dict[str, Any], page: int = 1) -> dict[str, Any]:
+    candidates = job.query(offset=(page-1)*100) + job.query(qualified=False)
+    return {"generation": job.generation, "summary": dict(summary), "candidates": candidates,
+            "loaded": job.observations(list(dict.fromkeys(c.symbol for c in candidates))),
+            "audit": job.audit(), "saved_at": datetime.now(_ET)}
+
+
+def _progress_status(summary: dict[str, Any]) -> tuple[float, str]:
+    fraction = summary["tickers_done"] / max(summary["requested"], 1)
+    text = (f"{summary['state']} // {summary['tickers_done']:,}/{summary['requested']:,} tickers complete"
+            f" // {summary['prepared']:,} checked // {summary['done']:,}/{summary['n']:,} dates complete"
+            f" // {summary['evaluated']:,} modeled // {summary['qualified']:,} matches"
+            f" // {summary['activity']}")
+    return fraction, text
+
+
 def render_pop_lab(client: Any, *, vault_key: str = "") -> None:
     """Render the independent, preview-only P.O.P Lab top-level tab."""
     _style()
@@ -983,6 +1015,7 @@ def render_pop_lab(client: Any, *, vault_key: str = "") -> None:
             job.set_paused(was_paused)
             st.session_state["_pop_job"] = job
             st.session_state.pop("pop_selected_result", None)
+            st.session_state.pop("_pop_selected_candidate", None)
         math_signature = (settings["pricing"], settings["strategy"], settings["fee_per_contract"],
                           settings["slippage_per_contract"], settings["assignment_free"])
         if st.session_state.get("_pop_math_signature") != math_signature:
@@ -1006,57 +1039,92 @@ def render_pop_lab(client: Any, *, vault_key: str = "") -> None:
                     else:
                         st.session_state["_pop_load_warnings"] = [f"{symbol} // cached quotes expired; run a new scan"]
                 st.session_state["_pop_batches"] = adjusted
-        active = isinstance(job, ScanJob) and job.valid() and job.summary()["state"] == "RUNNING"
-        run_every = timedelta(seconds=1 if active else int(settings["refresh_seconds"])) if active or settings["auto_refresh"] else None
+        now = datetime.now(_ET)
+        current = job if isinstance(job, ScanJob) and job.valid() else None
+        before = current.summary() if current else None
+        controls = st.columns((1, 1, 1, 3), gap="small")
+        manual = controls[0].button("SCAN NOW", type="primary", key="pop_run", disabled=not symbols)
+        if current and before["state"] in ("RUNNING", "PAUSED"):
+            paused = before["state"] == "PAUSED"
+            controls[1].button("RESUME" if paused else "PAUSE", key="pop_pause",
+                               on_click=current.set_paused, args=(not paused,))
+        if current:
+            controls[2].button("UPDATE RESULTS", key="pop_update_results",
+                               help="Load newly found matches into the table without restarting the scan.")
+        controls[3].caption("Scan progress updates above the table. Results stay still while you inspect them; UPDATE RESULTS shows new matches. Keep this tab open to continue.")
+        due = now.timestamp() - float(st.session_state.get("_pop_last_run") or 0) >= int(settings["refresh_seconds"])
+        automatic = (settings["auto_refresh"] and _market_open(now) and due and symbols
+                     and (not before or before["state"] not in ("RUNNING", "PAUSED")))
+        if manual or automatic:
+            if getattr(client, "is_offline", False) or st.session_state.get("_etrade_offline_mode"):
+                st.error("SCAN UNAVAILABLE // E*TRADE is offline. Existing results remain visible.")
+            else:
+                st.session_state["_pop_start_pending"] = True
+        active = bool(st.session_state.get("_pop_start_pending") or before and before["state"] == "RUNNING")
+        run_every = timedelta(seconds=3 if active else int(settings["refresh_seconds"])) if active or settings["auto_refresh"] else None
 
         @st.fragment(run_every=run_every)
-        def results_fragment() -> None:
-            now = datetime.now(_ET)
+        def scan_progress_fragment() -> None:
             current = st.session_state.get("_pop_job")
             current = current if isinstance(current, ScanJob) and current.valid() else None
             before = current.summary() if current else None
-            controls = st.columns((1, 1, 3), gap="small")
-            manual = controls[0].button("SCAN NOW", type="primary", key="pop_run", disabled=not symbols)
-            if current and before["state"] in ("RUNNING", "PAUSED"):
-                paused = before["state"] == "PAUSED"
-                if controls[1].button("RESUME" if paused else "PAUSE", key="pop_pause"):
-                    current.set_paused(not paused)
-                    st.rerun()
-            controls[2].caption("Resumable search // results appear while scanning // same ticker/date/quote-mode criteria changes reuse cached quotes. SCAN NOW refreshes quotes. Keep this tab open to continue.")
-            due = now.timestamp() - float(st.session_state.get("_pop_last_run") or 0) >= int(settings["refresh_seconds"])
-            automatic = (settings["auto_refresh"] and _market_open(now) and due and symbols
-                         and (not before or before["state"] not in ("RUNNING", "PAUSED")))
-            if manual or automatic:
-                if getattr(client, "is_offline", False) or st.session_state.get("_etrade_offline_mode"):
-                    st.error("SCAN UNAVAILABLE // E*TRADE is offline. Existing results remain visible.")
-                else:
-                    st.session_state["_pop_job"] = start_job(symbols, settings, vault_key=vault_key,
-                                                            previous=current, refresh=True)
-                    st.session_state.pop("pop_selected_result", None)
-                    st.session_state.pop("pop_result_page", None)
-                    st.session_state["_pop_last_run"] = now.timestamp()
-                    st.rerun()
-            if current:
-                summary = current.advance(client, max_reads=2, max_models=2000, seconds=1.2)
-                if before["state"] == "RUNNING" and summary["state"] != "RUNNING":
-                    st.rerun()
-                st.progress(summary["tickers_done"] / max(summary["requested"], 1),
-                            text=f"{summary['state']} // {summary['activity']}")
-                count = int(summary["qualified"])
-                pages = max(1, math.ceil(count / 100))
-                old_page = int(st.session_state.get("pop_result_page", 1))
-                if old_page > pages:
-                    st.session_state["pop_result_page"] = pages
-                page = st.number_input("MATCH PAGE (100 per page)", 1, pages, key="pop_result_page") if pages > 1 else 1
-                candidates = current.query(offset=(int(page)-1)*100) + current.query(qualified=False)
-                st.session_state["_pop_loaded"] = current.observations(list(dict.fromkeys(c.symbol for c in candidates)))
-                st.session_state["_pop_job_audit"] = current.audit()
-                st.session_state["_pop_load_warnings"] = []
-                batch = ScanResult(tuple(candidates), summary["evaluated"], summary["contracts"], (),
-                                   truncated=summary["state"] in ("RUNNING", "PAUSED"), symbol="UNIVERSE")
-                _show_results(client, state, [batch], summary.get("last_data"), vault_key, coverage=summary)
+            if before and before["state"] == "REPLACED":
                 return
+            starting = bool(st.session_state.pop("_pop_start_pending", False))
+            clock = datetime.now(_ET)
+            refresh_due = (settings["auto_refresh"] and _market_open(clock) and symbols
+                           and clock.timestamp() - float(st.session_state.get("_pop_last_run") or 0) >= int(settings["refresh_seconds"])
+                           and (not before or before["state"] not in ("RUNNING", "PAUSED")))
+            starting = bool(starting or refresh_due)
+            if starting and (getattr(client, "is_offline", False) or st.session_state.get("_etrade_offline_mode")):
+                st.error("SCAN UNAVAILABLE // E*TRADE is offline. Existing results remain visible.")
+                return
+            if not current and not starting:
+                return
+            fraction, text = (0.0, "STARTING SCAN // preparing quote requests…") if starting else _progress_status(before)
+            progress = st.progress(fraction, text=text)
+            if starting:
+                current = start_job(symbols, settings, vault_key=vault_key, previous=current, refresh=True)
+                st.session_state["_pop_job"] = current
+                for key in ("pop_selected_result", "_pop_selected_candidate", "pop_result_page", "_pop_result_snapshot"):
+                    st.session_state.pop(key, None)
+                st.session_state["_pop_last_run"] = datetime.now(_ET).timestamp()
+                before = current.summary()
+            skip_advance = st.session_state.pop("_pop_skip_advance", None) == current.generation
+            summary = before if skip_advance else current.advance(client, max_reads=2, max_models=2000, seconds=1.2)
+            latest = st.session_state.get("_pop_job")
+            if summary["state"] == "REPLACED" or not isinstance(latest, ScanJob) or latest.generation != current.generation:
+                return
+            fraction, text = _progress_status(summary)
+            progress.progress(fraction, text=text)
+            first_matches = summary["qualified"] and st.session_state.get("_pop_first_matches") != current.generation
+            completed = summary["state"] not in ("RUNNING", "PAUSED") and st.session_state.get("_pop_finished") != current.generation
+            if first_matches or completed or starting:
+                if first_matches:
+                    st.session_state["_pop_first_matches"] = current.generation
+                if completed:
+                    st.session_state["_pop_finished"] = current.generation
+                st.session_state["_pop_skip_advance"] = current.generation
+                st.rerun()
+
+        scan_progress_fragment()
+        current = st.session_state.get("_pop_job")
+        if isinstance(current, ScanJob) and current.valid():
+            summary = current.summary()
+            pages = max(1, math.ceil(int(summary["qualified"]) / 100))
+            if int(st.session_state.get("pop_result_page", 1)) > pages:
+                st.session_state["pop_result_page"] = pages
+            page = st.number_input("MATCH PAGE (100 per page)", 1, pages, key="pop_result_page") if pages > 1 else 1
+            snapshot = _capture_results(current, summary, int(page))
+            st.session_state["_pop_result_snapshot"] = snapshot
+            st.session_state["_pop_loaded"] = snapshot["loaded"]
+            st.session_state["_pop_job_audit"] = snapshot["audit"]
+            st.session_state["_pop_load_warnings"] = []
+            st.caption("Results updated " + snapshot["saved_at"].strftime("%H:%M:%S %Z") +
+                       " // UPDATE RESULTS loads new matches. First matches and scan completion appear automatically.")
+            batch = ScanResult(tuple(snapshot["candidates"]), summary["evaluated"], summary["contracts"], (),
+                               truncated=summary["state"] in ("RUNNING", "PAUSED"), symbol="UNIVERSE")
+            _show_results(client, state, [batch], summary.get("last_data"), vault_key, coverage=summary)
+        else:
             _show_results(client, state, st.session_state.get("_pop_batches") or [],
                           st.session_state.get("_pop_last_update"), vault_key)
-
-        results_fragment()

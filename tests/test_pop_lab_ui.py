@@ -6,6 +6,7 @@ import copy
 import hashlib
 import math
 import tempfile
+import threading
 import unittest
 from contextlib import nullcontext
 from dataclasses import replace
@@ -19,7 +20,7 @@ from streamlit.testing.v1 import AppTest
 from src import pop_lab_ui as ui
 from src import pop_lab_jobs
 from src.pop_lab_data import LoadedSymbol, SpotQuote
-from src.pop_lab_math import Leg, PayoffLeg, evaluate_payoff
+from src.pop_lab_math import Leg, PayoffLeg, analyze, evaluate_payoff
 from src.pop_lab_scan import Candidate, ScanResult
 
 
@@ -126,6 +127,171 @@ class PopLabUiTests(unittest.TestCase):
                 return job
             app.run(timeout=30)
         self.fail(f"UI job did not complete: {job.summary()}")
+
+    def test_scan_progress_is_emitted_before_job_start_and_blocked_work(self) -> None:
+        initial = ui._clean_state({"watchlists": {"Cash-Settled Indexes": ["XSP"]}, "selected": ["XSP"]})
+        def restored(vault):
+            return ui._clean_state(ui.st.session_state.get("_pop_state_"+ui._memory_key(vault), initial)), True
+        entered, release = threading.Event(), threading.Event()
+        events, errors = [], []
+        original_progress, original_start = ui.st.progress, ui.start_job
+        def progress(*args, **kwargs):
+            events.append(("progress", kwargs.get("text", "")))
+            return original_progress(*args, **kwargs)
+        def start(*args, **kwargs):
+            events.append(("start", ""))
+            return original_start(*args, **kwargs)
+        def blocked(job, client, **kwargs):
+            events.append(("advance", ""))
+            entered.set()
+            if not release.wait(8):
+                raise AssertionError("test did not release blocked scan work")
+            return job.summary()
+        with patch.object(ui, "_load", side_effect=restored), patch.object(ui, "_MEMORY", return_value=None), \
+             patch.object(ui.st, "progress", side_effect=progress), patch.object(ui, "start_job", side_effect=start), \
+             patch.object(ui.ScanJob, "advance", new=blocked):
+            app = AppTest.from_string("from src.pop_lab_ui import render_pop_lab\n"
+                                      "render_pop_lab(None,vault_key='progress-order')\n").run(timeout=20)
+            def click():
+                try:
+                    app.button(key="pop_run").click().run(timeout=20)
+                except BaseException as exc:
+                    errors.append(exc)
+            worker = threading.Thread(target=click)
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(6), events)
+                order = [event for event, _ in events]
+                self.assertLess(order.index("progress"), order.index("start"))
+                self.assertLess(order.index("start"), order.index("advance"))
+                self.assertIn("STARTING SCAN", events[0][1])
+                self.assertTrue(worker.is_alive())
+            finally:
+                release.set()
+                worker.join(timeout=20)
+            self.assertFalse(worker.is_alive())
+            self.assertFalse(errors, errors)
+            self.assertFalse(app.exception, [repr(x) for x in app.exception])
+            self.assertEqual(app.button(key="pop_pause").label, "PAUSE")
+            self.assertEqual(app.button(key="pop_update_results").label, "UPDATE RESULTS")
+            self.assertTrue(app.get("progress"))
+
+    def test_worker_ticks_do_not_replace_snapshot_or_query_and_render_results(self) -> None:
+        initial = ui._clean_state({"watchlists": {"Cash-Settled Indexes": ["XSP"]}, "selected": ["XSP"]})
+        def restored(vault):
+            return ui._clean_state(ui.st.session_state.get("_pop_state_"+ui._memory_key(vault), initial)), True
+        fixture = {"ticks":0}
+        def fragment(*, run_every=None):
+            fixture["interval"] = run_every
+            def capture(function):
+                fixture["worker"] = function
+                return function
+            return capture
+        def advance(job, client, **kwargs):
+            fixture["ticks"] += 1
+            summary = job.summary()
+            return {**summary, "activity":f"Checking page {fixture['ticks']}"}
+        globals()["_progress_worker_fixture"] = fixture
+        try:
+            with patch.object(ui, "_load", side_effect=restored), patch.object(ui, "_MEMORY", return_value=None), \
+                 patch.object(ui.st, "fragment", side_effect=fragment), patch.object(ui.ScanJob, "advance", new=advance), \
+                 patch.object(ui, "_capture_results", wraps=ui._capture_results) as capture, \
+                 patch.object(ui, "_show_results", wraps=ui._show_results) as show:
+                app = AppTest.from_string("import streamlit as st\n"
+                                          "from src.pop_lab_ui import render_pop_lab\n"
+                                          "from tests.test_pop_lab_ui import _progress_worker_fixture\n"
+                                          "if st.session_state.get('_test_worker_only'):\n"
+                                          "    _progress_worker_fixture['worker']()\n"
+                                          "else:\n"
+                                          "    render_pop_lab(None,vault_key='stable-table')\n").run(timeout=20)
+                app.button(key="pop_run").click().run(timeout=20)
+                self.assertFalse(app.exception, [repr(x) for x in app.exception])
+                self.assertEqual(fixture["interval"], timedelta(seconds=3))
+                snapshot = app.session_state["_pop_result_snapshot"]
+                saved = copy.deepcopy(snapshot)
+                captures, renders, ticks = capture.call_count, show.call_count, fixture["ticks"]
+                self.assertGreater(captures, 0)
+                app.session_state["_test_worker_only"] = True
+                for _ in range(3):
+                    app.run(timeout=20)
+                    self.assertFalse(app.exception, [repr(x) for x in app.exception])
+                    self.assertIs(app.session_state["_pop_result_snapshot"], snapshot)
+                    self.assertEqual(app.session_state["_pop_result_snapshot"], saved)
+                self.assertEqual(fixture["ticks"], ticks+3)
+                self.assertEqual(capture.call_count, captures)
+                self.assertEqual(show.call_count, renders)
+                self.assertFalse(app.dataframe)
+                self.assertTrue(app.get("progress"))
+                app.session_state["_test_worker_only"] = False
+                app.run(timeout=20)
+                self.assertEqual(capture.call_count, captures+1)
+                self.assertEqual(show.call_count, renders+1)
+                self.assertIsNot(app.session_state["_pop_result_snapshot"], snapshot)
+        finally:
+            del globals()["_progress_worker_fixture"]
+
+    def test_selected_exact_legs_survive_new_ranked_match_and_falling_off_page(self) -> None:
+        base, _ = _render_fixture()
+        def candidate(shift, quality):
+            legs = tuple(replace(leg, strike=leg.strike+shift) for leg in base.legs)
+            quotes = tuple(SimpleNamespace(**{**vars(q), "strike":leg.strike, "research_only":True,
+                                               "quote_type":"CLOSING"}) for q, leg in zip(base.quotes, legs))
+            analysis = analyze(legs,spot=base.spot,atm_iv=base.atm_iv,
+                               valuation_time=base.analysis.valuation_time,settlement_time=base.analysis.settlement_time)
+            return replace(base, legs=legs, quotes=quotes, analysis=analysis, research_only=True,
+                           reliability_score=quality)
+        first, selected, newer = candidate(0,20), candidate(1,10), candidate(2,100)
+        fixture = {"candidates":[first,selected]}
+        globals()["_ranked_matches_fixture"] = fixture
+        script = ("from src.pop_lab_ui import _show_results,_clean_state\n"
+                  "from src.pop_lab_scan import ScanResult\n"
+                  "from tests.test_pop_lab_ui import _ranked_matches_fixture\n"
+                  "rows=_ranked_matches_fixture['candidates']\n"
+                  "coverage=dict(state='RUNNING',requested=1,tickers_done=0,prepared=1,done=0,n=1,contracts=4,evaluated=len(rows),qualified=len(rows),attempted=len(rows),prefiltered=0,failed=0,tickers_failed=0)\n"
+                  "_show_results(None,_clean_state({'settings':{'min_pop':60,'min_rr':0}}),[ScanResult(tuple(rows),len(rows),4,(),symbol='XSP')],None,coverage=coverage)\n")
+        try:
+            app = AppTest.from_string(script).run(timeout=20)
+            self.assertFalse(app.exception, [repr(x) for x in app.exception])
+            identity = ui._result_key(selected)
+            app.selectbox(key="pop_selected_result").select(identity).run(timeout=20)
+            self.assertEqual(app.selectbox(key="pop_selected_result").value, identity)
+            fixture["candidates"] = [newer,first,selected]
+            app.run(timeout=20)
+            self.assertFalse(app.exception, [repr(x) for x in app.exception])
+            self.assertEqual(app.selectbox(key="pop_selected_result").value, identity)
+            self.assertEqual(ui._result_key(app.session_state["_pop_selected_candidate"]), identity)
+            fixture["candidates"] = [newer,first]
+            app.run(timeout=20)
+            self.assertFalse(app.exception, [repr(x) for x in app.exception])
+            self.assertEqual(app.selectbox(key="pop_selected_result").value, identity)
+            self.assertEqual([leg.strike for leg in app.session_state["_pop_selected_candidate"].legs],
+                             [leg.strike for leg in selected.legs])
+            details = next(x for x in app.expander if x.label == "DATA DETAILS / SCAN COVERAGE")
+            quote_table = next(x.value for x in details.get("dataframe") if "Contract timestamp" in x.value.columns)
+            self.assertEqual(quote_table["Strike"].tolist(), [leg.strike for leg in selected.legs])
+            same_contract = replace(selected, score=999, analysis=replace(selected.analysis, expected_value=1000))
+            self.assertEqual(ui._result_key(same_contract), identity)
+            different_root = replace(selected, quotes=tuple(SimpleNamespace(**{**vars(q), "root_symbol":"SPXW"}) for q in selected.quotes))
+            self.assertNotEqual(ui._result_key(different_root), identity)
+            different_quantity = replace(selected, legs=(replace(selected.legs[0], quantity=2), *selected.legs[1:]))
+            self.assertNotEqual(ui._result_key(different_quantity), identity)
+        finally:
+            del globals()["_ranked_matches_fixture"]
+
+    def test_progress_status_reports_actual_discovery_models_and_data_gaps(self) -> None:
+        summary = dict(state="RUNNING",requested=550,tickers_done=0,prepared=23,done=91,n=100,
+                       evaluated=12345,qualified=16,activity="Loading SPY 2027-01-15")
+        fraction, text = ui._progress_status(summary)
+        self.assertEqual(fraction, 0)
+        for actual in ("0/550 tickers complete", "23 checked", "91/100 dates complete", "12,345 modeled", "16 matches", summary["activity"]):
+            self.assertIn(actual, text)
+        self.assertNotIn("100%", text)
+        paused = {**summary,"state":"PAUSED","tickers_done":4}
+        self.assertEqual(ui._progress_status(paused)[0], 4/550)
+        self.assertIn("PAUSED",ui._progress_status(paused)[1])
+        done = {**summary,"state":"COMPLETE WITH DATA GAPS","tickers_done":550,"prepared":550}
+        self.assertEqual(ui._progress_status(done)[0], 1)
+        self.assertIn("COMPLETE WITH DATA GAPS",ui._progress_status(done)[1])
 
     def test_watchlist_text_and_defaults(self) -> None:
         state = ui._clean_state(None)
