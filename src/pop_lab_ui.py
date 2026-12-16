@@ -333,6 +333,26 @@ def _style() -> None:
       .st-key-pop_lab [data-testid="stFileUploaderDropzoneInstructions"] span{
         color:#d0d0d0!important;-webkit-text-fill-color:#d0d0d0!important
       }
+      /* Give native table controls their own row instead of covering the heading. */
+      .st-key-pop_lab [data-testid="stElementContainer"]:has(> [data-testid="stFullScreenFrame"] > [data-testid="stDataFrame"]){
+        padding-top:36px
+      }
+      .st-key-pop_lab [data-testid="stDataFrame"] [data-testid="stElementToolbar"]{
+        top:-36px!important;padding:0!important;opacity:1!important;visibility:visible!important
+      }
+      .st-key-pop_lab [data-testid="stDataFrame"] [data-testid="stElementToolbarButtonContainer"]{
+        background:#101010!important;border:1px solid #fb8b1e;box-shadow:none!important
+      }
+      .st-key-pop_lab [data-testid="stDataFrame"] [data-testid="stBaseButton-elementToolbar"],
+      .st-key-pop_lab [data-testid="stDataFrame"] [data-testid="stElementToolbarButtonIcon"]{
+        color:#fb8b1e!important;background:transparent!important
+      }
+      .st-key-pop_lab [data-testid="stDataFrame"] [data-testid="stBaseButton-elementToolbar"] svg{
+        color:#fb8b1e!important;fill:currentColor!important
+      }
+      .st-key-pop_lab [data-testid="stDataFrame"] [data-testid="stBaseButton-elementToolbar"]:hover{
+        background:#242424!important
+      }
       /* Keep selected tickers and their remove controls legible in every state. */
       .st-key-pop_lab [data-testid="stMultiSelect"] [data-tag]{
         background:#171717!important;color:#f7f7f7!important;
