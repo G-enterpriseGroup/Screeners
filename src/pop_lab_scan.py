@@ -20,6 +20,7 @@ from datetime import date, datetime
 from typing import Any, Callable, Sequence
 
 from src.pop_lab_math import Leg, analyze
+from src.vertical_options import validate_vertical
 
 
 # ==============================
@@ -50,6 +51,7 @@ class Candidate:
     reliability_score: float = 0.0
     reliability_notes: tuple[str, ...] = ()
     execution_score: float = 0.0
+    research_only: bool = False
 
     @property
     def effective_reward_risk(self) -> float | None:
@@ -92,7 +94,7 @@ def _quote_is_modelable(q: Any) -> bool:
         and bid is not None and ask is not None and 0 < bid <= ask
         and strike is not None and strike > 0
         and _finite(_value(q, "multiplier")) is not None
-        and _value(q, "quote_time") is not None
+        and (_value(q, "quote_time") is not None or _value(q, "research_only", False))
     )
 
 
@@ -245,6 +247,9 @@ def _reliability(quotes: tuple[Any, ...], atm_pair: tuple[float, float],
     if bounded:
         score -= 10
         notes.append("strike/combinations scope bounded")
+    if any(_value(q, "research_only", False) for q in quotes):
+        score = min(50.0, score - 30.0)
+        notes.append("closing snapshot; not live")
     return round(max(0.0, min(100.0, score)), 1), tuple(notes)
 
 
@@ -476,6 +481,9 @@ def scan_symbol(
                 continue
             try:
                 legs = tuple(q.to_leg(action) for q, action in zip(quotes, sides))
+                if name in {"Bull call debit spread", "Bear put debit spread"}:
+                    validate_vertical(call_put=legs[0].kind, buy_strike=legs[0].strike,
+                                      sell_strike=legs[1].strike, quantity=legs[0].quantity)
                 if name == "Defined-risk butterfly":
                     legs = (legs[0], replace(legs[1], quantity=2), legs[3])
                     quotes = (quotes[0], quotes[1], quotes[3])
@@ -506,17 +514,19 @@ def scan_symbol(
             )
             composite_score = _score(analysis, liquidity_score, reliability_score,
                                      execution_score, float(settings.get("max_risk", 500)), legs)
+            research_only = any(_value(q, "research_only", False) for q in quotes)
             provisional = Candidate(symbol, spot_value, name, expiry, legs, analysis,
                                     composite_score, (), atm_iv,
                                     expected_move, liquidity_score, quotes,
                                     _net_greeks(legs), earnings_date, is_index,
-                                    reliability_score, reliability_notes, execution_score)
+                                    reliability_score, reliability_notes, execution_score,
+                                    research_only)
             reasons = qualification(provisional, settings)
             results.append(Candidate(symbol, spot_value, name, expiry, legs, analysis,
                                      provisional.score, reasons, atm_iv, expected_move,
                                      liquidity_score, quotes, provisional.net_greeks,
                                      earnings_date, is_index, reliability_score,
-                                     reliability_notes, execution_score))
+                                     reliability_notes, execution_score, research_only))
     if truncated:
         diagnostics.append(f"Scan incomplete: bounded to {MAX_COMBINATIONS_PER_SYMBOL} attempted combinations per symbol, spread across {len(eligible_expiries)} expirations and strategies")
     for reason, count in sorted(skipped_models.items(), key=lambda item: -item[1])[:5]:

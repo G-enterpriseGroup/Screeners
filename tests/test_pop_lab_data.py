@@ -1,6 +1,6 @@
 """Synthetic broker responses test P.O.P Lab's read-only quote adapter."""
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import sys
 from types import SimpleNamespace
 import unittest
@@ -41,6 +41,46 @@ def quote(price=706.62, status="REALTIME", timestamp=None, security_type="INDX")
         "Product": {"symbol": "XSP", "securityType": security_type},
         "All": {"lastTrade": price, "nextEarningDate": "12/20/2026"},
     }]}}
+
+
+class ClosingQuoteClient:
+    """Broker-shaped recorded-close reads; no synthetic retrieval timestamps."""
+    closing_time = datetime(2026, 12, 14, 21, tzinfo=timezone.utc)
+    scan_time = closing_time + timedelta(hours=4)
+
+    def __init__(self, *, missing_metadata=False):
+        self.calls = []
+        self.missing_metadata = missing_metadata
+
+    def get_quote(self, symbol, force_refresh=False):
+        self.calls.append(("quote", symbol, force_refresh))
+        return quote(status="CLOSING", timestamp=self.closing_time)
+
+    def get_option_expirations(self, symbol, force_refresh=False):
+        self.calls.append(("expirations", symbol, force_refresh))
+        return {"OptionExpireDateResponse": {"ExpirationDate": [
+            {"year": EXPIRY.year, "month": EXPIRY.month, "day": EXPIRY.day}]}}
+
+    def get_option_chain(self, symbol, year, month, day, *, no_of_strikes, chain_type,
+                         force_refresh=False):
+        self.calls.append(("chain", symbol, year, month, day, no_of_strikes, chain_type, force_refresh))
+        pairs = []
+        for kind, strike, bid, ask in (
+                ("PUT", 660, .08, .10), ("PUT", 665, .35, .40),
+                ("PUT", 706, 2.4, 2.5), ("CALL", 706, 2.4, 2.5),
+                ("CALL", 733, .45, .49), ("CALL", 738, .17, .20)):
+            raw = broker_leg(kind, strikePrice=strike, bid=bid, ask=ask,
+                             timeStamp=int(self.closing_time.timestamp()), volume=300,
+                             openInterest=1000,
+                             osiKey=f"XSP{EXPIRY:%y%m%d}{kind[0]}{round(strike*1000):08d}")
+            if self.missing_metadata:
+                for key in ("timeStamp", "bidSize", "askSize"):
+                    raw.pop(key)
+                for key in ("gamma", "theta", "vega", "rho"):
+                    raw["OptionGreeks"].pop(key)
+                raw["OptionGreeks"]["currentValue"] = False
+            pairs.append({kind.title(): raw})
+        return chain(*pairs, status="CLOSING", timestamp=self.closing_time)
 
 
 class POpLabDataTests(unittest.TestCase):
@@ -134,6 +174,223 @@ class POpLabDataTests(unittest.TestCase):
         self.assertIsNone(empty.price)
         self.assertIn("missing underlying price", empty.issues)
         self.assertIn("unverified underlying quote status", empty.issues)
+
+    def test_closing_spot_requires_explicit_research_and_keeps_source_time(self):
+        now, closed = ClosingQuoteClient.scan_time, ClosingQuoteClient.closing_time
+        for status in ("CLOSING", "EH_CLOSED", "EH_BEFORE_OPEN"):
+            with self.subTest(status=status):
+                source = quote(status=status, timestamp=closed)
+                live = normalize_spot(source, "XSP", now=now)
+                self.assertIn("stale quote", live.issues)
+                self.assertIn("unverified underlying quote status", live.issues)
+                self.assertFalse(live.research_only)
+                research = normalize_spot(source, "XSP", now=now, allow_closing=True)
+                self.assertFalse(research.issues)
+                self.assertTrue(research.research_only)
+                self.assertEqual(research.quote_time, closed)
+                self.assertEqual(research.price, 706.62)
+                self.assertTrue(any("not live" in note for note in research.quality_notes))
+                self.assertIn("stale quote", research.quality_notes)
+        realtime = normalize_spot(quote(), "XSP", now=NOW, allow_closing=True)
+        self.assertFalse(realtime.research_only)
+        self.assertFalse(realtime.quality_notes)
+        unknown = normalize_spot(quote(status="UNKNOWN"), "XSP", now=NOW, allow_closing=True)
+        self.assertFalse(unknown.research_only)
+        self.assertIn("unverified underlying quote status", unknown.issues)
+
+    def test_closing_spot_never_accepts_missing_price_time_or_future_time(self):
+        now = ClosingQuoteClient.scan_time
+        missing_time = quote(status="CLOSING")
+        missing_time["QuoteResponse"]["QuoteData"][0].pop("dateTimeUTC")
+        self.assertIn("missing quote timestamp", normalize_spot(
+            missing_time, "XSP", now=now, allow_closing=True).issues)
+        missing_price = normalize_spot(quote(price=None, status="CLOSING"), "XSP",
+                                       now=now, allow_closing=True)
+        self.assertIsNone(missing_price.price)
+        self.assertIn("missing underlying price", missing_price.issues)
+        future = normalize_spot(quote(status="CLOSING", timestamp=now + timedelta(seconds=1)),
+                                "XSP", now=now, allow_closing=True)
+        self.assertIn("quote timestamp is in the future", future.issues)
+
+    def test_research_chain_preserves_absent_metadata_and_noncurrent_greeks(self):
+        client = ClosingQuoteClient(missing_metadata=True)
+        payload = client.get_option_chain("XSP", 2026, 12, 18, no_of_strikes=None,
+                                           chain_type="CALLPUT")
+        snapshot = normalize_chain(payload, "XSP", EXPIRY, now=client.scan_time,
+                                   spot_time=client.closing_time, research_only=True)
+        self.assertEqual(len(snapshot.options), 6)
+        for row in snapshot.options:
+            self.assertTrue(row.research_only)
+            self.assertFalse(row.issues)
+            self.assertIsNone(row.quote_time)
+            self.assertIsNone(row.bid_size)
+            self.assertIsNone(row.ask_size)
+            self.assertEqual(row.chain_time, client.closing_time)
+            self.assertEqual(row.iv, .224)
+            self.assertIsNone(row.gamma)
+            self.assertIsNone(row.theta)
+            self.assertIsNone(row.vega)
+            self.assertIsNone(row.rho)
+            self.assertIn("missing quote timestamp", row.quality_notes)
+            self.assertIn("missing quote sizes", row.quality_notes)
+            self.assertIn("missing Greeks", row.quality_notes)
+            self.assertIn("broker Greeks are not current", row.quality_notes)
+            leg = row.to_leg("BUY")
+            self.assertIsNone(leg.quote_time)
+            self.assertIsNone(leg.gamma)
+        strict = normalize_chain(payload, "XSP", EXPIRY, now=client.scan_time)
+        self.assertFalse(strict.options)
+        self.assertEqual(len(strict.rejected), 6)
+        self.assertFalse(any(row.research_only for row in strict.rejected))
+        self.assertIn("missing quote timestamp", strict.rejected[0].issues)
+        self.assertIn("missing Greeks", strict.rejected[0].issues)
+
+    def test_research_chain_exposes_missing_status_timestamp_and_time_skew(self):
+        now, closed = ClosingQuoteClient.scan_time, ClosingQuoteClient.closing_time
+        payload = chain({"Call": broker_leg(timeStamp=int(closed.timestamp()))},
+                        status="CLOSING", timestamp=closed)
+        payload["OptionChainResponse"].pop("quoteType")
+        payload["OptionChainResponse"].pop("timeStamp")
+        snapshot = normalize_chain(payload, "XSP", EXPIRY, now=now,
+                                   spot_time=closed-timedelta(hours=1), research_only=True)
+        self.assertEqual(len(snapshot.options), 1)
+        row = snapshot.options[0]
+        self.assertIsNone(row.quote_type)
+        self.assertIsNone(row.chain_time)
+        self.assertEqual(row.quote_time, closed)
+        self.assertIn("unverified quote status", row.quality_notes)
+        self.assertIn("option chain: missing quote timestamp", row.quality_notes)
+        self.assertIn("inconsistent underlying/contract timestamps", row.quality_notes)
+        payload["OptionChainResponse"]["timeStamp"] = int((closed-timedelta(hours=1)).timestamp())
+        skewed = normalize_chain(payload, "XSP", EXPIRY, now=now, research_only=True)
+        self.assertIn("inconsistent chain/contract timestamps", skewed.options[0].quality_notes)
+        empty_sizes = normalize_chain(chain({"Call": broker_leg(bidSize=0, askSize=0)},
+                                            status="CLOSING"), "XSP", EXPIRY,
+                                      now=now, research_only=True)
+        self.assertFalse(empty_sizes.options[0].issues)
+        self.assertEqual(empty_sizes.options[0].bid_size, 0)
+        self.assertEqual(empty_sizes.options[0].ask_size, 0)
+        self.assertIn("zero bid/ask size", empty_sizes.options[0].quality_notes)
+
+    def test_research_keeps_price_iv_identity_and_terms_failures_hard(self):
+        now, closed = ClosingQuoteClient.scan_time, ClosingQuoteClient.closing_time
+        cases = (
+            (dict(bid=2, ask=1), "crossed bid/ask market"),
+            (dict(bid=0), "zero bid"),
+            (dict(ask=None), "missing or invalid bid/ask"),
+            (dict(OptionGreeks={"delta": .2}), "missing implied volatility"),
+            (dict(OptionGreeks={"iv": float("nan")}), "missing implied volatility"),
+            (dict(volume=None), "missing liquidity data"),
+            (dict(optionRootSymbol="SPXW"), "option root does not match requested underlying"),
+            (dict(adjustedFlag=True), "adjusted or nonstandard contract"),
+            (dict(adjustedFlag=None), "adjustment status unverified"),
+            (dict(optionCategory="MINI"), "adjusted or nonstandard contract"),
+            (dict(optionMultiplier=10), "contract multiplier conflicts with verified series"),
+            (dict(optionStyle="American"), "exercise style conflicts with verified series"),
+            (dict(settlementType="PHYSICAL"), "settlement conflicts with verified series"),
+        )
+        for overrides, reason in cases:
+            with self.subTest(reason=reason):
+                raw = broker_leg(timeStamp=int(closed.timestamp()), **overrides)
+                result = normalize_chain(chain({"Call": raw}, status="CLOSING", timestamp=closed),
+                                         "XSP", EXPIRY, now=now, research_only=True)
+                self.assertFalse(result.options)
+                self.assertIn(reason, result.rejected[0].issues)
+        ambiguous = normalize_chain(chain({"Call": broker_leg(root="XND")}, status="CLOSING"),
+                                     "XND", EXPIRY, now=now, research_only=True)
+        self.assertIn("unverified settlement time", ambiguous.rejected[0].issues)
+        wrong_expiry = chain({"Call": broker_leg()}, status="CLOSING", timestamp=closed)
+        wrong_expiry["OptionChainResponse"]["SelectedED"]["day"] = 19
+        result = normalize_chain(wrong_expiry, "XSP", EXPIRY, now=now, research_only=True)
+        self.assertIn("wrong expiration returned", result.rejected[0].issues)
+
+    def test_research_rejects_any_future_chain_contract_or_underlying_timestamp(self):
+        now = ClosingQuoteClient.scan_time
+        future = now + timedelta(seconds=1)
+        for chain_time, contract_time, spot_time, reason in (
+                (future, NOW, NOW, "option chain: quote timestamp is in the future"),
+                (NOW, future, NOW, "quote timestamp is in the future"),
+                (NOW, NOW, future, "underlying quote timestamp is in the future")):
+            with self.subTest(reason=reason):
+                payload = chain({"Call": broker_leg(timeStamp=int(contract_time.timestamp()))},
+                                status="CLOSING", timestamp=chain_time)
+                result = normalize_chain(payload, "XSP", EXPIRY, now=now,
+                                         spot_time=spot_time, research_only=True)
+                self.assertFalse(result.options)
+                self.assertIn(reason, result.rejected[0].issues)
+
+    def test_research_does_not_accept_explicit_unrecognized_chain_status(self):
+        for status in ("INVALID", "UNKNOWN", "EH_OPEN"):
+            with self.subTest(status=status):
+                payload = chain({"Call": broker_leg()}, status=status)
+                result = normalize_chain(payload, "XSP", EXPIRY, now=ClosingQuoteClient.scan_time,
+                                         research_only=True)
+                self.assertFalse(result.options)
+                self.assertEqual(result.rejected[0].quote_type, status)
+                self.assertIn("unverified quote status", result.rejected[0].issues)
+        for status in ("REALTIME", "DELAYED", "CLOSING", "EH_CLOSED", "EH_BEFORE_OPEN", None):
+            with self.subTest(status=status):
+                payload = chain({"Call": broker_leg()}, status=status)
+                result = normalize_chain(payload, "XSP", EXPIRY, now=ClosingQuoteClient.scan_time,
+                                         research_only=True)
+                self.assertEqual(len(result.options), 1)
+                self.assertTrue(result.options[0].research_only)
+
+    def test_closing_data_reaches_real_scanner_without_retiming_or_live_reclassification(self):
+        from src.pop_lab_scan import qualification, rescore, scan_symbol
+
+        for missing_metadata in (False, True):
+            with self.subTest(missing_metadata=missing_metadata):
+                client = ClosingQuoteClient(missing_metadata=missing_metadata)
+                strict = load_symbol(client, "XSP", 1, 45, now=client.scan_time, force_refresh=True)
+                self.assertFalse(strict.quote_rows)
+                self.assertFalse(strict.research_only)
+                self.assertEqual([call[0] for call in client.calls], ["quote"])
+                client.calls.clear()
+                closing = load_symbol(client, "XSP", 1, 45, now=client.scan_time,
+                                      allow_closing=True, force_refresh=True)
+                self.assertEqual([call[0] for call in client.calls], ["quote", "expirations", "chain"])
+                self.assertTrue(all(call[-1] is True for call in client.calls))
+                self.assertTrue(closing.complete)
+                self.assertTrue(closing.research_only)
+                self.assertEqual(closing.spot_quote.quote_time, client.closing_time)
+                self.assertEqual(closing.data_updated, client.closing_time)
+                self.assertEqual(len(closing.quote_rows), 6)
+                self.assertTrue(all(row.research_only and not row.issues for row in closing.quote_rows))
+                self.assertTrue(all(row.quote_time == (None if missing_metadata else client.closing_time)
+                                    for row in closing.quote_rows))
+                settings = {"min_pop": 60, "min_rr": 0, "max_risk": 500,
+                            "min_dte": 1, "max_dte": 45, "min_oi": 100,
+                            "min_volume": 20, "max_spread": .25, "max_abs_delta": .5,
+                            "assignment_free": True, "cash_only": True,
+                            "strategy": "Iron condor", "pricing": "Natural", "is_index": True}
+                batch = scan_symbol("XSP", closing.spot, closing.quote_rows, client.scan_time, settings)
+                self.assertEqual(batch.contracts_analyzed, 6)
+                self.assertGreater(batch.evaluated, 0)
+                self.assertTrue(batch.candidates)
+                qualifying = [candidate for candidate in batch.candidates if not qualification(candidate, settings)]
+                self.assertTrue(qualifying)
+                self.assertTrue(all(candidate.research_only for candidate in qualifying))
+                self.assertTrue(all(rescore(candidate, settings).research_only for candidate in qualifying))
+                self.assertTrue(all(candidate.analysis.valuation_time == client.scan_time for candidate in qualifying))
+
+    def test_research_failure_keeps_closing_provenance_and_does_not_use_offline_cache(self):
+        class FailedExpirations(ClosingQuoteClient):
+            def get_option_expirations(self, symbol, force_refresh=False):
+                raise OSError("option expiration read unavailable")
+
+        client = FailedExpirations()
+        failed = load_symbol(client, "XSP", 1, 45, now=client.scan_time, allow_closing=True)
+        self.assertTrue(failed.research_only)
+        self.assertFalse(failed.complete)
+        self.assertEqual(failed.spot_quote.quote_status, "CLOSING")
+        self.assertEqual(failed.data_updated, client.closing_time)
+        self.assertFalse(failed.quote_rows)
+        self.assertTrue(any("option expiration read unavailable" in warning for warning in failed.warnings))
+        client.is_offline = True
+        offline = load_symbol(client, "XSP", 1, 45, now=client.scan_time, allow_closing=True)
+        self.assertFalse(offline.quote_rows)
+        self.assertIsNone(offline.spot_quote)
 
     def test_existing_broker_methods_and_all_returned_strikes_are_reused(self):
         class FakeClient:

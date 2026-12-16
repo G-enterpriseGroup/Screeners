@@ -7,10 +7,13 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta
 import math
 from types import SimpleNamespace
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
+from src import pop_lab_scan
 from src.pop_lab_data import OptionQuote
 from src.pop_lab_scan import _reliability, _score, qualification, rescore, scan_symbol
+from src.vertical_options import validate_vertical
 
 
 ET = ZoneInfo("America/New_York")
@@ -84,6 +87,62 @@ class PopLabScanTests(unittest.TestCase):
         scan = scan_symbol("XSP", 706.62, rows, VALUATION, dict(BASE_SETTINGS))
         self.assertFalse(scan.candidates)
         self.assertTrue(any("skipped" in reason for reason in scan.diagnostics))
+
+    def test_closing_snapshot_marker_and_quality_survive_scanning_and_rescore(self):
+        live_rows = [quote("PUT", 706, 2.4, 2.5), quote("CALL", 706, 2.4, 2.5)]
+        settings = {**BASE_SETTINGS, "min_pop": 1, "strategy": "Long straddle"}
+        live = scan_symbol("XSP", 706, live_rows, VALUATION, settings).candidates[0]
+        closing_rows = [replace(row, research_only=True, quote_type="CLOSING")
+                        for row in live_rows]
+        closing = scan_symbol("XSP", 706, closing_rows, VALUATION, settings).candidates[0]
+        self.assertFalse(live.research_only)
+        self.assertTrue(closing.research_only)
+        self.assertEqual(closing.analysis, live.analysis)
+        self.assertLess(closing.reliability_score, live.reliability_score)
+        self.assertLessEqual(closing.reliability_score, 50)
+        self.assertIn("closing snapshot; not live", closing.reliability_notes)
+        rescored = rescore(closing, {**settings, "max_risk": 900})
+        self.assertTrue(rescored.research_only)
+        self.assertEqual(rescored.analysis, closing.analysis)
+        self.assertEqual(rescored.reliability_notes, closing.reliability_notes)
+        mixed = scan_symbol("XSP", 706, [live_rows[0], closing_rows[1]],
+                            VALUATION, settings).candidates[0]
+        self.assertTrue(mixed.research_only)
+
+    def test_missing_contract_time_is_modelable_only_for_disclosed_research(self):
+        rows = [replace(quote("PUT", 706, 2.4, 2.5), quote_time=None),
+                replace(quote("CALL", 706, 2.4, 2.5), quote_time=None)]
+        settings = {**BASE_SETTINGS, "min_pop": 1, "strategy": "Long straddle"}
+        live = scan_symbol("XSP", 706, rows, VALUATION, settings)
+        self.assertEqual(live.contracts_analyzed, 0)
+        self.assertFalse(live.candidates)
+        snapshot = scan_symbol("XSP", 706,
+                               [replace(row, research_only=True) for row in rows],
+                               VALUATION, settings)
+        self.assertEqual(snapshot.contracts_analyzed, 2)
+        self.assertEqual(len(snapshot.candidates), 1)
+        candidate = snapshot.candidates[0]
+        self.assertTrue(candidate.research_only)
+        self.assertTrue(all(leg.quote_time is None for leg in candidate.legs))
+        self.assertIn("missing quote timestamp", candidate.reliability_notes)
+
+    def test_debit_pairs_use_vertical_options_structure_validation(self):
+        rows = [quote("CALL", 95, 6.5, 6.6), quote("CALL", 100, 3.1, 3.2),
+                quote("CALL", 105, 1.1, 1.2), quote("PUT", 95, 1.1, 1.2),
+                quote("PUT", 100, 3.1, 3.2), quote("PUT", 105, 6.5, 6.6)]
+        with patch.object(pop_lab_scan, "validate_vertical", wraps=validate_vertical) as validator:
+            result = scan_symbol("XSP", 100, rows, VALUATION, dict(BASE_SETTINGS))
+        debit_pairs = [candidate for candidate in result.candidates
+                       if candidate.strategy in {"Bull call debit spread", "Bear put debit spread"}]
+        self.assertEqual(len(debit_pairs), 6)
+        self.assertTrue(any("credit spread" in candidate.strategy for candidate in result.candidates))
+        self.assertEqual(validator.call_count, len(debit_pairs))
+        self.assertEqual({call.kwargs["call_put"] for call in validator.call_args_list}, {"CALL", "PUT"})
+        for call in validator.call_args_list:
+            args = call.kwargs
+            self.assertEqual(args["quantity"], 1)
+            self.assertTrue(args["buy_strike"] < args["sell_strike"] if args["call_put"] == "CALL"
+                            else args["buy_strike"] > args["sell_strike"])
 
     def test_american_short_is_excluded_even_if_user_relaxes_assignment_filter(self):
         rows = [quote("CALL", 700, 7, 7.1, symbol="SPY", root="SPY",

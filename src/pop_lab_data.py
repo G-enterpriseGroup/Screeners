@@ -23,6 +23,7 @@ from zoneinfo import ZoneInfo
 ET = ZoneInfo("America/New_York")
 INDEX_ROOTS = frozenset({"XSP", "SPX", "SPXW", "RUT", "RUTW", "XND", "NDX", "NDXP", "MRUT"})
 RELATED_ROOTS = {"SPX": {"SPX", "SPXW"}, "RUT": {"RUT", "RUTW"}, "NDX": {"NDX", "NDXP"}}
+CLOSING_STATUSES = frozenset({"CLOSING", "EH_CLOSED", "EH_BEFORE_OPEN"})
 
 
 @dataclass(frozen=True)
@@ -53,6 +54,8 @@ class OptionQuote:
     osi_key: str | None
     issues: tuple[str, ...] = ()
     quote_type: str | None = None
+    research_only: bool = False
+    quality_notes: tuple[str, ...] = ()
 
     @property
     def midpoint(self) -> float | None:
@@ -87,6 +90,8 @@ class SpotQuote:
     security_type: str | None
     earnings_date: date | None
     issues: tuple[str, ...] = ()
+    research_only: bool = False
+    quality_notes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -111,6 +116,7 @@ class LoadedSymbol:
     spot_quote: SpotQuote | None
     snapshots: tuple[ChainSnapshot, ...]
     complete: bool = False
+    research_only: bool = False
 
 
 # ==============================
@@ -212,7 +218,8 @@ def _now(value: datetime | None) -> datetime:
     return result.astimezone(timezone.utc)
 
 
-def normalize_spot(payload: dict[str, Any], symbol: str, *, now: datetime | None = None) -> SpotQuote:
+def normalize_spot(payload: dict[str, Any], symbol: str, *, now: datetime | None = None,
+                   allow_closing: bool = False) -> SpotQuote:
     now = _now(now)
     record = _record(payload)
     detail = record.get("All") or record.get("all") or {}
@@ -228,13 +235,19 @@ def normalize_spot(payload: dict[str, Any], symbol: str, *, now: datetime | None
     timestamp = _epoch(record.get("dateTimeUTC"))
     status = str(record.get("quoteStatus") or "").upper() or None
     issues = []
+    research_only = bool(allow_closing and status in CLOSING_STATUSES)
+    quality_notes = [f"{status} underlying snapshot; not live"] if research_only else []
     if price is None or price <= 0:
         issues.append("missing underlying price")
         price = None
     freshness = _freshness(timestamp, now, status)
-    if freshness:
+    if research_only and timestamp is not None and timestamp > now:
+        issues.append("quote timestamp is in the future")
+    elif freshness == "stale quote" and research_only:
+        quality_notes.append(freshness)
+    elif freshness:
         issues.append(freshness)
-    if status not in {"REALTIME", "DELAYED"}:
+    if status not in {"REALTIME", "DELAYED"} and not research_only:
         issues.append("unverified underlying quote status")
     earnings_text = str(detail.get("nextEarningDate") or "")
     try:
@@ -242,11 +255,13 @@ def normalize_spot(payload: dict[str, Any], symbol: str, *, now: datetime | None
     except ValueError:
         earnings = None
     return SpotQuote(str(symbol).upper(), price, basis, timestamp, status,
-                     str(product.get("securityType") or "").upper() or None, earnings, tuple(issues))
+                     str(product.get("securityType") or "").upper() or None, earnings, tuple(issues),
+                     research_only, tuple(quality_notes))
 
 
 def normalize_chain(payload: dict[str, Any], symbol: str, expiry: date, *, now: datetime | None = None,
-                    security_type: str | None = None, spot_time: datetime | None = None) -> ChainSnapshot:
+                    security_type: str | None = None, spot_time: datetime | None = None,
+                    research_only: bool = False) -> ChainSnapshot:
     now = _now(now)
     response = payload.get("OptionChainResponse", payload)
     response = response if isinstance(response, dict) else {}
@@ -258,6 +273,8 @@ def normalize_chain(payload: dict[str, Any], symbol: str, expiry: date, *, now: 
     if quote_type == "DELAYED":
         warnings.append("E*TRADE delayed option quotes")
     chain_freshness = _freshness(chain_time, now, quote_type)
+    if research_only and chain_time is not None and chain_time > now:
+        chain_freshness = "quote timestamp is in the future"
     if chain_freshness:
         warnings.append(f"option chain: {chain_freshness}")
     selected = response.get("SelectedED") or response.get("selected")
@@ -289,6 +306,9 @@ def normalize_chain(payload: dict[str, Any], symbol: str, expiry: date, *, now: 
             quote_time = _epoch(raw.get("timeStamp"))
             style, settlement, multiplier, settlement_time = series_terms(root, expiry, security_type)
             issues = []
+            quality_notes = ([f"Option snapshot status {quote_type or 'MISSING'}; not live"]
+                             if research_only else [])
+            metadata_issues = quality_notes if research_only else issues
             adjusted = (raw.get("adjustedFlag"), raw.get("optionsAdjustedFlag"))
             if (any(str(value).strip().lower() in {"true", "1"} for value in adjusted if value is not None)
                     or str(raw.get("optionCategory") or "").upper() != "STANDARD"):
@@ -312,28 +332,35 @@ def normalize_chain(payload: dict[str, Any], symbol: str, expiry: date, *, now: 
             elif bid == 0:
                 issues.append("zero bid")
             if _count(raw.get("bidSize")) is None or _count(raw.get("askSize")) is None:
-                issues.append("missing quote sizes")
+                metadata_issues.append("missing quote sizes")
             elif _count(raw.get("bidSize")) == 0 or _count(raw.get("askSize")) == 0:
-                issues.append("zero bid/ask size")
+                metadata_issues.append("zero bid/ask size")
             if values["iv"] is None or values["iv"] <= 0:
                 issues.append("missing implied volatility")
             if any(values[key] is None for key in ("delta", "gamma", "theta", "vega", "rho")):
-                issues.append("missing Greeks")
+                metadata_issues.append("missing Greeks")
             if greek.get("currentValue") is False:
-                issues.append("broker Greeks are not current")
+                metadata_issues.append("broker Greeks are not current")
             if _count(raw.get("volume")) is None or _count(raw.get("openInterest")) is None:
                 issues.append("missing liquidity data")
             if chain_freshness:
-                issues.append(f"option chain: {chain_freshness}")
+                target = issues if chain_freshness == "quote timestamp is in the future" else metadata_issues
+                target.append(f"option chain: {chain_freshness}")
             if quote_type not in {"REALTIME", "DELAYED"}:
-                issues.append("unverified quote status")
+                status_issues = (metadata_issues if research_only and
+                                 (quote_type is None or quote_type in CLOSING_STATUSES) else issues)
+                status_issues.append("unverified quote status")
             freshness = _freshness(quote_time, now, quote_type)
-            if freshness:
-                issues.append(freshness)
+            if research_only and quote_time is not None and quote_time > now:
+                issues.append("quote timestamp is in the future")
+            elif freshness:
+                metadata_issues.append(freshness)
+            if research_only and spot_time is not None and spot_time > now:
+                issues.append("underlying quote timestamp is in the future")
             if quote_time and chain_time and abs((quote_time - chain_time).total_seconds()) > 600:
-                issues.append("inconsistent chain/contract timestamps")
+                metadata_issues.append("inconsistent chain/contract timestamps")
             if quote_time and spot_time and abs((quote_time - spot_time).total_seconds()) > 600:
-                issues.append("inconsistent underlying/contract timestamps")
+                metadata_issues.append("inconsistent underlying/contract timestamps")
             if "option chain expiration differs from request" in warnings:
                 issues.append("wrong expiration returned")
             if not style or not settlement or multiplier is None:
@@ -350,6 +377,7 @@ def normalize_chain(payload: dict[str, Any], symbol: str, expiry: date, *, now: 
                 open_interest=_count(raw.get("openInterest")), multiplier=multiplier,
                 exercise_style=style, settlement=settlement, settlement_time=settlement_time,
                 osi_key=str(raw.get("osiKey") or "") or None, issues=tuple(issues), quote_type=quote_type,
+                research_only=bool(research_only), quality_notes=tuple(quality_notes),
             )
             (rejected if issues else options).append(row)
     if not options and not rejected:
@@ -484,26 +512,33 @@ def verify_contract(client: Any, row: OptionQuote, *, now: datetime | None = Non
 
 def load_symbol(client: Any, symbol: str, min_dte: int, max_dte: int, *, now: datetime | None = None,
                 force_refresh: bool = False, progress: Callable[[int, int], None] | None = None,
-                max_expirations: int | None = None) -> LoadedSymbol:
+                max_expirations: int | None = None, allow_closing: bool = False) -> LoadedSymbol:
     """Fetch one symbol via existing live/cached client; never place broker orders."""
     now = _now(now)
     symbol = str(symbol or "").strip().upper()
     if not symbol or client is None or getattr(client, "is_offline", False):
         return LoadedSymbol(symbol, None, (), (), ("Connect E*TRADE to scan options",), None, None, ())
     warnings: list[str] = []
+    spot = None
     try:
         quote_payload = _market_read(client.get_quote, symbol, force_refresh=force_refresh)
         if _cached_source_invalid(client):
             return LoadedSymbol(symbol, None, (), (), ("INCOMPLETE SCAN: underlying quote was a cached/offline fallback",), None, None, ())
-        spot = normalize_spot(quote_payload, symbol, now=now)
+        spot = normalize_spot(quote_payload, symbol, now=now, allow_closing=allow_closing)
         warnings.extend(f"underlying: {issue}" for issue in spot.issues)
+        warnings.extend(f"underlying: {note}" for note in spot.quality_notes)
         if spot.issues:
-            return LoadedSymbol(symbol, spot.price, (), (), tuple(warnings), spot.quote_time, spot, ())
+            return LoadedSymbol(symbol, spot.price, (), (), tuple(warnings), spot.quote_time, spot, (),
+                                research_only=spot.research_only)
         expirations = _market_read(client.get_option_expirations, symbol, force_refresh=force_refresh)
         if _cached_source_invalid(client):
-            return LoadedSymbol(symbol, spot.price, (), (), ("INCOMPLETE SCAN: expirations were a cached/offline fallback",), spot.quote_time, spot, ())
+            return LoadedSymbol(symbol, spot.price, (), (), ("INCOMPLETE SCAN: expirations were a cached/offline fallback",), spot.quote_time, spot, (),
+                                research_only=spot.research_only)
         all_dates = _expiration_dates(expirations)
     except Exception as exc:
+        if spot is not None and spot.research_only:
+            return LoadedSymbol(symbol, spot.price, (), (), (*warnings, f"E*TRADE market data unavailable: {exc}"),
+                                spot.quote_time, spot, (), research_only=True)
         return LoadedSymbol(symbol, None, (), (), (f"E*TRADE market data unavailable: {exc}",), None, None, ())
     today = now.astimezone(ET).date()
     eligible = tuple(day for day in all_dates if min_dte <= (day - today).days <= max_dte)
@@ -526,7 +561,8 @@ def load_symbol(client: Any, symbol: str, min_dte: int, max_dte: int, *, now: da
                                    no_of_strikes=None, chain_type="CALLPUT", force_refresh=force_refresh)
             fallback = _cached_source_invalid(client)
             snapshot = normalize_chain(payload, symbol, expiry, now=now,
-                                       security_type=spot.security_type, spot_time=spot.quote_time)
+                                       security_type=spot.security_type, spot_time=spot.quote_time,
+                                       research_only=spot.research_only)
             if fallback:
                 saw_fallback = True
                 snapshot = replace(snapshot, options=(), rejected=tuple(
@@ -546,6 +582,8 @@ def load_symbol(client: Any, symbol: str, min_dte: int, max_dte: int, *, now: da
     if spot.issues:
         rows = tuple(replace(row, issues=tuple(dict.fromkeys((*row.issues, "underlying quote failed validation")))) for row in rows)
     times = [stamp for stamp in (spot.quote_time, *(row.quote_time for row in rows)) if stamp]
+    if spot.research_only:
+        times.extend(snapshot.chain_time for snapshot in snapshots if snapshot.chain_time)
     updated = min(times) if times else None
     complete = bool(selected) and not truncated and not saw_fallback and len(snapshots) == len(eligible) and all(
         snapshot.options or snapshot.rejected for snapshot in snapshots)
@@ -553,4 +591,5 @@ def load_symbol(client: Any, symbol: str, min_dte: int, max_dte: int, *, now: da
         warnings.append("INCOMPLETE SCAN: E*TRADE used a cached/offline chain fallback")
     elif not complete and eligible and not truncated:
         warnings.append(f"INCOMPLETE SCAN: {len(snapshots)} of {len(eligible)} eligible expirations returned contracts")
-    return LoadedSymbol(symbol, spot.price, rows, eligible, tuple(warnings), updated, spot, tuple(snapshots), complete)
+    return LoadedSymbol(symbol, spot.price, rows, eligible, tuple(warnings), updated, spot, tuple(snapshots), complete,
+                        research_only=spot.research_only)
