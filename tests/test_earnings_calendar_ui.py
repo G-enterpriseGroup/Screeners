@@ -911,7 +911,7 @@ class EarningsCalendarUiTests(TestCase):
         self.assertIn("entry window expired", receipt[1]["Status"])
 
 
-_EXACT_NOW = time.time()
+_EXACT_NOW = int(time.time())
 
 
 def _exact_chain(expiry):
