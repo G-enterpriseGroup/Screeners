@@ -9,6 +9,7 @@ import math
 from pathlib import Path
 import sqlite3
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -75,6 +76,36 @@ class RecordedClosingClient:
         return payload
 
 
+class BatchClosingClient(RecordedClosingClient):
+    def __init__(self, *, batch_error=False, missing=(), dense=False, **kwargs):
+        super().__init__(**kwargs)
+        self.batch_error, self.missing, self.dense = batch_error, set(missing), dense
+
+    def get_quote(self, symbol, force_refresh=False):
+        if "," not in symbol:
+            return super().get_quote(symbol, force_refresh)
+        requested = symbol.split(",")
+        self.calls.append(("batch", tuple(requested), force_refresh))
+        if self.batch_error:
+            raise OSError("batch endpoint unavailable")
+        records = []
+        for name in reversed(requested):
+            if name in self.missing:
+                continue
+            payload = quote(status="CLOSING", timestamp=CLOSED,
+                            security_type="INDX" if name in {"XSP", "MRUT"} else "EQ")
+            record = payload["QuoteResponse"]["QuoteData"][0]
+            record["Product"]["symbol"] = name
+            records.append(record)
+        return {"QuoteResponse": {"QuoteData": records}}
+
+    def get_option_chain(self, symbol, year, month, day, *, no_of_strikes, chain_type, force_refresh=False):
+        if self.dense:
+            self.dense_symbol = symbol
+        return super().get_option_chain(symbol, year, month, day, no_of_strikes=no_of_strikes,
+                                        chain_type=chain_type, force_refresh=force_refresh)
+
+
 def identity(candidate):
     return (candidate.symbol, candidate.strategy, candidate.expiry,
             tuple((leg.action, leg.kind, leg.strike, leg.quantity)
@@ -96,7 +127,7 @@ class PopLabJobTests(unittest.TestCase):
         for _ in range(bound):
             status = job.advance(client, max_reads=max_reads, max_models=max_models,
                                  seconds=2, now=NOW)
-            if status["state"].startswith("COMPLETE"):
+            if status["state"].startswith(("COMPLETE", "QUICK COMPLETE")):
                 return status
         self.fail(f"job failed to complete: {job.summary()}")
 
@@ -482,6 +513,242 @@ class PopLabJobTests(unittest.TestCase):
             tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         self.assertTrue({"results", "symbols", "units", "meta"}.issubset(tables))
         self.assertTrue(Path(job.path).is_file())
+
+    def test_quick_all_550_symbols_use_one_date_and_batched_guarded_quotes(self):
+        client = BatchClosingClient()
+        symbols = [f"T{index:03}" for index in range(550)]
+        settings = {**SETTINGS, "scan_depth": "Quick"}
+        job = start_job(symbols, settings)
+        ticks = 0
+        while True:
+            before = len(client.calls)
+            done = job.advance(client, max_reads=3, max_models=256, seconds=1.2, now=NOW)
+            self.assertLessEqual(len(client.calls)-before, 3)
+            ticks += 1
+            if done["state"] != "RUNNING":
+                break
+            self.assertLess(ticks, 1000)
+        self.assertEqual(done["state"], "QUICK COMPLETE // LIMITED COVERAGE")
+        self.assertEqual((done["depth"], done["quick_checked"], done["tickers_done"]), ("Quick", 550, 550))
+        self.assertEqual((done["n"], done["done"], done["limited"], done["deferred"]), (1100, 550, 0, 550))
+        self.assertEqual((done["attempted"], done["qualified"]), (550, 550))
+        self.assertEqual(Counter(call[0] for call in client.calls), {"batch": 22, "expirations": 550, "chain": 550})
+        self.assertLessEqual(ticks, 375)
+        self.assertTrue(all(len(call[1]) == 25 for call in client.calls if call[0] == "batch"))
+        self.assertTrue(all(call[-1] is False for call in client.calls if call[0] == "expirations"))
+        self.assertTrue(all(call[-1] is True and call[2] == EXPIRIES[0]
+                            for call in client.calls if call[0] == "chain"))
+        self.assertNotIn("scan_depth", job.settings())
+        self.assertEqual({row["status"] for row in job.audit(limit=500)}, {"COMPLETE", "DEFERRED"})
+
+    def test_quick_limits_continue_to_identical_deep_analysis_without_reloading_sources(self):
+        settings = {**SETTINGS, "strategy": "Bull call debit spread", "assignment_free": False,
+                    "scan_depth": "Quick"}
+        client = BatchClosingClient(dense=True)
+        quick = start_job(["XSP", "MRUT"], settings)
+        first = self.complete(quick, client, max_reads=3, max_models=13)
+        self.assertEqual((first["limited"], first["deferred"], first["attempted"]), (2, 2, 256))
+        self.assertEqual(first["done"], 0)
+        quick_rows = {identity(c): c.analysis for c in quick.query()}
+        before = list(client.calls)
+        deep = start_job(["XSP", "MRUT"], {**settings, "scan_depth": "Deep"}, previous=quick)
+        self.assertFalse(quick.valid())
+        self.assertEqual(deep.summary()["attempted"], 256)
+        self.assertEqual(deep.summary()["qualified"], first["qualified"])
+        self.assertEqual(deep.summary()["limited"] + deep.summary()["deferred"], 0)
+        done = self.complete(deep, client, max_reads=3, max_models=256)
+        extra_calls = client.calls[len(before):]
+        self.assertCountEqual([(call[0], call[1], call[2]) for call in extra_calls],
+                         [("chain", "MRUT", EXPIRIES[1]), ("chain", "XSP", EXPIRIES[1])])
+        fresh_client = BatchClosingClient(dense=True)
+        fresh = start_job(["XSP", "MRUT"], {**settings, "scan_depth": "Deep"})
+        reference = self.complete(fresh, fresh_client, max_reads=3, max_models=256)
+        def all_rows(job):
+            return {identity(c): c.analysis for offset in range(0, job.result_count(), 100)
+                    for c in job.query(offset=offset)}
+        completed_rows = all_rows(deep)
+        self.assertEqual(completed_rows, all_rows(fresh))
+        self.assertEqual(done["attempted"], reference["attempted"])
+        self.assertTrue(all(completed_rows[key] == analysis for key, analysis in quick_rows.items()))
+        self.assertTrue(all(c.research_only for c in deep.query()))
+
+    def test_quick_batch_failure_falls_back_once_and_partial_failures_stay_local(self):
+        settings = {**SETTINGS, "scan_depth": "Quick"}
+        failed_client = BatchClosingClient(batch_error=True)
+        failed = start_job(["XSP", "MRUT", "AAPL"], settings)
+        done = self.complete(failed, failed_client, max_reads=3)
+        self.assertEqual(done["quick_checked"], 3)
+        self.assertEqual(sum(call[0] == "batch" for call in failed_client.calls), 1)
+        self.assertEqual(sum(call[0] == "quote" for call in failed_client.calls), 3)
+        self.assertTrue(any("batch unavailable" in note["reason"].lower() for note in done["coverage_notes"]))
+        client = BatchClosingClient(missing={"AAPL"})
+        partial = start_job(["XSP", "AAPL", "MRUT"], settings)
+        gap = self.complete(partial, client, max_reads=3)
+        self.assertEqual(gap["state"], "QUICK COMPLETE // LIMITED COVERAGE WITH DATA GAPS")
+        self.assertEqual((gap["quick_checked"], gap["tickers_failed"]), (3, 1))
+        self.assertFalse(any(call[0] == "chain" and call[1] == "AAPL" for call in client.calls))
+        self.assertFalse(any(call[0] == "quote" for call in client.calls))
+        self.assertTrue(any("missing from batch response" in row["reason"] for row in partial.audit()))
+
+    def test_deep_to_quick_replays_only_earliest_cached_dates_without_reads(self):
+        settings = {**SETTINGS, "strategy": "Bull call debit spread", "assignment_free": False}
+        client = BatchClosingClient(dense=True)
+        deep = start_job(["XSP"], settings)
+        self.complete(deep, client, max_reads=3, max_models=256)
+        calls = list(client.calls)
+        quick = start_job(["XSP"], {**settings, "scan_depth": "Quick"}, previous=deep)
+        done = self.complete(quick, client, max_reads=3, max_models=256)
+        self.assertEqual(client.calls, calls)
+        self.assertEqual((done["quick_checked"], done["attempted"], done["limited"], done["deferred"]),
+                         (1, 128, 1, 1))
+        self.assertEqual({candidate.expiry for candidate in quick.query()}, {EXPIRIES[0]})
+        self.assertEqual(quick.summary()["depth"], "Quick")
+
+    def test_quick_pause_replay_refresh_and_depth_signatures_keep_policy_out_of_cursor(self):
+        settings = {**SETTINGS, "scan_depth": "Quick", "strategy": "Bull call debit spread", "assignment_free": False}
+        client = BatchClosingClient(dense=True)
+        quick = start_job(["XSP", "MRUT"], settings)
+        quick.advance(client, max_reads=3, max_models=1, now=NOW)
+        quick.set_paused(True)
+        calls = list(client.calls)
+        before = quick.summary()
+        self.assertEqual(quick.advance(client, now=NOW)["state"], "PAUSED")
+        self.assertEqual(client.calls, calls)
+        quick.set_paused(False)
+        self.complete(quick, client, max_reads=3)
+        replay = start_job(["XSP", "MRUT"], {**settings, "min_pop": 99}, previous=quick)
+        calls = list(client.calls)
+        self.complete(replay, client, max_reads=3)
+        self.assertEqual(client.calls, calls)
+        refreshed = start_job(["XSP", "MRUT"], settings, previous=replay, refresh=True)
+        self.assertEqual(refreshed.summary()["quick_checked"], 0)
+        self.assertEqual(refreshed.summary()["deferred"], 0)
+        self.assertEqual(before["depth"], "Quick")
+        self.assertNotEqual(job_signature(["XSP"], settings), job_signature(["XSP"], {**settings, "scan_depth": "Deep"}))
+        self.assertEqual(job_signature(["XSP"], SETTINGS), job_signature(["XSP"], {**SETTINGS, "scan_depth": "Deep"}))
+
+    def test_quick_expired_prefetch_is_refreshed_and_invalid_future_spot_stays_a_gap(self):
+        class LiveBatch(BatchClosingClient):
+            clock = NOW
+
+            def get_quote(self, symbol, force_refresh=False):
+                payload = super().get_quote(symbol, force_refresh)
+                for record in payload["QuoteResponse"]["QuoteData"]:
+                    record["quoteStatus"] = "REALTIME"
+                    record["dateTimeUTC"] = int(self.clock.timestamp())
+                return payload
+
+            def get_option_chain(self, symbol, year, month, day, *, no_of_strikes, chain_type, force_refresh=False):
+                payload = super().get_option_chain(symbol, year, month, day, no_of_strikes=no_of_strikes,
+                                                   chain_type=chain_type, force_refresh=force_refresh)
+                payload["OptionChainResponse"]["quoteType"] = "REALTIME"
+                payload["OptionChainResponse"]["timeStamp"] = int(self.clock.timestamp())
+                for pair in payload["OptionChainResponse"]["OptionPair"]:
+                    for leg in pair.values():
+                        leg["timeStamp"] = int(self.clock.timestamp())
+                return payload
+
+        settings = {**SETTINGS, "scan_depth": "Quick", "allow_closing": False}
+        client = LiveBatch()
+        job = start_job(["XSP", "MRUT"], settings)
+        job.advance(client, max_reads=3, max_models=1, now=NOW)
+        client.clock = NOW + timedelta(minutes=6)
+        for _ in range(5):
+            before = len(client.calls)
+            done = job.advance(client, max_reads=3, max_models=128, now=client.clock)
+            self.assertLessEqual(len(client.calls)-before, 3)
+            if done["state"].startswith("QUICK COMPLETE"):
+                break
+        self.assertEqual(done["quick_checked"], 2)
+        self.assertTrue(any(call[0] == "quote" and call[1] == "MRUT" for call in client.calls))
+        self.assertFalse(any(row.research_only for row in job.query()))
+        observations = job.observations(["MRUT"])
+        self.assertEqual(observations["MRUT"].spot_quote.quote_time, client.clock)
+
+        class FutureBatch(BatchClosingClient):
+            def get_quote(self, symbol, force_refresh=False):
+                payload = super().get_quote(symbol, force_refresh)
+                for record in payload["QuoteResponse"]["QuoteData"]:
+                    if record["Product"]["symbol"] == "MRUT":
+                        record["dateTimeUTC"] = int((NOW + timedelta(seconds=1)).timestamp())
+                return payload
+
+        future = FutureBatch()
+        rejected = start_job(["XSP", "MRUT"], {**SETTINGS, "scan_depth": "Quick"})
+        gap = self.complete(rejected, future, max_reads=3)
+        self.assertEqual(gap["tickers_failed"], 1)
+        self.assertFalse(any(call[0] == "chain" and call[1] == "MRUT" for call in future.calls))
+        self.assertTrue(any("future" in row["reason"] for row in rejected.audit()))
+
+    def test_rejected_retention_ranks_before_packing_and_preserves_all_qualifiers(self):
+        client = RecordedClosingClient(expiries=EXPIRIES[:1])
+        source = start_job(["XSP"], dict(SETTINGS))
+        self.complete(source, client)
+        base = source.query()[0]
+        candidates = []
+        for index in range(210):
+            quotes = tuple(replace(q, strike=q.strike + index) for q in base.quotes)
+            legs = tuple(replace(leg, strike=leg.strike + index) for leg in base.legs)
+            candidates.append(replace(base, quotes=quotes, legs=legs, score=float(index % 40),
+                                      analysis=replace(base.analysis, pop=1.0 if index < 10 else .1)))
+        settings = {**SETTINGS, "min_pop": 60}
+        target = start_job([], settings)
+        original_pack = pop_lab_jobs._pack
+        with target._connect() as connection, patch.object(pop_lab_jobs, "_pack", wraps=original_pack) as pack:
+            target._store_candidates(connection, candidates, settings)
+        packed_candidates = [call.args[0] for call in pack.call_args_list
+                             if isinstance(call.args[0], pop_lab_jobs.Candidate)]
+        self.assertEqual(len(packed_candidates), 110)
+        self.assertEqual((target.result_count(), len(target.query(qualified=False))), (10, 100))
+        expected_near = sorted(candidates[10:], key=lambda c: (1, -c.score,
+            pop_lab_jobs._key((c.symbol, c.strategy, str(c.expiry),
+                [(q.root_symbol, q.kind, q.strike, leg.action, leg.quantity)
+                 for q, leg in zip(c.quotes, c.legs)]))))[:100]
+        self.assertEqual([identity(c) for c in target.query(qualified=False)], [identity(c) for c in expected_near])
+        self.assertEqual({identity(c) for c in target.query()}, {identity(c) for c in candidates[:10]})
+
+    def test_actual_read_completion_clock_reaches_sources_and_model_valuation(self):
+        class CompletingLiveClient(BatchClosingClient):
+            def get_quote(self, symbol, force_refresh=False):
+                payload = super().get_quote(symbol, force_refresh)
+                time.sleep(.002)
+                for record in payload["QuoteResponse"]["QuoteData"]:
+                    record["quoteStatus"] = "REALTIME"
+                    record["dateTimeUTC"] = datetime.now(timezone.utc).timestamp()
+                return payload
+
+            def get_option_chain(self, symbol, year, month, day, *, no_of_strikes, chain_type, force_refresh=False):
+                payload = super().get_option_chain(symbol, year, month, day, no_of_strikes=no_of_strikes,
+                                                   chain_type=chain_type, force_refresh=force_refresh)
+                time.sleep(.002)
+                clock = datetime.now(timezone.utc).timestamp()
+                data = payload["OptionChainResponse"]
+                data["quoteType"], data["timeStamp"] = "REALTIME", clock
+                for pair in data["OptionPair"]:
+                    for leg in pair.values():
+                        leg["timeStamp"] = clock
+                return payload
+
+        expiry = datetime.now(timezone.utc).date() + timedelta(days=7)
+        for depth in ("Quick", "Deep"):
+            with self.subTest(depth=depth):
+                client = CompletingLiveClient(expiries=(expiry,))
+                settings = {**SETTINGS, "scan_depth": depth, "allow_closing": False}
+                job = start_job(["XSP", "MRUT"], settings)
+                with patch.object(pop_lab_jobs, "fetch_spot_batch", wraps=pop_lab_jobs.fetch_spot_batch) as batch, \
+                     patch.object(pop_lab_jobs, "prepare_symbol", wraps=pop_lab_jobs.prepare_symbol) as prepare, \
+                     patch.object(pop_lab_jobs, "load_expiration", wraps=pop_lab_jobs.load_expiration) as load:
+                    for _ in range(8):
+                        done = job.advance(client, max_reads=3, max_models=256)
+                        if done["state"] not in ("RUNNING", "PAUSED"):
+                            break
+                self.assertEqual((done["qualified"], done["tickers_failed"], done["failed"]), (2, 0, 0))
+                for method in (batch, prepare, load):
+                    self.assertTrue(all(call.kwargs["now"] is None for call in method.call_args_list))
+                for candidate in job.query():
+                    self.assertFalse(candidate.research_only)
+                    self.assertTrue(all(q.quote_time <= candidate.analysis.valuation_time for q in candidate.quotes))
+                    self.assertTrue(all(q.chain_time <= candidate.analysis.valuation_time for q in candidate.quotes))
 
 
 if __name__ == "__main__":

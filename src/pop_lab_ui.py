@@ -52,6 +52,7 @@ DEFAULT_SETTINGS = {
     "refresh_seconds": 60, "auto_refresh": False, "fee_per_contract": 0.65,
     "slippage_per_contract": 0.0,
     "allow_closing": True,
+    "scan_depth": "Quick",
 }
 STRATEGIES = (
     "Automatic", "Iron condor", "Iron butterfly", "Long straddle", "Long strangle",
@@ -115,6 +116,8 @@ def _clean_state(raw: Any) -> dict[str, Any]:
         settings["strategy"] = "Automatic"
     if settings["pricing"] not in ("Natural", "Midpoint"):
         settings["pricing"] = "Natural"
+    if settings["scan_depth"] not in ("Quick", "Deep"):
+        settings["scan_depth"] = "Quick"
     saved = raw.get("watchlists") if isinstance(raw.get("watchlists"), dict) else {}
     watchlists = {name: _tickers(saved.get(name, tickers)) for name, tickers in DEFAULT_WATCHLISTS.items()}
     old_etfs = ["SPY", "QQQ", "IWM", "DIA", "GLD", "TLT", "XLF"]
@@ -255,7 +258,7 @@ def _watchlist_controls(state: dict[str, Any]) -> tuple[dict[str, Any], list[str
     names = list(watchlists)
     selected_list = st.selectbox("WATCHLIST", names, index=names.index(state["selected_list"]))
     metadata = universe_metadata()
-    st.caption(f"{len(watchlists[selected_list]):,} available tickers // S&P 500 snapshot {metadata['source_as_of']} // all eligible dates in the selected DTE range")
+    st.caption(f"{len(watchlists[selected_list]):,} available tickers // S&P 500 snapshot {metadata['source_as_of']}")
     with st.expander("MANAGE WATCHLIST", expanded=False):
         cols = st.columns(2, gap="small")
         raw = cols[0].text_input("ADD TICKERS (comma separated)", value="", key="pop_add_tickers")
@@ -802,7 +805,11 @@ def _data_details(batches: list[Any], warnings: tuple[str, ...], research: list[
         return
     with st.expander("DATA DETAILS / SCAN COVERAGE", expanded=False):
         if coverage:
-            st.caption("All modelable strikes in loaded chains; all eligible single-expiration dates within your DTE range. OTM iron condors require short put ≤ spot ≤ short call. Pending work is checkpointed; this is not a scan of every possible options strategy.")
+            if coverage.get("depth") == "Quick":
+                st.caption("Quick checks the earliest eligible expiration and up to 128 prioritized combinations per ticker. Other dates and remaining combinations are available in Deep.")
+                st.caption(f"QUICK LIMITED COVERAGE // {coverage.get('limited', 0):,} date cursors have remaining combinations; {coverage.get('deferred', 0):,} dates deferred to Deep. A Quick scan is not an exhaustive search.")
+            else:
+                st.caption("All modelable strikes in loaded chains; all eligible single-expiration dates within your DTE range. OTM iron condors require short put ≤ spot ≤ short call. Pending work is checkpointed; this is not a scan of every possible options strategy.")
             for reason, count in coverage.get("rejections", {}).items():
                 st.caption(f"{reason}: {count:,}")
             for note in coverage.get("coverage_notes", ()):
@@ -923,6 +930,8 @@ def _show_results(client: Any, state: dict[str, Any], batches: list[Any], last_u
         if not coverage.get("qualified"):
             if coverage["state"] in ("RUNNING", "PAUSED"):
                 st.info("SEARCH IN PROGRESS // Matches will appear as each batch finishes.")
+            elif coverage.get("depth") == "Quick":
+                st.info("NO MATCHES IN QUICK COVERAGE // Deep can check additional dates and combinations under the same filters.")
             else:
                 st.info("NO QUALIFYING TRADES IN COMPLETED COVERAGE // Your selected filters still apply.")
         elif coverage.get("view_count") == 0:
@@ -951,9 +960,11 @@ def _show_results(client: Any, state: dict[str, Any], batches: list[Any], last_u
                 st.warning("NO VALIDATED CONTRACTS // E\\*TRADE market data did not pass the "
                            "checks below. No trade can be modeled from this scan.")
     if coverage:
+        checked_count = (coverage.get("tickers_done", coverage["prepared"])
+                         if coverage.get("depth") == "Quick" else coverage["prepared"])
         _metric_cards([("Scan matches", f"{coverage['qualified']:,}"),
                        ("Shortlist entries", f"{coverage.get('shortlist_count', len(winners)):,}"),
-                       ("Tickers checked", f"{coverage['prepared']:,} / {coverage['requested']:,}"),
+                       ("Tickers checked", f"{checked_count:,} / {coverage['requested']:,}"),
                        ("Minimum POP", f"{settings['min_pop']}%")])
         st.caption(f"{coverage.get('view_count', len(winners)):,} entries in this view // matches use their recorded scan time. Progress above continues independently.")
         if not coverage["qualified"] and coverage.get("rejections"):
@@ -1100,6 +1111,12 @@ def _capture_results(job: ScanJob, summary: dict[str, Any], page: int = 1, *,
 
 def _progress_status(summary: dict[str, Any]) -> tuple[float, str]:
     fraction = summary["tickers_done"] / max(summary["requested"], 1)
+    if summary.get("depth") == "Quick":
+        status = summary["state"] if summary["state"].startswith("QUICK") else "QUICK // " + summary["state"]
+        text = (f"{status} // {summary['tickers_done']:,}/{summary['requested']:,} tickers checked"
+                f" // {summary['evaluated']:,} modeled // {summary['qualified']:,} matches"
+                f" // {summary['activity']}")
+        return fraction, text
     text = (f"{summary['state']} // {summary['tickers_done']:,}/{summary['requested']:,} tickers complete"
             f" // {summary['prepared']:,} checked // {summary['done']:,}/{summary['n']:,} dates complete"
             f" // {summary['evaluated']:,} modeled // {summary['qualified']:,} matches"
@@ -1116,6 +1133,14 @@ def render_pop_lab(client: Any, *, vault_key: str = "") -> None:
             st.caption("Restoring P.O.P Lab preferences…")
             return
         settings = _settings_controls(state["settings"])
+        depth_generation = int(st.session_state.get("_pop_controls_generation", 0))
+        settings["scan_depth"] = st.radio("SEARCH DEPTH", ("Quick", "Deep"),
+            index=0 if settings["scan_depth"] == "Quick" else 1, horizontal=True,
+            key=f"pop_scan_depth_{depth_generation}")
+        if settings["scan_depth"] == "Quick":
+            st.caption("QUICK // One eligible expiration and up to 128 prioritized combination checks per ticker. Limited coverage; choose Deep for the remaining dates and combinations.")
+        else:
+            st.caption("DEEP // All eligible dates and supported combinations from returned strikes. Broad lists take longer; results appear while work continues.")
         rr = "relaxed R:R" if settings["mode"] == "High Probability Mode" and settings["relax_rr"] else f"R:R ≥ {settings['min_rr']:g}"
         st.caption(f"{settings['min_pop']}% minimum POP · expiration risk ≤ ${settings['max_risk']:,.0f} · "
                    f"{settings['pricing']} prices · {rr} · {settings['min_dte']}–{settings['max_dte']} DTE")
@@ -1186,7 +1211,8 @@ def render_pop_lab(client: Any, *, vault_key: str = "") -> None:
             else:
                 st.session_state["_pop_start_pending"] = True
         active = bool(st.session_state.get("_pop_start_pending") or before and before["state"] == "RUNNING")
-        run_every = timedelta(seconds=3 if active else int(settings["refresh_seconds"])) if active or settings["auto_refresh"] else None
+        quick = settings["scan_depth"] == "Quick"
+        run_every = timedelta(seconds=(1 if quick else 3) if active else int(settings["refresh_seconds"])) if active or settings["auto_refresh"] else None
 
         @st.fragment(run_every=run_every)
         def scan_progress_fragment() -> None:
@@ -1216,7 +1242,8 @@ def render_pop_lab(client: Any, *, vault_key: str = "") -> None:
                 st.session_state["_pop_last_run"] = datetime.now(_ET).timestamp()
                 before = current.summary()
             skip_advance = st.session_state.pop("_pop_skip_advance", None) == current.generation
-            summary = before if skip_advance else current.advance(client, max_reads=2, max_models=2000, seconds=1.2)
+            summary = before if skip_advance else current.advance(client, max_reads=3 if quick else 2,
+                max_models=256 if quick else 2000, seconds=1.2)
             latest = st.session_state.get("_pop_job")
             if summary["state"] == "REPLACED" or not isinstance(latest, ScanJob) or latest.generation != current.generation:
                 return

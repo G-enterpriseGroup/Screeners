@@ -1,12 +1,14 @@
 """Synthetic broker responses test P.O.P Lab's read-only quote adapter."""
 
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 import sys
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from src.pop_lab_data import load_expiration, load_symbol, normalize_chain, normalize_spot, prepare_symbol, series_terms, verify_contract
+from src import pop_lab_data
+from src.pop_lab_data import fetch_spot_batch, load_expiration, load_symbol, normalize_chain, normalize_spot, prepared_spot_is_current, prepare_symbol, series_terms, verify_contract
 
 
 NOW = datetime(2026, 12, 14, 15, 0, tzinfo=timezone.utc)
@@ -113,7 +115,257 @@ class IncrementalClient:
         return payload
 
 
+class BatchQuoteClient:
+    is_offline = False
+
+    def __init__(self, records):
+        self.records, self.calls = records, []
+
+    def get_quote(self, symbols, force_refresh=False):
+        self.calls.append((symbols, force_refresh))
+        return {"QuoteResponse": {"QuoteData": self.records}}
+
+
+def spot_record(symbol, *, price=100, status="REALTIME", timestamp=NOW):
+    result = quote(price=price, status=status, timestamp=timestamp, security_type="EQ")
+    result["QuoteResponse"]["QuoteData"][0]["Product"]["symbol"] = symbol
+    return result["QuoteResponse"]["QuoteData"][0]
+
+
 class POpLabDataTests(unittest.TestCase):
+    def test_batch_quote_validation_uses_read_completion_clock_without_changing_explicit_now(self):
+        original_now = pop_lab_data._now
+        for status in ("REALTIME","CLOSING"):
+            for offset in (1,3):
+                for fixed in (False,True):
+                    with self.subTest(status=status,offset=offset,fixed=fixed):
+                        clock = {"now":NOW}
+                        class SlowBatch(BatchQuoteClient):
+                            def get_quote(self,*args,**kwargs):
+                                clock["now"] += timedelta(seconds=2)
+                                return super().get_quote(*args,**kwargs)
+                        client = SlowBatch([spot_record("XSP",status=status,timestamp=NOW+timedelta(seconds=offset))])
+                        with patch.object(pop_lab_data,"_now",side_effect=lambda value: original_now(value if value is not None else clock["now"])):
+                            spot = fetch_spot_batch(client,["XSP"],now=NOW if fixed else None,allow_closing=True)["XSP"]
+                        self.assertEqual(spot.quote_time,NOW+timedelta(seconds=offset))
+                        self.assertEqual("quote timestamp is in the future" in spot.issues,fixed or offset>2)
+                        self.assertEqual(len(client.calls),1)
+
+    def test_single_preparation_uses_quote_read_completion_clock_and_keeps_fixed_rejection(self):
+        original_now = pop_lab_data._now
+        for offset in (1,3):
+            for fixed in (False,True):
+                with self.subTest(offset=offset,fixed=fixed):
+                    clock = {"now":NOW}
+                    class SlowQuote(IncrementalClient):
+                        def get_quote(self,*args,**kwargs):
+                            clock["now"] += timedelta(seconds=2)
+                            return super().get_quote(*args,**kwargs)
+                    client = SlowQuote(status="CLOSING",timestamp=NOW+timedelta(seconds=offset))
+                    with patch.object(pop_lab_data,"_now",side_effect=lambda value: original_now(value if value is not None else clock["now"])):
+                        prepared = prepare_symbol(client,"XSP",1,14,now=NOW if fixed else None,allow_closing=True)
+                    accepted = not fixed and offset==1
+                    self.assertEqual(bool(prepared.expiries),accepted)
+                    self.assertEqual([call[0] for call in client.calls],["quote","expirations"] if accepted else ["quote"])
+                    self.assertEqual(prepared.spot_quote.quote_time,NOW+timedelta(seconds=offset))
+
+    def test_expiration_inventory_uses_completion_market_date_unless_clock_is_explicit(self):
+        original_now = pop_lab_data._now
+        before_midnight = datetime(2026,12,15,4,59,59,tzinfo=timezone.utc)
+        for fixed in (False,True):
+            with self.subTest(fixed=fixed):
+                clock = {"now":before_midnight}
+                spot = normalize_spot(quote(status="CLOSING",timestamp=before_midnight-timedelta(hours=8)),
+                                      "XSP",now=before_midnight,allow_closing=True)
+                class SlowExpirations(IncrementalClient):
+                    def get_option_expirations(self,*args,**kwargs):
+                        clock["now"] += timedelta(seconds=2)
+                        return super().get_option_expirations(*args,**kwargs)
+                client = SlowExpirations()
+                client.dates = (date(2026,12,14),date(2026,12,15))
+                with patch.object(pop_lab_data,"_now",side_effect=lambda value: original_now(value if value is not None else clock["now"])):
+                    prepared = prepare_symbol(client,"XSP",0,0,now=before_midnight if fixed else None,
+                                              allow_closing=True,prepared_spot=spot)
+                self.assertEqual(prepared.expiries,(date(2026,12,14) if fixed else date(2026,12,15),))
+                self.assertEqual([call[0] for call in client.calls],["expirations"])
+                self.assertIs(prepared.spot_quote,spot)
+
+    def test_chain_validation_uses_read_completion_clock_and_preserves_source_times(self):
+        original_now = pop_lab_data._now
+        header = prepare_symbol(IncrementalClient(status="CLOSING",timestamp=NOW-timedelta(hours=8)),
+                                "XSP",1,14,now=NOW,allow_closing=True)
+        for offset in (1,3):
+            for fixed in (False,True):
+                with self.subTest(offset=offset,fixed=fixed):
+                    clock = {"now":NOW}
+                    class SlowChain(IncrementalClient):
+                        def get_option_chain(self,*args,**kwargs):
+                            clock["now"] += timedelta(seconds=2)
+                            return super().get_option_chain(*args,**kwargs)
+                    client = SlowChain(status="CLOSING",timestamp=NOW+timedelta(seconds=offset))
+                    with patch.object(pop_lab_data,"_now",side_effect=lambda value: original_now(value if value is not None else clock["now"])):
+                        loaded = load_expiration(client,header,EXPIRY,now=NOW if fixed else None)
+                    self.assertEqual(sum(not row.issues for row in loaded.quote_rows),2 if not fixed and offset==1 else 0)
+                    self.assertTrue(all(row.quote_time==NOW+timedelta(seconds=offset) for row in loaded.quote_rows))
+                    self.assertEqual(loaded.data_updated,header.spot_quote.quote_time)
+                    self.assertEqual([call[0] for call in client.calls],["chain"])
+
+    def test_quote_batch_maps_24_or_25_out_of_order_symbols_with_original_times(self):
+        for count in (24, 25):
+            with self.subTest(count=count):
+                symbols = [f"T{index:03}" for index in range(count)]
+                records = [spot_record(symbol.lower(),price=100+index,
+                    timestamp=NOW-timedelta(seconds=index)) for index,symbol in enumerate(symbols)]
+                client = BatchQuoteClient(list(reversed(records)))
+                result = fetch_spot_batch(client,[symbol.lower() for symbol in symbols],now=NOW)
+                self.assertEqual(client.calls,[(",".join(symbols),True)])
+                self.assertEqual(list(result),symbols)
+                for index,symbol in enumerate(symbols):
+                    self.assertEqual(result[symbol].price,100+index)
+                    self.assertEqual(result[symbol].quote_time,NOW-timedelta(seconds=index))
+                    self.assertEqual(result[symbol].quote_status,"REALTIME")
+                    self.assertFalse(result[symbol].research_only)
+                    self.assertTrue(prepared_spot_is_current(result[symbol],symbol,NOW,False))
+
+    def test_quote_batch_rejects_bad_size_or_symbol_lists_without_any_read(self):
+        client = BatchQuoteClient([])
+        for symbols in ([],[f"T{index:03}" for index in range(26)],"XSP",["SPY,QQQ"],[""]):
+            with self.subTest(symbols=symbols), self.assertRaises(ValueError):
+                fetch_spot_batch(client,symbols,now=NOW)
+        self.assertEqual(client.calls,[])
+
+    def test_quote_batch_isolates_duplicates_missing_and_unrequested_records(self):
+        original = NOW-timedelta(seconds=10)
+        client = BatchQuoteClient([spot_record("XSP",price=100),spot_record("XSP",price=200),
+            spot_record("MRUT",price=300,timestamp=original),spot_record("IWM",price=400),
+            {"All":{"lastTrade":500},"quoteStatus":"REALTIME","dateTimeUTC":int(NOW.timestamp())}])
+        result = fetch_spot_batch(client,["XSP","MRUT","SPY","QQQ"],now=NOW)
+        self.assertEqual(set(result),{"XSP","MRUT","SPY","QQQ"})
+        self.assertIsNone(result["XSP"].price)
+        self.assertIn("duplicate underlying symbol", "; ".join(result["XSP"].issues))
+        self.assertEqual((result["MRUT"].price,result["MRUT"].quote_time),(300,original))
+        self.assertFalse(result["MRUT"].issues)
+        for symbol in ("SPY","QQQ"):
+            self.assertIsNone(result[symbol].price)
+            self.assertIsNone(result[symbol].quote_time)
+            self.assertIn("missing from batch", "; ".join(result[symbol].issues))
+        self.assertEqual(len(client.calls),1)
+
+    def test_quote_batch_missing_one_of_25_does_not_shift_other_symbols(self):
+        symbols = [f"T{index:03}" for index in range(25)]
+        client = BatchQuoteClient([spot_record(symbol,price=100+index)
+                                   for index,symbol in enumerate(symbols) if index != 12])
+        result = fetch_spot_batch(client,symbols,now=NOW,force_refresh=False)
+        self.assertEqual(len(result),25)
+        self.assertEqual(sum(not spot.issues for spot in result.values()),24)
+        self.assertIsNone(result[symbols[12]].price)
+        self.assertEqual(result[symbols[13]].price,113)
+        self.assertEqual(client.calls,[(",".join(symbols),False)])
+
+    def test_quote_batch_failures_raise_for_single_read_fallback(self):
+        for records in ([],[spot_record("WRONG")],[{"All":{"lastTrade":100}}]):
+            with self.subTest(records=records):
+                client = BatchQuoteClient(records)
+                with self.assertRaisesRegex(ValueError,"no recognized requested symbols"):
+                    fetch_spot_batch(client,["XSP","MRUT"],now=NOW)
+                self.assertEqual(len(client.calls),1)
+        class Unavailable(BatchQuoteClient):
+            def get_quote(self,symbols,force_refresh=False):
+                super().get_quote(symbols,force_refresh)
+                raise OSError("recorded batch unavailable")
+        client = Unavailable([])
+        with self.assertRaisesRegex(OSError,"batch unavailable"):
+            fetch_spot_batch(client,["XSP","MRUT"],now=NOW)
+        self.assertEqual(len(client.calls),1)
+
+    def test_quote_batch_rejects_shared_cache_fallback_receipt_immediately(self):
+        state,events = {},[]
+        class CachedBatch(BatchQuoteClient):
+            _namespace = "synthetic"
+            def _cached(self):
+                pass
+            def get_quote(self,symbols,force_refresh=False):
+                events.append("quote")
+                state["_etrade_cache_last_event"] = {"stale":True}
+                return super().get_quote(symbols,force_refresh)
+            def get_option_expirations(self,*args,**kwargs):
+                raise AssertionError("A stale batch must stop before another read")
+        client = CachedBatch([spot_record("XSP"),spot_record("MRUT")])
+        with patch.dict(sys.modules,{"streamlit":SimpleNamespace(session_state=state)}):
+            with self.assertRaisesRegex(ValueError,"cached/offline fallback"):
+                fetch_spot_batch(client,["XSP","MRUT"],now=NOW)
+        self.assertEqual(events,["quote"])
+        self.assertEqual(len(client.calls),1)
+
+    def test_prepared_spot_checks_exact_identity_live_ttl_and_future_time(self):
+        for status,maximum in (("REALTIME",300),("DELAYED",1200)):
+            with self.subTest(status=status):
+                spot = normalize_spot(quote(status=status),"XSP",now=NOW)
+                self.assertTrue(prepared_spot_is_current(spot,"xsp",NOW+timedelta(seconds=maximum)))
+                self.assertFalse(prepared_spot_is_current(spot,"XSP",NOW+timedelta(seconds=maximum+1)))
+                for invalid in (replace(spot,symbol="MRUT"),replace(spot,price=None),
+                                replace(spot,price_basis=None),replace(spot,issues=("bad source",)),
+                                replace(spot,quote_time=None),replace(spot,quote_time=NOW.replace(tzinfo=None)),
+                                replace(spot,quote_time=NOW+timedelta(seconds=1)),
+                                replace(spot,research_only=True)):
+                    self.assertFalse(prepared_spot_is_current(invalid,"XSP",NOW,True))
+
+    def test_quote_batch_and_prepared_spot_preserve_closing_research_guards(self):
+        original = NOW-timedelta(days=3)
+        for status in ("CLOSING","EH_CLOSED","EH_BEFORE_OPEN"):
+            with self.subTest(status=status):
+                client = BatchQuoteClient([spot_record("XSP",status=status,timestamp=original)])
+                strict = fetch_spot_batch(client,["XSP"],now=NOW)["XSP"]
+                self.assertTrue(strict.issues)
+                self.assertFalse(strict.research_only)
+                research = fetch_spot_batch(client,["XSP"],now=NOW,allow_closing=True)["XSP"]
+                self.assertFalse(research.issues)
+                self.assertTrue(research.research_only)
+                self.assertEqual((research.quote_time,research.quote_status),(original,status))
+                self.assertTrue(prepared_spot_is_current(research,"XSP",NOW,True))
+                self.assertFalse(prepared_spot_is_current(research,"XSP",NOW,False))
+                self.assertFalse(prepared_spot_is_current(replace(research,research_only=False),"XSP",NOW,True))
+        for status in ("REALTIME","CLOSING"):
+            client = BatchQuoteClient([spot_record("XSP",status=status,timestamp=NOW+timedelta(seconds=1))])
+            future = fetch_spot_batch(client,["XSP"],now=NOW,allow_closing=True)["XSP"]
+            self.assertIn("quote timestamp is in the future",future.issues)
+            self.assertFalse(prepared_spot_is_current(future,"XSP",NOW,True))
+
+    def test_prepared_spot_skips_only_quote_read_and_can_reuse_expiration_cache(self):
+        client = IncrementalClient()
+        spot = normalize_spot(quote(),"XSP",now=NOW)
+        prepared = prepare_symbol(client,"XSP",1,14,now=NOW,force_refresh=True,
+                                  prepared_spot=spot,refresh_expirations=False)
+        self.assertIs(prepared.spot_quote,spot)
+        self.assertEqual(prepared.expiries,(EXPIRY,date(2026,12,25)))
+        self.assertEqual(client.calls,[("expirations","XSP",False)])
+        client.calls.clear()
+        prepare_symbol(client,"XSP",1,14,now=NOW,force_refresh=True)
+        self.assertEqual(client.calls,[("quote","XSP",True),("expirations","XSP",True)])
+        client.calls.clear()
+        prepare_symbol(client,"XSP",1,14,now=NOW,prepared_spot=spot,refresh_expirations=True)
+        self.assertEqual(client.calls,[("expirations","XSP",True)])
+
+    def test_invalid_or_aged_prepared_spots_refetch_normally_without_skipping_validation(self):
+        spot = normalize_spot(quote(),"XSP",now=NOW)
+        closing = normalize_spot(quote(status="CLOSING",timestamp=NOW-timedelta(hours=8)),
+                                 "XSP",now=NOW,allow_closing=True)
+        for invalid in (replace(spot,symbol="MRUT"),replace(spot,issues=("batch duplicate",)),
+                        replace(spot,quote_time=NOW-timedelta(seconds=301)),
+                        replace(spot,quote_time=NOW+timedelta(seconds=1)),closing):
+            with self.subTest(invalid=invalid):
+                client = IncrementalClient()
+                result = prepare_symbol(client,"XSP",1,14,now=NOW,prepared_spot=invalid)
+                self.assertEqual([call[0] for call in client.calls],["quote","expirations"])
+                self.assertFalse(result.spot_quote.issues)
+                self.assertFalse(result.research_only)
+        client = IncrementalClient()
+        result = prepare_symbol(client,"XSP",1,14,now=NOW,prepared_spot=closing,allow_closing=True)
+        self.assertEqual([call[0] for call in client.calls],["expirations"])
+        self.assertIs(result.spot_quote,closing)
+        self.assertTrue(result.research_only)
+        self.assertEqual(result.data_updated,closing.quote_time)
+
     def test_incremental_reads_cover_all_prepared_expiries_once_without_cross_symbol_state(self):
         client = IncrementalClient()
         prepared = prepare_symbol(client, "xsp", 1, 14, now=NOW, force_refresh=True)
