@@ -998,9 +998,9 @@ def _show_results(client: Any, state: dict[str, Any], batches: list[Any], last_u
             st.dataframe(table, width="stretch", hide_index=True,
                          column_config={"Actions": st.column_config.LinkColumn("Actions", display_text="OPEN IN OPTIONSTRAT")})
     previous = st.session_state.get("_pop_selected_candidate")
-    if previous is not None and "pop_selected_result" not in st.session_state:
-        # Streamlit removes hidden widget state; the exact candidate remains pinned.
-        st.session_state["pop_selected_result"] = _result_key(previous)
+    if previous is not None:
+        # Keep recreated widget state synchronized with the exact pinned selection.
+        st.session_state["pop_selected_result"] = st.session_state.get("pop_selected_result") or _result_key(previous)
     pinned = previous is not None and _result_key(previous) == st.session_state.get("pop_selected_result")
     if not all_candidates and not (coverage and pinned):
         _data_details(batches, warnings, research, coverage=coverage)

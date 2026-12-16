@@ -536,23 +536,27 @@ class PopLabUiTests(unittest.TestCase):
 
     def test_hidden_trade_details_restore_the_exact_nondefault_selection(self) -> None:
         base, _ = _render_fixture()
-        def shifted(shift):
+        def shifted(shift, reliability=50):
             legs = tuple(replace(leg,strike=leg.strike+shift) for leg in base.legs)
             analysis = analyze(legs,spot=base.spot,atm_iv=base.atm_iv,
                                valuation_time=base.analysis.valuation_time,
                                settlement_time=base.analysis.settlement_time)
             quotes = tuple(SimpleNamespace(**{**vars(q),"strike":leg.strike,
                 "research_only":True,"quote_type":"CLOSING"}) for q,leg in zip(base.quotes,legs))
-            return replace(base,legs=legs,analysis=analysis,quotes=quotes,research_only=True)
-        rows = (shifted(0), shifted(1))
-        globals()["_hidden_selection_fixture"] = ScanResult(rows,2,8,(),symbol="XSP")
+            return replace(base,legs=legs,analysis=analysis,quotes=quotes,research_only=True,
+                           reliability_score=reliability)
+        rows = (shifted(0,20), shifted(1,10))
+        fixture = {"rows":rows}
+        globals()["_hidden_selection_fixture"] = fixture
         numerical = SimpleNamespace(pop=.86,pop_disagreement_pp=0.,samples=100,consistent_at_99_percent=True)
         try:
             with patch.object(ui,"_show_chart"), patch.object(ui,"_selected_checks",return_value=(numerical,None)):
                 app = AppTest.from_string("from src.pop_lab_ui import _show_results,_clean_state\n"
+                                          "from src.pop_lab_scan import ScanResult\n"
                                           "from tests.test_pop_lab_ui import _hidden_selection_fixture\n"
-                                          "coverage=dict(state='COMPLETE',requested=1,prepared=1,qualified=2,evaluated=2,contracts=8,source_research=True,view_count=2)\n"
-                                          "_show_results(None,_clean_state({'settings':{'min_pop':60,'min_rr':0}}),[_hidden_selection_fixture],None,coverage=coverage)\n").run(timeout=20)
+                                          "rows=_hidden_selection_fixture['rows']\n"
+                                          "coverage=dict(state='COMPLETE',requested=1,prepared=1,qualified=len(rows),evaluated=len(rows),contracts=8,source_research=True,view_count=len(rows))\n"
+                                          "_show_results(None,_clean_state({'settings':{'min_pop':60,'min_rr':0}}),[ScanResult(tuple(rows),len(rows),8,(),symbol='XSP')],None,coverage=coverage)\n").run(timeout=20)
                 def toggle(value):
                     next(t for t in app.get("toggle") if t.key == "pop_show_analysis").set_value(value).run(timeout=20)
                     self.assertFalse(app.exception,[repr(x) for x in app.exception])
@@ -565,11 +569,18 @@ class PopLabUiTests(unittest.TestCase):
                 self.assertEqual(app.selectbox(key="pop_selected_result").value,identity)
                 toggle(False)
                 self.assertFalse(any(box.key == "pop_selected_result" for box in app.selectbox))
+                fixture["rows"] = (shifted(2,100), *rows)
                 app.run(timeout=20)
                 self.assertFalse(app.exception,[repr(x) for x in app.exception])
                 self.assertEqual(ui._result_key(app.session_state["_pop_selected_candidate"]),identity)
                 toggle(True)
-                self.assertEqual(app.selectbox(key="pop_selected_result").value,identity)
+                picker = app.selectbox(key="pop_selected_result")
+                self.assertEqual(picker.value,identity)
+                expected_label = (chosen.symbol + " / " + chosen.strategy + " / " + chosen.expiry.isoformat() +
+                                  " / " + ", ".join(f"{leg.action[0]}{leg.kind[0]}{leg.strike:g}" for leg in chosen.legs))
+                self.assertNotEqual(picker.proto.options[0], expected_label)
+                self.assertTrue(picker.proto.set_value)
+                self.assertEqual(picker.proto.raw_value, expected_label)
                 self.assertEqual(ui._result_key(app.session_state["_pop_selected_candidate"]),identity)
                 audit = next(frame.value for frame in app.dataframe if "Contract timestamp" in frame.value.columns)
                 self.assertEqual(audit["Strike"].tolist(),[leg.strike for leg in chosen.legs])
@@ -1115,7 +1126,7 @@ class PopLabUiTests(unittest.TestCase):
         buy_call = Leg("BUY", "CALL", 706, 15, 15, expiry)
         analysis = evaluate_payoff((PayoffLeg("BUY", "PUT", 706), PayoffLeg("BUY", "CALL", 706)),
                                    entry_debit=30, spot=706, atm_iv=.26,
-                                   valuation_time=datetime.now(ZoneInfo("America/New_York")),
+                                   valuation_time=datetime(2026, 12, 14, 16, tzinfo=ZoneInfo("America/New_York")),
                                    settlement_time=datetime(2026, 12, 18, 16, tzinfo=ZoneInfo("America/New_York")))
         straddle = SimpleNamespace(legs=(buy_put, buy_call), analysis=analysis,
                                    expected_move=analysis.expected_move, spot=706, atm_iv=.26)
