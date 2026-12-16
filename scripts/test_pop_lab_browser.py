@@ -100,7 +100,7 @@ ui._verified_gex = lambda *args: "UNVERIFIED"
 if "_pop_batches" not in st.session_state:
     st.session_state["_pop_batches"] = [ScanResult((candidate,), 1, 4, (), symbol="XSP")]
     st.session_state["_pop_scope"] = hashlib.sha256(b"XSP:1:45").hexdigest()
-    st.session_state["_pop_math_signature"] = ("Natural", "Automatic", .65, 0.0)
+    st.session_state["_pop_math_signature"] = ("Natural", "Automatic", .65, 0.0, True)
     spot = SpotQuote("XSP", 706.62, "LAST", now, "REALTIME", "INDEX", None)
     st.session_state["_pop_loaded"] = {"XSP": LoadedSymbol(
         "XSP", 706.62, tuple(quotes), (expiry,), (), now, spot, (), True)}
