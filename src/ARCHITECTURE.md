@@ -131,7 +131,7 @@ Production path: `streamlit_app.py` → `src/earnings_calendar_ui.py` → `src/e
 
 ## P.O.P Lab edit map
 
-Production path: `streamlit_app.py` → `src/pop_lab_ui.py` → `src/pop_lab_data.py`, `src/pop_lab_scan.py`, `src/pop_lab_math.py`. The shared shell registers the new top-level route and title. P.O.P Lab owns its settings, market-data validation, mathematical models and display; its preferences use the existing browser-state component with a separate namespace. It may reuse the existing broker's option-chain/quote endpoints and `src/option_book.py` preview-only payload helper, but must never place an order, treat a public fallback as authenticated broker data, or modify other option scanners.
+Production path: `streamlit_app.py` → `src/pop_lab_ui.py` → `src/pop_lab_data.py`, `src/pop_lab_scan.py`, `src/pop_lab_math.py`. The shared shell registers the new top-level route and title. P.O.P Lab owns its settings, market-data validation, mathematical models and display; its preferences use the existing browser-state component with a separate namespace. It reuses unchanged `src/vertical_options.py::validate_vertical` for debit-leg validation, the existing broker's option-chain/quote endpoints and `src/option_book.py` preview-only payload helper. Closing snapshots carry a persistent research-only marker, original broker times and explicit NOT LIVE labels; they must never reach broker preview. Live-only validation remains strict. Never place an order, treat a public fallback as authenticated broker data, or modify other option scanners.
 
 ## R.I.C. edit map
 
