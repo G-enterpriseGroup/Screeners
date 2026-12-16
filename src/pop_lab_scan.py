@@ -17,6 +17,7 @@ import itertools
 import hashlib
 import json
 import math
+from heapq import nsmallest
 from bisect import bisect_left, bisect_right
 from collections import Counter, deque
 from dataclasses import dataclass, replace
@@ -588,6 +589,9 @@ def scan_symbol(
 # ==============================
 # RESUMABLE FULL-STRIKE WORK PAGES
 # ==============================
+_PRIORITY_LIMIT = 96
+
+
 def _pair_at(size: int, ordinal: int) -> tuple[int, int]:
     """Unrank a two-combination without replaying earlier pairs."""
     low, high = 0, size - 1
@@ -600,6 +604,103 @@ def _pair_at(size: int, ordinal: int) -> tuple[int, int]:
             high = middle - 1
     before = low * (2 * size - low - 1) // 2
     return low, low + 1 + ordinal - before
+
+
+def _pair_rank(size: int, low: int, high: int) -> int:
+    return low * (2 * size - low - 1) // 2 + high - low - 1
+
+
+def _near_indices(source: Sequence[Any], spot: float, limit: int = 9) -> list[int]:
+    return nsmallest(limit, range(len(source)),
+                     key=lambda index: (abs(source[index].strike - spot), source[index].strike, index))
+
+
+def _priority_pairs(source: Sequence[Any], spot: float) -> tuple[int, ...]:
+    """A bounded scheduling prefix, never a strike or width eligibility filter."""
+    size = len(source)
+    ranks = {}
+    for anchor in _near_indices(source, spot):
+        for width in (1, 2, 4, 8, 16, 32):
+            for low in (anchor, anchor - width, anchor - width // 2):
+                high = low + width
+                if 0 <= low < high < size and source[low].strike < source[high].strike:
+                    ranks.setdefault(_pair_rank(size, low, high), None)
+                    if len(ranks) == _PRIORITY_LIMIT:
+                        return tuple(ranks)
+    return tuple(ranks)
+
+
+def _diagonal_pairs(left: Sequence[int], right: Sequence[int]):
+    """Vary both wings before walking an entire Cartesian-product row."""
+    for diagonal in range(len(left) + len(right) - 1):
+        for i in range(max(0, diagonal - len(right) + 1), min(len(left), diagonal + 1)):
+            yield left[i], right[diagonal - i]
+
+
+def _priority_ranks(unit: dict[str, Any], spot: float) -> tuple[int, ...]:
+    puts, calls, family = unit["puts"], unit["calls"], unit["family"]
+    if family in {"call_debit", "call_credit", "call_fly"}:
+        pair_priority, source, lookup = unit["call_priority"], calls, unit["call_lookup"]
+    elif family in {"put_debit", "put_credit", "put_fly"}:
+        pair_priority, source, lookup = unit["put_priority"], puts, unit["put_lookup"]
+    else:
+        pair_priority = None
+    if pair_priority is not None:
+        if not family.endswith("fly"):
+            return pair_priority
+        return tuple(rank for rank in pair_priority
+                     for low, center in (_pair_at(len(source), rank),)
+                     if round(2 * source[center].strike - source[low].strike, 8) in lookup)
+    if family == "straddle":
+        return tuple(nsmallest(_PRIORITY_LIMIT, range(len(unit["shared"])),
+                               key=lambda i: (abs(puts[unit["shared"][i][0]].strike - spot), i)))
+    ranks = {}
+    if family == "strangle":
+        for i, j in _diagonal_pairs(_near_indices(puts, spot, 12), _near_indices(calls, spot, 12)):
+            if puts[i].strike < calls[j].strike:
+                ranks.setdefault(i * len(calls) + j, None)
+                if len(ranks) == _PRIORITY_LIMIT:
+                    break
+    elif family == "condor":
+        p, c = unit["otm_puts"], unit["otm_calls"]
+        call_count = len(c) * (len(c) - 1) // 2
+        for i, j in _diagonal_pairs(unit["otm_put_priority"], unit["otm_call_priority"]):
+            _, short_put = _pair_at(len(p), i)
+            short_call, _ = _pair_at(len(c), j)
+            if p[short_put].strike >= c[short_call].strike:
+                continue
+            ranks.setdefault(i * call_count + j, None)
+            if len(ranks) == _PRIORITY_LIMIT:
+                break
+    else:
+        blocks = unit["fly_blocks"]
+        centers = nsmallest(9, range(len(blocks)),
+                            key=lambda i: (abs(puts[blocks[i][0]].strike - spot), i))
+        for distance in range(16):
+            for block in centers:
+                _, _, lower_count, upper_start = blocks[block]
+                upper_count = len(calls) - upper_start
+                start = unit["fly_ends"][block - 1] if block else 0
+                for lower_distance in range(distance + 1):
+                    upper_distance = distance - lower_distance
+                    if lower_distance < lower_count and upper_distance < upper_count:
+                        ranks.setdefault(start + (lower_count - 1 - lower_distance) * upper_count
+                                         + upper_distance, None)
+                        if len(ranks) == _PRIORITY_LIMIT:
+                            return tuple(ranks)
+    return tuple(ranks)
+
+
+def _priority_at(ordinal: int, prefix: tuple[int, ...], excluded: tuple[int, ...]) -> int:
+    """Permute every ordinal once: bounded prefix, then the unvisited suffix."""
+    if ordinal < len(prefix):
+        return prefix[ordinal]
+    result = ordinal - len(prefix)
+    for rank in excluded:
+        if rank > result:
+            break
+        result += 1
+    return result
 
 
 def _deep_leg_rejection(q: Any, settings: dict[str, Any]) -> str | None:
@@ -681,6 +782,9 @@ def _deep_units(rows: Sequence[Any], spot: float, valuation_time: datetime,
             shared.extend(itertools.product(puts_by_strike[strike], calls_by_strike[strike]))
         otm_puts = [row for row in puts if row.strike <= spot]
         otm_calls = [row for row in calls if row.strike >= spot]
+        base.update(call_priority=_priority_pairs(calls, spot), put_priority=_priority_pairs(puts, spot),
+                    otm_put_priority=_priority_pairs(otm_puts, spot),
+                    otm_call_priority=_priority_pairs(otm_calls, spot))
         condor_count = (len(otm_puts) * (len(otm_puts) - 1) // 2) * (len(otm_calls) * (len(otm_calls) - 1) // 2)
         fly_blocks, fly_ends, fly_count = [], [], 0
         put_strikes, call_strikes = [q.strike for q in puts], [q.strike for q in calls]
@@ -707,9 +811,12 @@ def _deep_units(rows: Sequence[Any], spot: float, valuation_time: datetime,
         )
         for name, family, count in families:
             if count and (names is None or name in names):
-                units.append({**base, "name": name, "family": family, "count": count,
-                              "shared": shared, "otm_puts": otm_puts, "otm_calls": otm_calls,
-                              "fly_blocks": fly_blocks, "fly_ends": fly_ends})
+                unit = {**base, "name": name, "family": family, "count": count,
+                        "shared": shared, "otm_puts": otm_puts, "otm_calls": otm_calls,
+                        "fly_blocks": fly_blocks, "fly_ends": fly_ends}
+                unit["priority"] = _priority_ranks(unit, spot)
+                unit["priority_excluded"] = tuple(sorted(unit["priority"]))
+                units.append(unit)
     if names is None or "Iron condor" in names:
         diagnostics.append("Iron condors cover every returned OTM wing pair; short put <= spot <= short call")
     if not units:
@@ -717,7 +824,9 @@ def _deep_units(rows: Sequence[Any], spot: float, valuation_time: datetime,
     return units, valid, list(dict.fromkeys(diagnostics)), contract_rejections
 
 
-def _deep_spec(unit: dict[str, Any], ordinal: int):
+def _deep_spec(unit: dict[str, Any], ordinal: int, *, prioritized: bool = False):
+    if prioritized:
+        ordinal = _priority_at(ordinal, unit["priority"], unit["priority_excluded"])
     puts, calls, family = unit["puts"], unit["calls"], unit["family"]
     quantities = (1, 1)
     if family in {"call_debit", "call_credit", "put_debit", "put_credit", "call_fly", "put_fly"}:
@@ -821,8 +930,9 @@ def scan_page(symbol: str, spot: float, rows: Sequence[Any], valuation_time: dat
     units, valid, diagnostics, contract_rejections = _deep_units(rows, value, valuation_time, settings)
     signature = hashlib.sha256(json.dumps((symbol, value, valuation_time.isoformat(), settings,
         [repr(row) for row in valid]), sort_keys=True, default=str).encode()).hexdigest()
+    cursor_version = cursor.get("version") if isinstance(cursor, dict) else 2
     if cursor is not None:
-        if (not isinstance(cursor, dict) or cursor.get("version") != 1 or cursor.get("scope") != signature
+        if (not isinstance(cursor, dict) or cursor_version not in (1, 2) or cursor.get("scope") != signature
                 or not isinstance(cursor.get("positions"), list) or len(cursor["positions"]) != len(units)
                 or any(type(n) is not int or not 0 <= n <= unit["count"] for n, unit in zip(cursor["positions"], units))
                 or type(cursor.get("next")) is not int or not 0 <= cursor["next"] < max(1, len(units))):
@@ -832,6 +942,7 @@ def scan_page(symbol: str, spot: float, rows: Sequence[Any], valuation_time: dat
     else:
         positions, start = [0] * len(units), 0
     if cursor is None:
+        diagnostics.append("Search order checks near-spot and varied-width combinations first; all remaining combinations stay queued")
         diagnostics.extend(f"{count} contracts excluded before combinations: {reason}"
                            for reason, count in sorted(contract_rejections.items()))
     active = deque(i for i in (*range(start, len(units)), *range(start)) if positions[i] < units[i]["count"])
@@ -841,7 +952,7 @@ def scan_page(symbol: str, spot: float, rows: Sequence[Any], valuation_time: dat
     while active and attempted < max_attempts:
         index = active.popleft()
         unit = units[index]
-        spec = _deep_spec(unit, positions[index])
+        spec = _deep_spec(unit, positions[index], prioritized=cursor_version == 2)
         positions[index] += 1
         attempted += 1
         if positions[index] < unit["count"]:
@@ -888,7 +999,7 @@ def scan_page(symbol: str, spot: float, rows: Sequence[Any], valuation_time: dat
                               reliability, notes, execution, research, research_reasons)
         candidates.append(replace(candidate, reasons=qualification(candidate, settings)))
     complete = not active
-    next_cursor = None if complete else {"version": 1, "scope": signature,
+    next_cursor = None if complete else {"version": cursor_version, "scope": signature,
                                          "positions": positions, "next": active[0]}
     diagnostics.append("Full-strike work complete" if complete else "Full-strike work in progress; resume the returned cursor")
     return ScanPage(tuple(candidates), next_cursor, attempted, prefiltered, evaluated, len(valid),

@@ -37,11 +37,13 @@ def earnings_grid():
 
 
 class EarningsSourcesTests(unittest.TestCase):
+    NOW = datetime(2026, 12, 15, 15, tzinfo=timezone.utc)
+
     def snapshot(self, old=None, history=None, earnings=None, now=None):
         return load_sheet_snapshot(old, fetch=lambda url: csv_text(
             earnings_grid() if earnings is None else earnings
         ) if f"gid={EARNINGS_GID}" in url else csv_text(history_grid() if history is None else history),
-            now=now or datetime(2026, 12, 15, 15, tzinfo=timezone.utc), minimum_counts={})
+            now=now or self.NOW, minimum_counts={})
 
     def test_full_blocks_exact_tokens_and_no_deduplication(self):
         grid = history_grid()
@@ -137,7 +139,8 @@ class EarningsSourcesTests(unittest.TestCase):
         prior = self.snapshot()
         def failed(_):
             raise RuntimeError("private-secret-should-never-be-returned")
-        result = load_sheet_snapshot(prior, fetch=failed, minimum_counts={})
+        # Snapshot retention shares one clock; separate tests exercise day rollover.
+        result = load_sheet_snapshot(prior, fetch=failed, minimum_counts={}, now=self.NOW)
         self.assertTrue(result["stale"])
         self.assertEqual(result["history"], prior["history"])
         self.assertEqual(result["earnings"], prior["earnings"])
@@ -163,6 +166,44 @@ class EarningsSourcesTests(unittest.TestCase):
         self.assertEqual(result["earnings"][0]["status"], "PAST_DATE")
         self.assertEqual(prior["earnings"][0]["days_until"], 3)
 
+    def test_failed_refresh_reages_at_eastern_midnight_and_year_end_without_mutating_source(self):
+        def failed(_):
+            raise OSError("offline")
+
+        cases = (
+            (datetime(2026, 12, 15, 23, 59, tzinfo=timezone.utc),
+             datetime(2026, 12, 16, 0, 1, tzinfo=timezone.utc), "Dec 18, 2026", 3, 3),
+            (datetime(2026, 12, 16, 4, 59, tzinfo=timezone.utc),
+             datetime(2026, 12, 16, 5, 0, tzinfo=timezone.utc), "Dec 18, 2026", 3, 2),
+            (datetime(2026, 12, 31, 23, 59, tzinfo=timezone.utc),
+             datetime(2027, 1, 1, 0, 1, tzinfo=timezone.utc), "Jan 1, 2027", 1, 1),
+            (datetime(2027, 1, 1, 4, 59, tzinfo=timezone.utc),
+             datetime(2027, 1, 1, 5, 0, tzinfo=timezone.utc), "Jan 1, 2027", 1, 0),
+            (datetime(2027, 1, 1, 4, 59, tzinfo=timezone.utc),
+             datetime(2027, 1, 2, 5, 0, tzinfo=timezone.utc), "Jan 1, 2027", 1, -1),
+        )
+        for before, after, event, initial_days, refreshed_days in cases:
+            with self.subTest(before=before, after=after, event=event):
+                grid = earnings_grid()
+                grid[5][2] = event
+                prior = self.snapshot(earnings=grid, now=before)
+                original = copy.deepcopy(prior)
+                result = load_sheet_snapshot(prior, fetch=failed, minimum_counts={}, now=after)
+                self.assertTrue(result["stale"])
+                self.assertEqual(prior, original)
+                self.assertEqual(prior["earnings"][0]["days_until"], initial_days)
+                self.assertEqual(result["earnings"][0]["days_until"], refreshed_days)
+                self.assertEqual(result["earnings"][0]["status"],
+                                 "PAST_DATE" if refreshed_days < 0 else "DATE_AVAILABLE")
+                retained = {key: value for key, value in result["earnings"][0].items()
+                            if key not in {"days_until", "status"}}
+                expected = {key: value for key, value in prior["earnings"][0].items()
+                            if key not in {"days_until", "status"}}
+                self.assertEqual(retained, expected)
+                for source in ("history", "earnings"):
+                    self.assertEqual(result["source_reads"][source]["last_success"],
+                                     prior["source_reads"][source]["last_success"])
+
     def test_shrinking_history_does_not_replace_complete_snapshot(self):
         prior = self.snapshot()
         grid = history_grid()[:2]
@@ -171,7 +212,7 @@ class EarningsSourcesTests(unittest.TestCase):
         self.assertIn("shrank", result["errors"][0])
 
     def test_empty_initial_snapshot_reports_unavailable(self):
-        result = load_sheet_snapshot(fetch=lambda _: "", minimum_counts={})
+        result = load_sheet_snapshot(fetch=lambda _: "", minimum_counts={}, now=self.NOW)
         self.assertTrue(result["stale"])
         self.assertEqual(result["history"], [])
         self.assertEqual(result["earnings"], [])
@@ -181,11 +222,11 @@ class EarningsSourcesTests(unittest.TestCase):
     def test_duplicate_earnings_symbol_is_not_silently_deduplicated(self):
         grid = earnings_grid(); grid.append(grid[5])
         with self.assertRaises(SheetDataError):
-            parse_earnings_grid(grid)
+            parse_earnings_grid(grid, today=self.NOW.date())
 
     def test_invalid_earnings_date_retains_row_as_error(self):
         grid = earnings_grid(); grid[5][2] = "Feb 30, 2027"
-        row = parse_earnings_grid(grid)[0]
+        row = parse_earnings_grid(grid, today=self.NOW.date())[0]
         self.assertEqual(row["status"], "ERROR")
         self.assertIsNone(row["earnings_date"])
 

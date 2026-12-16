@@ -172,15 +172,48 @@ class ScanJob:
                 "SELECT symbol,expiry,reason FROM diagnostics WHERE n=0 ORDER BY symbol,expiry,reason LIMIT 100")]
             return result
 
-    def query(self, *, qualified: bool = True, offset: int = 0, limit: int = 100) -> list[Candidate]:
+    def query(self, *, qualified: bool = True, offset: int = 0, limit: int = 100,
+              grouped: bool = False, symbol: str = "", strategy: str = "") -> list[Candidate]:
         limit = max(1, min(100, int(limit)))
         order = "score DESC,id" if qualified else "failure_count,score DESC,id"
         with self._connect() as connection:
             if self._meta(connection, "generation") != self.generation:
                 return []
-            rows = connection.execute(f"SELECT payload FROM results WHERE qualified=? ORDER BY {order} LIMIT ? OFFSET ?",
-                                      (int(qualified), limit, max(0, int(offset)))).fetchall()
+            where, parameters = self._result_filter(qualified, symbol, strategy)
+            if grouped:
+                sql = f"""SELECT payload FROM (SELECT *,ROW_NUMBER() OVER (
+                    PARTITION BY symbol,strategy,expiry ORDER BY {order}) AS position
+                    FROM results WHERE {where}) WHERE position=1 ORDER BY {order} LIMIT ? OFFSET ?"""
+            else:
+                sql = f"SELECT payload FROM results WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?"
+            rows = connection.execute(sql, (*parameters, limit, max(0, int(offset)))).fetchall()
             return [_unpack(row[0]) for row in rows]
+
+    @staticmethod
+    def _result_filter(qualified: bool, symbol: str, strategy: str):
+        clauses, parameters = ["qualified=?"], [int(qualified)]
+        for column, value in (("symbol", symbol), ("strategy", strategy)):
+            if value:
+                clauses.append(column + "=?")
+                parameters.append(value)
+        return " AND ".join(clauses), parameters
+
+    def result_count(self, *, grouped: bool = False, symbol: str = "", strategy: str = "") -> int:
+        with self._connect() as connection:
+            if self._meta(connection, "generation") != self.generation:
+                return 0
+            where, parameters = self._result_filter(True, symbol, strategy)
+            sql = (f"SELECT COUNT(*) FROM (SELECT 1 FROM results WHERE {where} GROUP BY symbol,strategy,expiry)"
+                   if grouped else f"SELECT COUNT(*) FROM results WHERE {where}")
+            return int(connection.execute(sql, parameters).fetchone()[0])
+
+    def result_options(self) -> dict[str, list[str]]:
+        with self._connect() as connection:
+            if self._meta(connection, "generation") != self.generation:
+                return {"symbols": [], "strategies": []}
+            return {name: [row[0] for row in connection.execute(
+                f"SELECT DISTINCT {column} FROM results WHERE qualified=1 ORDER BY {column}")]
+                for name, column in (("symbols", "symbol"), ("strategies", "strategy"))}
 
     def observations(self, symbols: list[str]) -> dict[str, LoadedSymbol]:
         if not symbols:
