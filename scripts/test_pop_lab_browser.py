@@ -327,10 +327,26 @@ def main() -> int:
                 assert observed["uploaderHints"] and all(item["text"] and
                     item["ratio"] >= 4.5 for item in observed["uploaderHints"]), observed
                 assert "E*TRADE PREVIEW ACCEPTED" not in driver.find_element(By.TAG_NAME, "body").text
-                driver.find_element(By.CSS_SELECTOR,
-                    '.st-key-pop_lab button[aria-label="Show/hide columns"]').click()
-                menu = WebDriverWait(driver, 20).until(lambda browser: browser.find_element(
-                    By.CSS_SELECTOR, '[data-testid="stDataFrameColumnVisibilityMenu"]'))
+                menu_selector = '[data-testid="stDataFrameColumnVisibilityMenu"]'
+                last_menu_click = 0.0
+                def open_column_menu(browser):
+                    nonlocal last_menu_click
+                    try:
+                        menus = browser.find_elements(By.CSS_SELECTOR, menu_selector)
+                        if menus:
+                            return menus[0] if menus[0].is_displayed() else False
+                        if time.monotonic() - last_menu_click < 1:
+                            return False
+                        button = browser.find_element(By.CSS_SELECTOR,
+                            '.st-key-pop_lab [data-testid="stDataFrame"] button[aria-label="Show/hide columns"]')
+                        browser.execute_script("arguments[0].scrollIntoView({block:'center'});", button)
+                        last_menu_click = time.monotonic()
+                        button.click()
+                        return False
+                    except (ElementClickInterceptedException, StaleElementReferenceException):
+                        return False
+                menu = WebDriverWait(driver, 20).until(open_column_menu,
+                    "Native column menu did not open after centered toolbar clicks")
                 strategy_label = menu.find_element(By.XPATH, './/label[normalize-space(.)="Strategy"]')
                 ActionChains(driver).move_to_element(strategy_label).perform()
                 menu_observed = driver.execute_script("""
