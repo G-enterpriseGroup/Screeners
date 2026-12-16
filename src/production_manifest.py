@@ -110,7 +110,7 @@ FEATURE_ROUTES = {
     "pop_lab": {
         "entry": "src/pop_lab_ui.py",
         "owner": "src/pop_lab_ui.py",
-        "support": ["src/pop_lab_math.py", "src/pop_lab_data.py", "src/pop_lab_scan.py", "src/vertical_options.py", "src/option_book.py", "src/etrade_client.py", "src/components/risk_book_state_v1/index.html"],
+        "support": ["src/pop_lab_math.py", "src/pop_lab_data.py", "src/pop_lab_scan.py", "src/pop_lab_jobs.py", "src/pop_lab_universe.py", "src/data/pop_lab_sp500.json", "src/vertical_options.py", "src/option_book.py", "src/etrade_client.py", "src/components/risk_book_state_v1/index.html"],
     },
     "option_book": {
         "entry": "src/option_book_ui.py",

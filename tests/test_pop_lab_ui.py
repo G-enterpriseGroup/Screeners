@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import math
+import tempfile
 import unittest
 from contextlib import nullcontext
 from dataclasses import replace
@@ -16,6 +17,7 @@ from zoneinfo import ZoneInfo
 from streamlit.testing.v1 import AppTest
 
 from src import pop_lab_ui as ui
+from src import pop_lab_jobs
 from src.pop_lab_data import LoadedSymbol, SpotQuote
 from src.pop_lab_math import Leg, PayoffLeg, evaluate_payoff
 from src.pop_lab_scan import Candidate, ScanResult
@@ -104,6 +106,27 @@ def _render_fixture():
 
 
 class PopLabUiTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory(prefix="pop-ui-jobs-")
+        self.addCleanup(directory.cleanup)
+        original = tempfile.mkdtemp
+        def job_directory(*args, **kwargs):
+            if str(kwargs.get("prefix", "")).startswith("raj-pop-"):
+                kwargs["dir"] = directory.name
+            return original(*args, **kwargs)
+        temporary_jobs = patch.object(pop_lab_jobs.tempfile, "mkdtemp", side_effect=job_directory)
+        temporary_jobs.start()
+        self.addCleanup(temporary_jobs.stop)
+
+    def _complete_job(self, app, *, limit=40):
+        for _ in range(limit):
+            self.assertFalse(app.exception, [repr(x) for x in app.exception])
+            job = app.session_state["_pop_job"]
+            if job.summary()["state"].startswith("COMPLETE"):
+                return job
+            app.run(timeout=30)
+        self.fail(f"UI job did not complete: {job.summary()}")
+
     def test_watchlist_text_and_defaults(self) -> None:
         state = ui._clean_state(None)
         self.assertEqual(state["settings"]["min_pop"], 85)
@@ -190,22 +213,12 @@ class PopLabUiTests(unittest.TestCase):
     def test_scan_distinguishes_no_scan_from_rejected_closing_quotes(self) -> None:
         def browser_loaded(vault: str):
             key = "_pop_state_" + ui._memory_key(vault)
-            return ui._clean_state(ui.st.session_state.get(key)), True
+            return ui._clean_state(ui.st.session_state.get(key, {"settings": {"allow_closing": False}})), True
 
-        quoted = datetime.now(ZoneInfo("America/New_York")) - timedelta(hours=5)
-        spot = SpotQuote("XSP", 706.62, "LAST", quoted, "CLOSING", "INDEX", None,
-                         ("stale quote", "unverified underlying quote status"))
-        loaded = LoadedSymbol("XSP", 706.62, (), (),
-                              ("underlying: stale quote", "underlying: unverified underlying quote status"),
-                              quoted, spot, (), False)
-        client = SimpleNamespace(is_offline=False)
+        client = ClosingResearchClient()
         globals()["_closing_client"] = client
         with patch.object(ui, "_load", side_effect=browser_loaded), \
-             patch.object(ui, "_MEMORY", return_value={"source": "empty"}), \
-             patch.object(ui, "load_symbol", return_value=loaded) as load, \
-             patch.object(ui, "scan_symbol", side_effect=lambda symbol, *_: ScanResult(
-                 (), 0, 0, ("No modeled same-expiration candidates from the verified chain",),
-                 symbol=symbol)):
+             patch.object(ui, "_MEMORY", return_value={"source": "empty"}):
             app = AppTest.from_string("from src.pop_lab_ui import render_pop_lab\n"
                                       "from tests.test_pop_lab_ui import _closing_client\n"
                                       "render_pop_lab(_closing_client, vault_key='closing-fixture')").run(timeout=20)
@@ -214,15 +227,19 @@ class PopLabUiTests(unittest.TestCase):
             self.assertFalse(app.error)
             try:
                 app.button(key="pop_run").click().run(timeout=30)
-                self.assertFalse(app.exception, [repr(item) for item in app.exception])
-                self.assertEqual(load.call_count, 6)
-                self.assertTrue(any("NO QUALIFYING TRADES" in item.value for item in app.error))
-                self.assertTrue(any("LIVE DATA UNAVAILABLE" in item.value and "CLOSING" in item.value
-                                    for item in app.warning))
-                self.assertTrue(any("E\\*TRADE" in item.value for item in app.warning))
+                job = self._complete_job(app)
+                summary = job.summary()
+                self.assertEqual(summary["state"], "COMPLETE WITH DATA GAPS")
+                self.assertEqual((summary["requested"], summary["tickers_failed"], summary["contracts"]), (6,6,0))
+                self.assertEqual(client.calls, [("quote", symbol) for symbol in ui.DEFAULT_WATCHLISTS["Cash-Settled Indexes"]])
+                self.assertFalse(job.query())
+                self.assertTrue(any("NO QUALIFYING TRADES IN COMPLETED COVERAGE" in item.value for item in app.info))
+                source_details = " ".join([item.value for item in app.caption] +
+                                          [frame.value.to_string() for frame in app.dataframe])
+                self.assertIn("unverified underlying quote status", source_details)
                 self.assertFalse(any("incomplete E*TRADE expiration coverage" in item.value
                                      for item in app.caption))
-                self.assertTrue(any("NO VALIDATED DATA" in item.value for item in app.markdown))
+                self.assertEqual(len([x for x in app.expander if x.label == "DATA DETAILS / SCAN COVERAGE"]), 1)
             finally:
                 del globals()["_closing_client"]
 
@@ -269,17 +286,17 @@ class PopLabUiTests(unittest.TestCase):
                  patch.object(ui, "_verified_gex", return_value="UNVERIFIED"):
                 app = AppTest.from_string(script).run(timeout=30)
                 app.button(key="pop_run").click().run(timeout=30)
-                self.assertFalse(app.exception, [repr(x) for x in app.exception])
+                job = self._complete_job(app)
                 self.assertEqual(_research_client.calls, [("quote", "XSP"), ("expirations", "XSP"), ("chain", "XSP")])
-                batch = app.session_state["_pop_batches"][0]
-                self.assertEqual(batch.contracts_analyzed, 6)
-                self.assertGreater(batch.evaluated, 0)
-                self.assertTrue(batch.candidates)
-                self.assertTrue(all(c.research_only for c in batch.candidates))
+                self.assertEqual(job.summary()["contracts"], 6)
+                self.assertGreater(job.summary()["evaluated"], 0)
+                self.assertGreater(job.summary()["qualified"], 0)
+                self.assertTrue(job.query())
+                self.assertTrue(all(c.research_only for c in job.query()))
                 self.assertTrue(any("AFTER-HOURS RESEARCH" in x.value and "NOT LIVE" in x.value for x in app.warning))
-                self.assertTrue(any("RESEARCH MATCH // NOT LIVE" in x.value for x in app.markdown))
                 self.assertTrue(any(_research_client.asof.strftime("%Y-%m-%d") in x.value for x in app.caption))
-                self.assertTrue(app.get("plotly_chart"))
+                self.assertFalse(app.get("plotly_chart"))
+                self.assertTrue(any("QUALIFYING MATCHES" in item.value for item in app.subheader))
                 self.assertFalse(any(x.key == "pop_preview_order" for x in app.button))
                 sources = [d.value for d in app.dataframe if "Contract timestamp" in d.value.columns]
                 self.assertEqual(len(sources), 1)
@@ -287,24 +304,156 @@ class PopLabUiTests(unittest.TestCase):
                 self.assertTrue(any("Data" in d.value and d.value["Data"].str.contains("NOT LIVE").all()
                                     for d in app.dataframe))
                 calls = list(_research_client.calls)
-                app.button(key="pop_preset_95").click().run(timeout=30)
+                next(x for x in app.get("toggle") if x.key == "pop_show_analysis").set_value(True).run(timeout=30)
                 self.assertFalse(app.exception, [repr(x) for x in app.exception])
+                self.assertTrue(app.get("plotly_chart"))
+                self.assertEqual(_research_client.calls, calls)
+                next(x for x in app.get("toggle") if x.key == "pop_show_analysis").set_value(False).run(timeout=30)
+                generation = job.generation
+                app.button(key="pop_preset_95").click().run(timeout=30)
+                job = self._complete_job(app)
+                self.assertNotEqual(job.generation, generation)
+                self.assertEqual(job.settings()["min_pop"], 95)
                 self.assertEqual(_research_client.calls, calls)
                 # A pricing edit recomputes from the same research inputs, never retimes them as live.
                 app.selectbox(key="pop_control_pricing_0").select("Midpoint").run(timeout=30)
-                self.assertFalse(app.exception, [repr(x) for x in app.exception])
-                self.assertTrue(all(c.research_only for c in app.session_state["_pop_batches"][0].candidates))
+                job = self._complete_job(app)
+                self.assertEqual(job.settings()["pricing"], "Midpoint")
+                self.assertTrue(all(c.research_only for c in job.query()+job.query(qualified=False)))
                 self.assertEqual(_research_client.calls, calls)
+                generation = job.generation
+                next(x for x in app.get("toggle") if x.key == "pop_control_assignment_free_0").set_value(False).run(timeout=30)
+                job = self._complete_job(app)
+                self.assertNotEqual(job.generation, generation)
+                self.assertFalse(job.settings()["assignment_free"])
+                self.assertEqual(_research_client.calls, calls)
+                generation = job.generation
                 next(x for x in app.get("toggle") if x.key == "pop_control_allow_closing_0").set_value(False).run(timeout=30)
-                self.assertFalse(app.exception, [repr(x) for x in app.exception])
-                self.assertNotIn("_pop_loaded", app.session_state)
-                self.assertFalse(any("RESEARCH MATCH" in x.value for x in app.markdown))
-                app.button(key="pop_run").click().run(timeout=30)
-                self.assertFalse(app.exception, [repr(x) for x in app.exception])
+                job = self._complete_job(app)
+                self.assertNotEqual(job.generation, generation)
+                self.assertFalse(job.settings()["allow_closing"])
                 self.assertEqual(_research_client.calls[len(calls):], [("quote", "XSP")])
-                self.assertFalse(any(c for b in app.session_state["_pop_batches"] for c in b.candidates))
+                self.assertFalse(job.query()+job.query(qualified=False))
+                self.assertFalse(any("QUALIFYING MATCHES" in item.value for item in app.subheader))
         finally:
             del globals()["_research_client"]
+
+    def test_old_default_etf_list_expands_without_overwriting_explicit_selections(self) -> None:
+        old = ["SPY", "QQQ", "IWM", "DIA", "GLD", "TLT", "XLF"]
+        full = ui.DEFAULT_WATCHLISTS["Liquid ETFs"]
+        self.assertGreater(len(full), len(old))
+        restored = ui._clean_state({"watchlists": {"Liquid ETFs": old},
+                                    "selected_list": "Liquid ETFs", "selected": old})
+        self.assertEqual(restored["watchlists"]["Liquid ETFs"], full)
+        self.assertEqual(restored["selected"], full)
+        for selected in ([], ["SPY"], ["TLT", "GLD"]):
+            preserved = ui._clean_state({"watchlists": {"Liquid ETFs": old},
+                                         "selected_list": "Liquid ETFs", "selected": selected})
+            self.assertEqual(preserved["selected"], selected)
+        customized = ui._clean_state({"watchlists": {"Liquid ETFs": ["SPY", "QQQ"]},
+                                      "selected_list": "Liquid ETFs", "selected": ["SPY"]})
+        self.assertEqual(customized["watchlists"]["Liquid ETFs"], ["SPY", "QQQ"])
+        self.assertEqual(customized["selected"], ["SPY"])
+
+    def test_broad_five_hundred_fifty_symbol_selection_and_exclusions_are_retained(self) -> None:
+        symbols = [f"T{i:04d}" for i in range(550)]
+        self.assertEqual(ui._tickers(",".join(symbols+symbols)), symbols)
+        initial = ui._clean_state({"watchlists": {"Broad UI": symbols},
+                                  "selected_list": "Broad UI", "selected": symbols})
+        def restored(vault):
+            return ui._clean_state(ui.st.session_state.get("_pop_state_" + ui._memory_key(vault), initial)), True
+        with patch.object(ui, "_load", side_effect=restored), patch.object(ui, "_MEMORY", return_value=None):
+            app = AppTest.from_string("from src.pop_lab_ui import render_pop_lab\n"
+                                      "render_pop_lab(None, vault_key='broad-ui')\n").run(timeout=30)
+            self.assertFalse(app.exception, [repr(x) for x in app.exception])
+            key = "_pop_state_" + ui._memory_key("broad-ui")
+            self.assertEqual(app.session_state[key]["selected"], symbols)
+            self.assertTrue(any("550 tickers selected" in x.value for x in app.caption))
+            editor = next(x for x in app.expander if x.label == "EDIT SCAN TICKERS")
+            self.assertFalse(editor.proto.expanded)
+            app.multiselect(key="pop_exclude_Broad UI").set_value([symbols[0], symbols[-1]]).run(timeout=30)
+            self.assertFalse(app.exception, [repr(x) for x in app.exception])
+            self.assertEqual(app.session_state[key]["selected"], symbols[1:-1])
+            self.assertEqual(len(app.session_state[key]["watchlists"]["Broad UI"]), 550)
+            app.run(timeout=30)
+            self.assertEqual(app.session_state[key]["selected"], symbols[1:-1])
+            self.assertNotIn("_pop_job", app.session_state)
+
+    def test_pause_button_stops_all_reads_and_resume_keeps_the_same_job(self) -> None:
+        initial = ui._clean_state({"watchlists": {"Cash-Settled Indexes": ["XSP", "MRUT"]},
+                                  "selected": ["XSP", "MRUT"], "settings": {"min_pop":60, "min_rr":0}})
+        def restored(vault):
+            return ui._clean_state(ui.st.session_state.get("_pop_state_" + ui._memory_key(vault), initial)), True
+        globals()["_paused_research_client"] = ClosingResearchClient()
+        client = globals()["_paused_research_client"]
+        try:
+            with patch.object(ui, "_load", side_effect=restored), patch.object(ui, "_MEMORY", return_value=None):
+                app = AppTest.from_string("from src.pop_lab_ui import render_pop_lab\n"
+                                          "from tests.test_pop_lab_ui import _paused_research_client\n"
+                                          "render_pop_lab(_paused_research_client, vault_key='paused-ui')\n").run(timeout=30)
+                app.button(key="pop_run").click().run(timeout=30)
+                self.assertFalse(app.exception, [repr(x) for x in app.exception])
+                job = app.session_state["_pop_job"]
+                self.assertEqual(job.summary()["state"], "RUNNING")
+                before = list(client.calls)
+                attempted = job.summary()["attempted"]
+                app.button(key="pop_pause").click().run(timeout=30)
+                self.assertFalse(app.exception, [repr(x) for x in app.exception])
+                self.assertEqual(job.summary()["state"], "PAUSED")
+                for _ in range(3):
+                    app.run(timeout=30)
+                self.assertEqual(client.calls, before)
+                self.assertEqual(job.summary()["attempted"], attempted)
+                self.assertEqual(app.button(key="pop_pause").label, "RESUME")
+                generation = job.generation
+                app.button(key="pop_preset_70").click().run(timeout=30)
+                self.assertFalse(app.exception, [repr(x) for x in app.exception])
+                job = app.session_state["_pop_job"]
+                self.assertNotEqual(job.generation, generation)
+                self.assertEqual(job.summary()["state"], "PAUSED")
+                self.assertEqual(job.settings()["min_pop"], 70)
+                self.assertEqual(client.calls, before)
+                app.run(timeout=30)
+                self.assertEqual(client.calls, before)
+                app.button(key="pop_pause").click().run(timeout=30)
+                resumed = self._complete_job(app)
+                self.assertEqual(resumed.generation, job.generation)
+                self.assertEqual(resumed.summary()["requested"], 2)
+                self.assertEqual(resumed.summary()["done"], 2)
+                self.assertEqual(len(client.calls), 6)
+        finally:
+            del globals()["_paused_research_client"]
+
+    def test_american_research_labels_do_not_claim_closing_quote_provenance(self) -> None:
+        candidate, batch = _render_fixture()
+        american = replace(candidate, research_only=True,
+                           research_reasons=("American short options: expiration-only payoff; interim assignment loss is not bounded",),
+                           legs=tuple(replace(leg, exercise_style="AMERICAN", settlement="PHYSICAL") for leg in candidate.legs))
+        closing = replace(candidate, research_only=True, quotes=tuple(SimpleNamespace(**{
+            **vars(q), "research_only":True, "quote_type":"CLOSING"}) for q in candidate.quotes))
+        self.assertIn("AMERICAN ASSIGNMENT RISK", ui._rows([american]).loc[0,"Data"])
+        self.assertNotIn("CLOSING", ui._rows([american]).loc[0,"Data"])
+        self.assertIn("CLOSING SNAPSHOT // NOT LIVE", ui._rows([closing]).loc[0,"Data"])
+        settings = {**ui.DEFAULT_SETTINGS, "min_pop":60, "min_rr":0, "assignment_free":False, "cash_only":False,
+                    "allow_closing":False}
+        with patch.object(ui.st, "session_state", {}):
+            self.assertFalse(ui._reasons(american, settings))
+        globals()["_american_ui_fixture"] = (american, replace(batch, candidates=(american,)))
+        numerical = SimpleNamespace(pop=.86, pop_disagreement_pp=0., samples=100,
+                                    consistent_at_99_percent=True)
+        try:
+            with patch.object(ui, "_verified_gex", return_value="UNVERIFIED"), \
+                 patch.object(ui, "_show_chart"), patch.object(ui, "_selected_checks", return_value=(numerical,None)):
+                app = AppTest.from_string("from src.pop_lab_ui import _show_results, _clean_state\n"
+                                          "from tests.test_pop_lab_ui import _american_ui_fixture\n"
+                                          "candidate,batch=_american_ui_fixture\n"
+                                          "_show_results(None,_clean_state({'settings':{'min_pop':60,'min_rr':0,'assignment_free':False,'cash_only':False,'allow_closing':False}}),[batch],None)\n").run(timeout=30)
+            self.assertFalse(app.exception, [repr(x) for x in app.exception])
+            self.assertTrue(any("EXPIRATION-ONLY RESEARCH" in x.value for x in app.warning))
+            self.assertFalse(any("AFTER-HOURS" in x.value for x in app.warning))
+            self.assertFalse(any(x.key == "pop_preview_order" for x in app.button))
+        finally:
+            del globals()["_american_ui_fixture"]
 
     def test_research_preview_entry_points_never_call_the_broker(self) -> None:
         candidate, _ = _render_fixture()
@@ -333,16 +482,108 @@ class PopLabUiTests(unittest.TestCase):
         self.assertTrue(any("NO VALIDATED CONTRACTS" in m for m in messages))
         self.assertFalse(any("LIVE DATA UNAVAILABLE" in m for m in messages))
 
+    def test_results_precede_one_collapsed_source_and_coverage_audit(self) -> None:
+        candidate, batch = _render_fixture()
+        candidate = replace(candidate, research_only=True)
+        diagnostic = "2026-12-18: strike scope capped at 18 nearest per type"
+        batch = replace(batch, candidates=(candidate,), diagnostics=(diagnostic,))
+        asof = candidate.analysis.valuation_time - timedelta(hours=8)
+        spot = SpotQuote("XSP", candidate.spot, "LAST", asof, "CLOSING", "INDX", None,
+                         research_only=True)
+        loaded = LoadedSymbol("XSP", candidate.spot, candidate.quotes, (), (), asof,
+                              spot, (), research_only=True)
+        warning = "XSP // 2026-12-18: option chain: stale quote"
+        global _details_fixture
+        _details_fixture = (batch, loaded, (warning, warning))
+        script = ("import streamlit as st\n"
+                  "from src.pop_lab_ui import _show_results, _clean_state\n"
+                  "from tests.test_pop_lab_ui import _details_fixture\n"
+                  "batch, loaded, warnings = _details_fixture\n"
+                  "st.session_state['_pop_loaded'] = {'XSP': loaded}\n"
+                  "st.session_state['_pop_load_warnings'] = warnings\n"
+                  "_show_results(None, _clean_state({'settings': {'min_pop':60, 'min_rr':0}}), [batch], loaded.data_updated)\n")
+        numerical = SimpleNamespace(pop=.86, pop_disagreement_pp=0., samples=100,
+                                    consistent_at_99_percent=True)
+        try:
+            with patch.object(ui, "_verified_gex", return_value="UNVERIFIED"), \
+                 patch.object(ui, "_show_chart"), \
+                 patch.object(ui, "_selected_checks", return_value=(numerical, None)):
+                app = AppTest.from_string(script).run(timeout=20)
+            self.assertFalse(app.exception, [repr(x) for x in app.exception])
+            details = [block for block in app.expander if block.label == "DATA DETAILS / SCAN COVERAGE"]
+            self.assertEqual(len(details), 1)
+            details = details[0]
+            self.assertFalse(details.proto.expanded)
+            self.assertEqual([item.type for item in details if item.type == "expander"], ["expander"])
+            audit_captions = [item.value for item in details.get("caption")]
+            for source_line in (warning, "XSP // " + diagnostic):
+                self.assertEqual(audit_captions.count(source_line), 1)
+                self.assertEqual([item.value for item in app.caption].count(source_line), 1)
+            timestamps = [text for text in audit_captions if "oldest recorded input:" in text]
+            self.assertEqual(len(timestamps), 1)
+            self.assertIn(ui._source_time(asof), timestamps[0])
+            self.assertEqual(sum("oldest recorded input:" in item.value for item in app.caption), 1)
+            self.assertTrue(any("Contract timestamp" in frame.value.columns for frame in details.get("dataframe")))
+            elements = list(app.main)
+            metrics_index = next(i for i, item in enumerate(elements)
+                                 if item.type == "markdown" and "Tickers scanned" in item.value)
+            table_index = next(i for i, item in enumerate(elements)
+                               if item.type == "dataframe" and "Data" in item.value.columns)
+            selected_index = next(i for i, item in enumerate(elements)
+                                  if item.type == "selectbox" and item.key == "pop_selected_result")
+            details_index = next(i for i, item in enumerate(elements) if item is details)
+            self.assertLess(metrics_index, table_index)
+            self.assertTrue(all(item.type in {"subheader", "dataframe"}
+                                for item in elements[metrics_index + 1:table_index + 1]))
+            self.assertLess(table_index, selected_index)
+            self.assertLess(selected_index, details_index)
+            self.assertEqual(len(app.warning), 1)
+            self.assertIn("NOT LIVE", app.warning[0].value)
+        finally:
+            del globals()["_details_fixture"]
+
+    def test_empty_scan_keeps_diagnostics_once_in_collapsed_details(self) -> None:
+        diagnostic = "No modeled same-expiration candidates from the verified chain"
+        warning = "XSP // 2026-12-18: option chain: stale quote"
+        global _empty_details_fixture
+        _empty_details_fixture = (ScanResult((), 0, 0, (diagnostic,), symbol="XSP"), warning)
+        script = ("import streamlit as st\n"
+                  "from src.pop_lab_ui import _show_results, _clean_state\n"
+                  "from tests.test_pop_lab_ui import _empty_details_fixture\n"
+                  "batch, warning = _empty_details_fixture\n"
+                  "st.session_state['_pop_last_run'] = 1\n"
+                  "st.session_state['_pop_load_warnings'] = (warning, warning)\n"
+                  "_show_results(None, _clean_state(None), [batch], None)\n")
+        try:
+            app = AppTest.from_string(script).run(timeout=20)
+            self.assertFalse(app.exception, [repr(x) for x in app.exception])
+            self.assertEqual(len(app.expander), 1)
+            details = app.expander[0]
+            self.assertEqual(details.label, "DATA DETAILS / SCAN COVERAGE")
+            self.assertFalse(details.proto.expanded)
+            expected = (warning, "XSP // " + diagnostic)
+            self.assertEqual([item.value for item in app.caption], list(expected))
+            self.assertEqual([item.value for item in details.get("caption")], list(expected))
+            self.assertTrue(any("No complete strategy" in item.value for item in details.get("markdown")))
+            elements = list(app.main)
+            metrics_index = next(i for i, item in enumerate(elements)
+                                 if item.type == "markdown" and "Tickers scanned" in item.value)
+            self.assertLess(metrics_index, next(i for i, item in enumerate(elements) if item is details))
+        finally:
+            del globals()["_empty_details_fixture"]
+
     def test_research_cached_age_is_separate_from_filter_and_expiry_failure(self) -> None:
         candidate, _ = _render_fixture()
         old = replace(candidate.analysis, valuation_time=candidate.analysis.valuation_time - timedelta(hours=8))
-        research = replace(candidate, research_only=True, analysis=old)
+        closing_quotes = tuple(SimpleNamespace(**{**vars(q), "research_only": True, "quote_type": "CLOSING"}) for q in candidate.quotes)
+        research = replace(candidate, research_only=True, analysis=old, quotes=closing_quotes)
         settings = {**ui.DEFAULT_SETTINGS, "min_pop": 60, "min_rr": 0}
         with patch.object(ui.st, "session_state", {}):
             self.assertFalse(ui._reasons(research, settings))
             self.assertIn("Closing-quote research is disabled; run a live scan",
                           ui._reasons(research, {**settings, "allow_closing": False}))
-            self.assertIn("Modeled result is stale; rescan for current quotes", ui._reasons(replace(research, research_only=False), settings))
+            live = replace(research, research_only=False, quotes=candidate.quotes)
+            self.assertIn("Modeled result is stale; rescan for current quotes", ui._reasons(live, settings))
             settled = replace(research, analysis=replace(old, settlement_time=old.valuation_time))
             self.assertIn("Contract has settled or expired", ui._reasons(settled, settings))
 
@@ -370,7 +611,7 @@ class PopLabUiTests(unittest.TestCase):
                   "    st.session_state['_pop_batches'] = [batch]\n"
                   "    st.session_state['_pop_loaded'] = {'XSP': type('Loaded', (), {'quote_rows': candidate.quotes, 'spot_quote': type('Spot', (), {'quote_time': candidate.analysis.valuation_time, 'quote_status': 'REALTIME', 'earnings_date': None})(), 'spot': candidate.spot, 'snapshots': (), 'data_updated': candidate.analysis.valuation_time, 'complete': True})()}\n"
                   "    st.session_state['_pop_scope'] = '" + scope + "'\n"
-                  "    st.session_state['_pop_math_signature'] = ('Natural', 'Automatic', 0.65, 0.0)\n"
+                  "    st.session_state['_pop_math_signature'] = ('Natural', 'Automatic', 0.65, 0.0, True)\n"
                   "render_pop_lab(_test_client, vault_key='synthetic-fixture')\n")
         global _test_client
         _test_client = mock_client

@@ -14,13 +14,21 @@ until their interim exercise, mark-to-market and margin risks can be bounded.
 from __future__ import annotations
 
 import itertools
+import hashlib
+import json
 import math
+from bisect import bisect_left, bisect_right
+from collections import Counter, deque
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from typing import Any, Callable, Sequence
+from zoneinfo import ZoneInfo
 
 from src.pop_lab_math import Leg, analyze
 from src.vertical_options import validate_vertical
+
+
+_ET = ZoneInfo("America/New_York")
 
 
 # ==============================
@@ -52,6 +60,7 @@ class Candidate:
     reliability_notes: tuple[str, ...] = ()
     execution_score: float = 0.0
     research_only: bool = False
+    research_reasons: tuple[str, ...] = ()
 
     @property
     def effective_reward_risk(self) -> float | None:
@@ -66,6 +75,26 @@ class ScanResult:
     diagnostics: tuple[str, ...]
     truncated: bool = False
     symbol: str = ""
+
+
+@dataclass(frozen=True)
+class ScanPage:
+    """A finite work quantum, with no final strike or combination cutoff.
+
+    Work counters are per page. ``contracts_analyzed`` describes the complete
+    unique modelable input inventory and must not be summed across pages.
+    """
+    candidates: tuple[Candidate, ...]
+    next_cursor: dict[str, Any] | None
+    attempted: int
+    prefiltered: int
+    evaluated: int
+    contracts_analyzed: int
+    diagnostics: tuple[str, ...]
+    rejection_counts: tuple[tuple[str, int], ...]
+    complete: bool
+    symbol: str = ""
+    contract_rejection_counts: tuple[tuple[str, int], ...] = ()
 
 
 def _finite(value: Any) -> float | None:
@@ -406,13 +435,15 @@ def scan_symbol(
     called exhaustive after source or candidate bounding; diagnostics disclose
     every such boundary.  Filtering the returned candidates is pure and cheap.
     """
+    if valuation_time.tzinfo is None:
+        raise ValueError("Valuation timestamp must include a timezone")
     symbol = str(symbol or "").strip().upper()
     spot_value = _finite(spot)
     if not symbol or spot_value is None or spot_value <= 0:
         return ScanResult((), 0, 0, ("Underlying quote unavailable",), symbol=symbol)
     diagnostics: list[str] = []
     if not settings.get("assignment_free", True):
-        diagnostics.append("American short options remain excluded: interim assignment and stock exposure lack a verified loss cap")
+        diagnostics.append("American short options are expiration-only research: interim assignment and stock exposure lack a verified loss cap")
     source = list(rows)
     rejected = [row for row in source if not _quote_is_modelable(row)]
     valid = [row for row in source if _quote_is_modelable(row)]
@@ -430,7 +461,8 @@ def scan_symbol(
     selected_names = ({selected} if isinstance(selected, str) else set(selected)) if selected and selected != "Automatic" else None
     is_index = bool(settings.get("is_index", False))
     earnings_date = settings.get("earnings_date")
-    eligible_expiries = [expiry for expiry in expiries if dte_min <= (expiry - valuation_time.date()).days <= dte_max]
+    market_date = valuation_time.astimezone(_ET).date()
+    eligible_expiries = [expiry for expiry in expiries if dte_min <= (expiry - market_date).days <= dte_max]
     expiry_budget = max(1, MAX_COMBINATIONS_PER_SYMBOL // max(1, len(eligible_expiries)))
     strategy_budget = max(1, expiry_budget // (len(selected_names) if selected_names else 9))
     for expiry in eligible_expiries:
@@ -496,10 +528,7 @@ def scan_symbol(
                     pricing=str(settings.get("pricing", "natural")).lower(),
                     fee_dollars=estimated_fees,
                     slippage_dollars=estimated_slippage,
-                    # Every enumerated short is kept assignment-free even if
-                    # the display filter is relaxed: early assigned shares
-                    # would invalidate this module's across-time risk cap.
-                    assignment_free_only=True,
+                    assignment_free_only=bool(settings.get("assignment_free", True)),
                 )
             except (ValueError, TypeError, ArithmeticError) as exc:
                 description = str(exc).split(";", 1)[0][:100]
@@ -515,18 +544,26 @@ def scan_symbol(
             composite_score = _score(analysis, liquidity_score, reliability_score,
                                      execution_score, float(settings.get("max_risk", 500)), legs)
             research_only = any(_value(q, "research_only", False) for q in quotes)
+            research_reasons = ()
+            if any(leg.action == "SELL" and leg.exercise_style == "AMERICAN" for leg in legs):
+                research_only = True
+                research_reasons = ("American short options: expiration-only payoff; early assignment/interim losses are not bounded",)
+                reliability_score = min(50.0, max(0.0, reliability_score - 30))
+                reliability_notes = (*reliability_notes, *research_reasons)
+                composite_score = _score(analysis, liquidity_score, reliability_score,
+                                         execution_score, float(settings.get("max_risk", 500)), legs)
             provisional = Candidate(symbol, spot_value, name, expiry, legs, analysis,
                                     composite_score, (), atm_iv,
                                     expected_move, liquidity_score, quotes,
                                     _net_greeks(legs), earnings_date, is_index,
                                     reliability_score, reliability_notes, execution_score,
-                                    research_only)
+                                    research_only, research_reasons)
             reasons = qualification(provisional, settings)
             results.append(Candidate(symbol, spot_value, name, expiry, legs, analysis,
                                      provisional.score, reasons, atm_iv, expected_move,
                                      liquidity_score, quotes, provisional.net_greeks,
                                      earnings_date, is_index, reliability_score,
-                                     reliability_notes, execution_score, research_only))
+                                     reliability_notes, execution_score, research_only, research_reasons))
     if truncated:
         diagnostics.append(f"Scan incomplete: bounded to {MAX_COMBINATIONS_PER_SYMBOL} attempted combinations per symbol, spread across {len(eligible_expiries)} expirations and strategies")
     for reason, count in sorted(skipped_models.items(), key=lambda item: -item[1])[:5]:
@@ -546,3 +583,314 @@ def scan_symbol(
         results = adjusted
     results.sort(key=lambda c: (bool(c.reasons), -c.score, -(float(_number_from_analysis(c.analysis, "expected_value") or 0))))
     return ScanResult(tuple(results), evaluated, len(valid), tuple(diagnostics), truncated, symbol)
+
+
+# ==============================
+# RESUMABLE FULL-STRIKE WORK PAGES
+# ==============================
+def _pair_at(size: int, ordinal: int) -> tuple[int, int]:
+    """Unrank a two-combination without replaying earlier pairs."""
+    low, high = 0, size - 1
+    while low < high:
+        middle = (low + high + 1) // 2
+        before = middle * (2 * size - middle - 1) // 2
+        if before <= ordinal:
+            low = middle
+        else:
+            high = middle - 1
+    before = low * (2 * size - low - 1) // 2
+    return low, low + 1 + ordinal - before
+
+
+def _deep_leg_rejection(q: Any, settings: dict[str, Any]) -> str | None:
+    oi, volume = _finite(q.open_interest), _finite(q.volume)
+    if oi is None or oi < float(settings.get("min_oi", 100)):
+        return "Open interest below selected minimum or unavailable"
+    if volume is None or volume < float(settings.get("min_volume", 20)):
+        return "Option volume below selected minimum or unavailable"
+    maximum_spread = _finite(settings.get("max_spread"))
+    if maximum_spread is not None and q.ask - q.bid > maximum_spread + 1e-9:
+        return "Bid/ask spread above selected maximum"
+    if settings.get("cash_only", False) and q.settlement != "CASH":
+        return "Cash settlement unverified or unavailable"
+    return None
+
+
+def _deep_units(rows: Sequence[Any], spot: float, valuation_time: datetime,
+                settings: dict[str, Any]):
+    """Prepare O(input contracts) inventory; never allocate all leg combinations."""
+    diagnostics = []
+    unique = {}
+    conflicts = set()
+    for row in rows:
+        if not _quote_is_modelable(row):
+            continue
+        identity = (row.expiration, str(_value(row, "root_symbol", "")), row.kind,
+                    row.strike, str(_value(row, "osi_key", "") or ""))
+        if identity in unique and repr(unique[identity]) != repr(row):
+            conflicts.add(identity)
+        else:
+            unique[identity] = row
+    for identity in conflicts:
+        unique.pop(identity, None)
+    if conflicts:
+        diagnostics.append(f"{len(conflicts)} conflicting duplicate contract identities excluded")
+    valid = [row for _, row in sorted(unique.items(), key=lambda item: repr(item[0]))]
+    contract_rejections = Counter()
+    groups = {}
+    minimum = int(settings.get("min_dte", 1) or 0)
+    maximum = int(settings.get("max_dte", 45) or 45)
+    market_date = valuation_time.astimezone(_ET).date()
+    for row in valid:
+        if not minimum <= (row.expiration - market_date).days <= maximum:
+            continue
+        settlement = _value(row, "settlement_time")
+        root = str(_value(row, "root_symbol", "") or "")
+        if not root or not isinstance(settlement, datetime) or settlement.tzinfo is None or settlement <= valuation_time:
+            diagnostics.append(f"{row.expiration} / {root or 'UNKNOWN'}: verified future settlement unavailable")
+            continue
+        groups.setdefault((row.expiration, root, settlement), []).append(row)
+    selected = settings.get("strategy", settings.get("strategies", "Automatic"))
+    names = None if selected == "Automatic" or not selected else ({selected} if isinstance(selected, str) else set(selected))
+    units = []
+    for key, contracts in sorted(groups.items()):
+        eligible = []
+        for row in contracts:
+            reason = _deep_leg_rejection(row, settings)
+            if reason:
+                contract_rejections[reason] += 1
+            else:
+                eligible.append(row)
+        puts = sorted((q for q in eligible if q.kind == "PUT"), key=lambda q: (q.strike, str(q.osi_key)))
+        calls = sorted((q for q in eligible if q.kind == "CALL"), key=lambda q: (q.strike, str(q.osi_key)))
+        atm_pair = _atm_pair(contracts, spot)
+        if (not puts and not calls) or atm_pair is None:
+            diagnostics.append(f"{key[0]} / {key[1]}: paired ATM call/put implied volatility unavailable")
+            continue
+        base = {"puts": puts, "calls": calls, "expiry": key[0], "settlement": key[2], "atm_pair": atm_pair,
+                "put_lookup": {round(q.strike, 8): q for q in puts},
+                "call_lookup": {round(q.strike, 8): q for q in calls}}
+        call_pairs, put_pairs = len(calls) * (len(calls) - 1) // 2, len(puts) * (len(puts) - 1) // 2
+        shared = []
+        puts_by_strike, calls_by_strike = {}, {}
+        for i, row in enumerate(puts):
+            puts_by_strike.setdefault(row.strike, []).append(i)
+        for i, row in enumerate(calls):
+            calls_by_strike.setdefault(row.strike, []).append(i)
+        for strike in sorted(puts_by_strike.keys() & calls_by_strike.keys()):
+            shared.extend(itertools.product(puts_by_strike[strike], calls_by_strike[strike]))
+        otm_puts = [row for row in puts if row.strike <= spot]
+        otm_calls = [row for row in calls if row.strike >= spot]
+        condor_count = (len(otm_puts) * (len(otm_puts) - 1) // 2) * (len(otm_calls) * (len(otm_calls) - 1) // 2)
+        fly_blocks, fly_ends, fly_count = [], [], 0
+        put_strikes, call_strikes = [q.strike for q in puts], [q.strike for q in calls]
+        for put_i, call_i in shared:
+            center = puts[put_i].strike
+            lower_count = bisect_left(put_strikes, center)
+            upper_start = bisect_right(call_strikes, center)
+            count = lower_count * (len(calls) - upper_start)
+            if count:
+                fly_blocks.append((put_i, call_i, lower_count, upper_start))
+                fly_count += count
+                fly_ends.append(fly_count)
+        families = (
+            ("Bull call debit spread", "call_debit", call_pairs),
+            ("Bear call credit spread", "call_credit", call_pairs),
+            ("Bear put debit spread", "put_debit", put_pairs),
+            ("Bull put credit spread", "put_credit", put_pairs),
+            ("Long straddle", "straddle", len(shared)),
+            ("Long strangle", "strangle", len(puts) * len(calls)),
+            ("Defined-risk butterfly", "call_fly", call_pairs),
+            ("Defined-risk butterfly", "put_fly", put_pairs),
+            ("Iron condor", "condor", condor_count),
+            ("Iron butterfly", "iron_fly", fly_count),
+        )
+        for name, family, count in families:
+            if count and (names is None or name in names):
+                units.append({**base, "name": name, "family": family, "count": count,
+                              "shared": shared, "otm_puts": otm_puts, "otm_calls": otm_calls,
+                              "fly_blocks": fly_blocks, "fly_ends": fly_ends})
+    if names is None or "Iron condor" in names:
+        diagnostics.append("Iron condors cover every returned OTM wing pair; short put <= spot <= short call")
+    if not units:
+        diagnostics.append("No supported strategy work from the validated contracts and selected strategy/DTE scope")
+    return units, valid, list(dict.fromkeys(diagnostics)), contract_rejections
+
+
+def _deep_spec(unit: dict[str, Any], ordinal: int):
+    puts, calls, family = unit["puts"], unit["calls"], unit["family"]
+    quantities = (1, 1)
+    if family in {"call_debit", "call_credit", "put_debit", "put_credit", "call_fly", "put_fly"}:
+        source = calls if family.startswith("call") else puts
+        i, j = _pair_at(len(source), ordinal)
+        low, high = source[i], source[j]
+        if low.strike == high.strike:
+            return None
+        if family.endswith("fly"):
+            lookup = unit["call_lookup"] if family.startswith("call") else unit["put_lookup"]
+            upper = lookup.get(round(2 * high.strike - low.strike, 8))
+            if upper is None:
+                return None
+            return (low, high, upper), ("BUY", "SELL", "BUY"), (1, 2, 1)
+        quotes = (low, high) if family in {"call_debit", "put_credit"} else (high, low)
+        return quotes, ("BUY", "SELL"), quantities
+    if family == "straddle":
+        i, j = unit["shared"][ordinal]
+        return (puts[i], calls[j]), ("BUY", "BUY"), quantities
+    if family == "strangle":
+        i, j = divmod(ordinal, len(calls))
+        return ((puts[i], calls[j]), ("BUY", "BUY"), quantities) if puts[i].strike < calls[j].strike else None
+    if family == "condor":
+        p, c = unit["otm_puts"], unit["otm_calls"]
+        call_count = len(c) * (len(c) - 1) // 2
+        put_rank, call_rank = divmod(ordinal, call_count)
+        pi, pj = _pair_at(len(p), put_rank)
+        ci, cj = _pair_at(len(c), call_rank)
+        quotes = p[pi], p[pj], c[ci], c[cj]
+        if not quotes[0].strike < quotes[1].strike < quotes[2].strike < quotes[3].strike:
+            return None
+        return quotes, ("BUY", "SELL", "SELL", "BUY"), (1, 1, 1, 1)
+    block = bisect_right(unit["fly_ends"], ordinal)
+    offset = ordinal - (unit["fly_ends"][block - 1] if block else 0)
+    put_i, call_i, lower_count, upper_start = unit["fly_blocks"][block]
+    lower, upper = divmod(offset, len(calls) - upper_start)
+    return (puts[lower], puts[put_i], calls[call_i], calls[upper_start + upper]), ("BUY", "SELL", "SELL", "BUY"), (1, 1, 1, 1)
+
+
+def _deep_prefilter(name: str, quotes: tuple[Any, ...], sides: tuple[str, ...],
+                    quantities: tuple[int, ...], settings: dict[str, Any]) -> str | None:
+    """Only exact necessary conditions; no POP, strike-distance or rank approximation."""
+    for q in quotes:
+        reason = _deep_leg_rejection(q, settings)
+        if reason:
+            return reason
+    if settings.get("assignment_free", True) and any(
+        side == "SELL" and q.exercise_style != "EUROPEAN" for q, side in zip(quotes, sides)
+    ):
+        return "Short option has early assignment risk or unknown exercise style"
+    midpoint = str(settings.get("pricing", "Natural")).lower() == "midpoint"
+    premium = sum((1 if side == "BUY" else -1) * quantity * (
+        (q.bid + q.ask) / 2 if midpoint else (q.ask if side == "BUY" else q.bid))
+        for q, side, quantity in zip(quotes, sides, quantities))
+    if (("credit" in name.lower() or name in {"Iron condor", "Iron butterfly"}) and premium >= 0
+            or ("debit" in name.lower() or name == "Defined-risk butterfly") and premium <= 0):
+        return "Selected premium does not match the strategy debit/credit structure"
+    contract_count = sum(quantities)
+    fees = contract_count * 2 * float(settings.get("fee_per_contract", .65) or 0)
+    slippage = contract_count * float(settings.get("slippage_per_contract", 0) or 0)
+    points = {0.0, *(q.strike for q in quotes)}
+    values = []
+    for price in points:
+        payoff = -premium * 100 - fees - slippage
+        for q, side, quantity in zip(quotes, sides, quantities):
+            intrinsic = max(price - q.strike if q.kind == "CALL" else q.strike - price, 0)
+            payoff += (1 if side == "BUY" else -1) * quantity * intrinsic * 100
+        values.append(payoff)
+    risk = -min(values)
+    budget = float(settings.get("max_risk", 500))
+    # Leave floating-point boundary cases to exact model qualification.
+    tolerance = max(1e-9, abs(risk) * 1e-10, abs(budget) * 1e-10)
+    if risk <= 0 or risk > budget + tolerance:
+        return "Maximum expiration loss above selected budget or invalid"
+    relax = settings.get("mode") == "High Probability Mode" and settings.get("relax_rr", False)
+    tail = sum((1 if side == "BUY" else -1) * quantity for q, side, quantity in zip(quotes, sides, quantities) if q.kind == "CALL")
+    ratio = math.inf if tail > 0 and name in {"Long straddle", "Long strangle"} else max(values) / risk
+    minimum_ratio = float(settings.get("min_rr", 2))
+    if not relax and ratio + max(1e-9, abs(ratio) * 1e-10) < minimum_ratio:
+        return "Reward/risk below selected minimum"
+    return None
+
+
+def scan_page(symbol: str, spot: float, rows: Sequence[Any], valuation_time: datetime,
+              settings: dict[str, Any], *, cursor: dict[str, Any] | None = None,
+              max_attempts: int = 500) -> ScanPage:
+    """Advance all-strike strategy work without a total combination cutoff.
+
+    The JSON cursor fingerprints fixed inputs/settings/model time. Each page
+    checks at most ``max_attempts`` structural slots, fairly alternating every
+    active expiration/root/family. A partial page is never an exhaustive scan.
+    """
+    if type(max_attempts) is not int or max_attempts < 1:
+        raise ValueError("max_attempts must be a positive integer")
+    if valuation_time.tzinfo is None:
+        raise ValueError("Valuation timestamp must include a timezone")
+    symbol = str(symbol or "").strip().upper()
+    value = _finite(spot)
+    if not symbol or value is None or value <= 0:
+        return ScanPage((), None, 0, 0, 0, 0, ("Underlying quote unavailable",), (), True, symbol)
+    units, valid, diagnostics, contract_rejections = _deep_units(rows, value, valuation_time, settings)
+    signature = hashlib.sha256(json.dumps((symbol, value, valuation_time.isoformat(), settings,
+        [repr(row) for row in valid]), sort_keys=True, default=str).encode()).hexdigest()
+    if cursor is not None:
+        if (not isinstance(cursor, dict) or cursor.get("version") != 1 or cursor.get("scope") != signature
+                or not isinstance(cursor.get("positions"), list) or len(cursor["positions"]) != len(units)
+                or any(type(n) is not int or not 0 <= n <= unit["count"] for n, unit in zip(cursor["positions"], units))
+                or type(cursor.get("next")) is not int or not 0 <= cursor["next"] < max(1, len(units))):
+            raise ValueError("Scan cursor does not match the fixed source, settings or valuation snapshot")
+        positions = list(cursor["positions"])
+        start = cursor["next"]
+    else:
+        positions, start = [0] * len(units), 0
+    if cursor is None:
+        diagnostics.extend(f"{count} contracts excluded before combinations: {reason}"
+                           for reason, count in sorted(contract_rejections.items()))
+    active = deque(i for i in (*range(start, len(units)), *range(start)) if positions[i] < units[i]["count"])
+    candidates = []
+    rejected = Counter()
+    attempted = prefiltered = evaluated = 0
+    while active and attempted < max_attempts:
+        index = active.popleft()
+        unit = units[index]
+        spec = _deep_spec(unit, positions[index])
+        positions[index] += 1
+        attempted += 1
+        if positions[index] < unit["count"]:
+            active.append(index)
+        if spec is None:
+            prefiltered += 1
+            rejected["Outside the selected strategy structure"] += 1
+            continue
+        quotes, sides, quantities = spec
+        reason = _deep_prefilter(unit["name"], quotes, sides, quantities, settings)
+        if reason:
+            prefiltered += 1
+            rejected[reason] += 1
+            continue
+        try:
+            legs = tuple(q.to_leg(side, quantity) for q, side, quantity in zip(quotes, sides, quantities))
+            if unit["name"] in {"Bull call debit spread", "Bear put debit spread"}:
+                validate_vertical(call_put=legs[0].kind, buy_strike=legs[0].strike,
+                                  sell_strike=legs[1].strike, quantity=legs[0].quantity)
+            fees = sum(quantities) * 2 * float(settings.get("fee_per_contract", .65) or 0)
+            slippage = sum(quantities) * float(settings.get("slippage_per_contract", 0) or 0)
+            iv = sum(unit["atm_pair"]) / 2
+            analysis = analyze(legs, spot=value, atm_iv=iv, valuation_time=valuation_time,
+                               settlement_time=unit["settlement"], pricing=str(settings.get("pricing", "Natural")).lower(),
+                               fee_dollars=fees, slippage_dollars=slippage,
+                               assignment_free_only=bool(settings.get("assignment_free", True)))
+        except (ValueError, TypeError, ArithmeticError) as exc:
+            rejected[str(exc).split(";", 1)[0][:100]] += 1
+            continue
+        evaluated += 1
+        liquidity, execution = _liquidity(quotes), _execution(quotes)
+        reliability, notes = _reliability(quotes, unit["atm_pair"], valuation_time, bounded=False)
+        assignment = any(leg.action == "SELL" and leg.exercise_style == "AMERICAN" for leg in legs)
+        research = assignment or any(_value(q, "research_only", False) for q in quotes)
+        research_reasons = (("American short options: expiration-only payoff; early assignment/interim losses are not bounded",)
+                            if assignment else ())
+        if assignment:
+            reliability = min(50.0, max(0.0, reliability - 30))
+            notes = (*notes, *research_reasons)
+        score = _score(analysis, liquidity, reliability, execution, float(settings.get("max_risk", 500)), legs)
+        candidate = Candidate(symbol, value, unit["name"], unit["expiry"], legs, analysis, score, (), iv,
+                              analysis.expected_move, liquidity, quotes, _net_greeks(legs),
+                              settings.get("earnings_date"), bool(settings.get("is_index", False)),
+                              reliability, notes, execution, research, research_reasons)
+        candidates.append(replace(candidate, reasons=qualification(candidate, settings)))
+    complete = not active
+    next_cursor = None if complete else {"version": 1, "scope": signature,
+                                         "positions": positions, "next": active[0]}
+    diagnostics.append("Full-strike work complete" if complete else "Full-strike work in progress; resume the returned cursor")
+    return ScanPage(tuple(candidates), next_cursor, attempted, prefiltered, evaluated, len(valid),
+                    tuple(diagnostics), tuple(sorted(rejected.items())), complete, symbol,
+                    tuple(sorted(contract_rejections.items())) if cursor is None else ())
