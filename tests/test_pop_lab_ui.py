@@ -534,6 +534,50 @@ class PopLabUiTests(unittest.TestCase):
             ui._select_compact_row("grid", [first,second], {"selection":{"rows":[1]}})
             self.assertEqual(session["pop_selected_result"], ui._result_key(second))
 
+    def test_hidden_trade_details_restore_the_exact_nondefault_selection(self) -> None:
+        base, _ = _render_fixture()
+        def shifted(shift):
+            legs = tuple(replace(leg,strike=leg.strike+shift) for leg in base.legs)
+            analysis = analyze(legs,spot=base.spot,atm_iv=base.atm_iv,
+                               valuation_time=base.analysis.valuation_time,
+                               settlement_time=base.analysis.settlement_time)
+            quotes = tuple(SimpleNamespace(**{**vars(q),"strike":leg.strike,
+                "research_only":True,"quote_type":"CLOSING"}) for q,leg in zip(base.quotes,legs))
+            return replace(base,legs=legs,analysis=analysis,quotes=quotes,research_only=True)
+        rows = (shifted(0), shifted(1))
+        globals()["_hidden_selection_fixture"] = ScanResult(rows,2,8,(),symbol="XSP")
+        numerical = SimpleNamespace(pop=.86,pop_disagreement_pp=0.,samples=100,consistent_at_99_percent=True)
+        try:
+            with patch.object(ui,"_show_chart"), patch.object(ui,"_selected_checks",return_value=(numerical,None)):
+                app = AppTest.from_string("from src.pop_lab_ui import _show_results,_clean_state\n"
+                                          "from tests.test_pop_lab_ui import _hidden_selection_fixture\n"
+                                          "coverage=dict(state='COMPLETE',requested=1,prepared=1,qualified=2,evaluated=2,contracts=8,source_research=True,view_count=2)\n"
+                                          "_show_results(None,_clean_state({'settings':{'min_pop':60,'min_rr':0}}),[_hidden_selection_fixture],None,coverage=coverage)\n").run(timeout=20)
+                def toggle(value):
+                    next(t for t in app.get("toggle") if t.key == "pop_show_analysis").set_value(value).run(timeout=20)
+                    self.assertFalse(app.exception,[repr(x) for x in app.exception])
+                toggle(True)
+                default = app.selectbox(key="pop_selected_result").value
+                chosen = next(candidate for candidate in rows if ui._result_key(candidate) != default)
+                identity = ui._result_key(chosen)
+                app.selectbox(key="pop_selected_result").select(identity).run(timeout=20)
+                self.assertFalse(app.exception,[repr(x) for x in app.exception])
+                self.assertEqual(app.selectbox(key="pop_selected_result").value,identity)
+                toggle(False)
+                self.assertFalse(any(box.key == "pop_selected_result" for box in app.selectbox))
+                app.run(timeout=20)
+                self.assertFalse(app.exception,[repr(x) for x in app.exception])
+                self.assertEqual(ui._result_key(app.session_state["_pop_selected_candidate"]),identity)
+                toggle(True)
+                self.assertEqual(app.selectbox(key="pop_selected_result").value,identity)
+                self.assertEqual(ui._result_key(app.session_state["_pop_selected_candidate"]),identity)
+                audit = next(frame.value for frame in app.dataframe if "Contract timestamp" in frame.value.columns)
+                self.assertEqual(audit["Strike"].tolist(),[leg.strike for leg in chosen.legs])
+                self.assertTrue(audit["Source"].str.contains("NOT LIVE").all())
+                self.assertFalse(any(button.key == "pop_preview_order" for button in app.button))
+        finally:
+            del globals()["_hidden_selection_fixture"]
+
     def test_watchlist_text_and_defaults(self) -> None:
         state = ui._clean_state(None)
         self.assertEqual(state["settings"]["min_pop"], 85)
@@ -747,6 +791,7 @@ class PopLabUiTests(unittest.TestCase):
                 self.assertFalse(job.settings()["allow_closing"])
                 self.assertEqual(_research_client.calls[len(calls):], [("quote", "XSP")])
                 self.assertFalse(job.query()+job.query(qualified=False))
+                self.assertNotIn("_pop_selected_candidate", app.session_state)
                 self.assertFalse(any("QUALIFYING MATCHES" in item.value for item in app.subheader))
         finally:
             del globals()["_research_client"]

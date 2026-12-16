@@ -17,6 +17,7 @@ import time
 from urllib.request import urlopen
 
 from selenium import webdriver
+from selenium.common.exceptions import ElementClickInterceptedException, StaleElementReferenceException
 from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.common.by import By
@@ -165,9 +166,17 @@ def main() -> int:
                     lambda browser: len(browser.find_elements(By.CSS_SELECTOR, "[data-testid='stPlotlyChart']")) > 0
                 )
                 for title in ("SCANNER SETTINGS", "MANAGE WATCHLIST"):
-                    summary = driver.find_element(By.XPATH, "//summary[contains(.,'" + title + "')]")
-                    if not summary.find_element(By.XPATH, "..").get_attribute("open"):
-                        summary.click()
+                    def open_panel(browser):
+                        try:
+                            summary = browser.find_element(By.XPATH, "//summary[contains(.,'" + title + "')]")
+                            if summary.find_element(By.XPATH, "..").get_attribute("open"):
+                                return True
+                            browser.execute_script("arguments[0].scrollIntoView({block:'center'});", summary)
+                            summary.click()
+                            return bool(summary.find_element(By.XPATH, "..").get_attribute("open"))
+                        except (ElementClickInterceptedException, StaleElementReferenceException):
+                            return False
+                    WebDriverWait(driver, 20).until(open_panel)
                 observed = driver.execute_script("""
                 const viewport = document.documentElement.clientWidth;
                 const cards = [...document.querySelectorAll('.st-key-pop_lab .pl-card')];
