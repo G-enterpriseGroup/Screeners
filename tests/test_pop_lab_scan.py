@@ -6,6 +6,7 @@ import unittest
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 import math
+import itertools
 from types import SimpleNamespace
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
@@ -487,6 +488,130 @@ class PopLabScanTests(unittest.TestCase):
              patch("socket.create_connection", side_effect=AssertionError("pure scanner did network I/O")):
             pure = scan_page("XSP", 100, rows, VALUATION, self._deep_settings(), max_attempts=2)
         self.assertGreater(pure.evaluated, 0)
+
+    def test_priority_prefix_is_bounded_and_permutates_every_family_slot_once(self):
+        rows = [quote(kind, strike, 1 + abs(strike - 100) * .02,
+                      1.05 + abs(strike - 100) * .02)
+                for kind in ("PUT", "CALL") for strike in range(90, 111)]
+        units, _, _, _ = pop_lab_scan._deep_units(rows, 100, VALUATION,
+                                                  self._deep_settings(strategy="Automatic"))
+        self.assertEqual(len(units), 10)
+        for unit in units:
+            with self.subTest(family=unit["family"]):
+                prefix = unit["priority"]
+                self.assertLessEqual(len(prefix), 96)
+                self.assertEqual(len(prefix), len(set(prefix)))
+                actual = [pop_lab_scan._priority_at(i, prefix, unit["priority_excluded"])
+                          for i in range(unit["count"])]
+                self.assertEqual(sorted(actual), list(range(unit["count"])))
+                self.assertEqual(actual[:len(prefix)], list(prefix))
+                self.assertTrue(all(pop_lab_scan._deep_spec(unit, i, prioritized=True) is not None
+                                    for i in range(len(prefix))))
+        dense = [quote(kind, strike, 2, 2.05)
+                 for kind in ("PUT", "CALL") for strike in range(1, 1001)]
+        large, _, _, _ = pop_lab_scan._deep_units(dense, 500, VALUATION,
+                                                  self._deep_settings(strategy="Automatic"))
+        self.assertGreater(max(unit["count"] for unit in large), 10_000_000_000)
+        self.assertTrue(all(len(unit["priority"]) <= 96 for unit in large))
+
+    def test_priority_pages_match_independent_all_family_payoffs_with_costs(self):
+        calls = [quote("CALL", strike, bid, bid + .05)
+                 for strike, bid in ((90, 11.2), (95, 7), (100, 3.7), (105, 1.7), (110, .7))]
+        puts = [quote("PUT", row.strike, opposite.bid, opposite.ask)
+                for row, opposite in zip(calls, reversed(calls))]
+        specifications = []
+        for source, names in ((calls, ("Bull call debit spread", "Bear call credit spread")),
+                              (puts, ("Bull put credit spread", "Bear put debit spread"))):
+            for low, high in itertools.combinations(source, 2):
+                specifications.extend(((names[0], (low, high), ("BUY", "SELL"), (1, 1)),
+                                       (names[1], (high, low), ("BUY", "SELL"), (1, 1))))
+            for low, center, high in itertools.combinations(source, 3):
+                if center.strike - low.strike == high.strike - center.strike:
+                    specifications.append(("Defined-risk butterfly", (low, center, high),
+                                           ("BUY", "SELL", "BUY"), (1, 2, 1)))
+        for put, call in itertools.product(puts, calls):
+            if put.strike <= call.strike:
+                specifications.append(("Long straddle" if put.strike == call.strike else "Long strangle",
+                                       (put, call), ("BUY", "BUY"), (1, 1)))
+        for (low_put, short_put), (short_call, high_call) in itertools.product(
+                itertools.combinations(puts, 2), itertools.combinations(calls, 2)):
+            if short_put.strike == short_call.strike:
+                specifications.append(("Iron butterfly", (low_put, short_put, short_call, high_call),
+                                       ("BUY", "SELL", "SELL", "BUY"), (1, 1, 1, 1)))
+            elif short_put.strike < short_call.strike and short_put.strike <= 100 <= short_call.strike:
+                specifications.append(("Iron condor", (low_put, short_put, short_call, high_call),
+                                       ("BUY", "SELL", "SELL", "BUY"), (1, 1, 1, 1)))
+
+        def key(name, legs):
+            return name, tuple((leg.kind, leg.strike, leg.action, leg.quantity) for leg in legs)
+
+        for pricing, fee, slippage in (("Natural", 0, 0), ("Natural", .65, .17),
+                                       ("Midpoint", .65, .17)):
+            settings = self._deep_settings(strategy="Automatic", pricing=pricing,
+                                           fee_per_contract=fee, slippage_per_contract=slippage)
+            expected = {}
+            for name, quotes, sides, quantities in specifications:
+                legs = tuple(q.to_leg(side, quantity) for q, side, quantity in zip(quotes, sides, quantities))
+                premium = sum((1 if side == "BUY" else -1) * quantity * (
+                    (q.bid + q.ask) / 2 if pricing == "Midpoint" else q.ask if side == "BUY" else q.bid)
+                    for q, side, quantity in zip(quotes, sides, quantities))
+                if (("credit" in name.lower() or name in {"Iron condor", "Iron butterfly"}) and premium >= 0
+                        or ("debit" in name.lower() or name == "Defined-risk butterfly") and premium <= 0):
+                    continue
+                try:
+                    analysis = pop_lab_scan.analyze(legs, spot=100, atm_iv=.224,
+                        valuation_time=VALUATION, settlement_time=SETTLE, pricing=pricing.lower(),
+                        fee_dollars=sum(quantities) * 2 * fee, slippage_dollars=sum(quantities) * slippage)
+                except ValueError:
+                    continue
+                expected[key(name, legs)] = analysis
+            pages = self._pages(puts + calls, settings, quantum=7)
+            candidates = [c for page in pages for c in page.candidates]
+            actual = {key(c.strategy, c.legs): c.analysis for c in candidates}
+            self.assertEqual(actual, expected)
+            self.assertEqual(len(actual), len(candidates))
+            self.assertEqual(len({c.strategy for c in candidates}), 9)
+            self.assertTrue(any(c.strategy == "Iron butterfly" and c.legs[1].strike != 100
+                                for c in candidates))
+            self.assertTrue(any(c.strategy == "Defined-risk butterfly" and c.legs[0].kind == "PUT"
+                                for c in candidates))
+            changed_quantum = self._pages(list(reversed(puts + calls)), settings, quantum=19)
+            self.assertEqual({key(c.strategy, c.legs): c.analysis for page in changed_quantum
+                              for c in page.candidates}, expected)
+
+    def test_v1_cursor_continues_original_order_without_replaying_or_skipping(self):
+        rows, settings = self._deep_rows(12), self._deep_settings()
+        initial = scan_page("XSP", 100, rows, VALUATION, settings, max_attempts=1)
+        self.assertEqual(initial.next_cursor["version"], 2)
+        cursor = {**initial.next_cursor, "version": 1, "positions": [0], "next": 0}
+        all_candidates = []
+        while True:
+            page = scan_page("XSP", 100, rows, VALUATION, settings, cursor=cursor, max_attempts=5)
+            all_candidates.extend(page.candidates)
+            if page.complete:
+                break
+            self.assertEqual(page.next_cursor["version"], 1)
+            cursor = page.next_cursor
+        expected = [(left.strike, right.strike) for left, right in
+                    itertools.combinations([row for row in rows if row.kind == "CALL"], 2)]
+        self.assertEqual([tuple(leg.strike for leg in c.legs) for c in all_candidates], expected)
+
+    def test_early_work_diversifies_near_spot_and_width_without_extra_models(self):
+        rows = [quote("CALL", strike, (250 - strike) * .02, (250 - strike) * .02 + .01)
+                for strike in range(1, 202)] + [quote("PUT", 100, 1, 1.01)]
+        settings = self._deep_settings()
+        with patch.object(pop_lab_scan, "analyze", wraps=pop_lab_scan.analyze) as model:
+            first = scan_page("XSP", 100, rows, VALUATION, settings, max_attempts=32)
+        self.assertEqual((first.attempted, first.evaluated, model.call_count), (32, 32, 32))
+        self.assertEqual([leg.strike for leg in first.candidates[0].legs], [100, 101])
+        near = [c for c in first.candidates if all(95 <= leg.strike <= 105 for leg in c.legs)]
+        self.assertGreaterEqual(len(near), 8)
+        self.assertGreaterEqual(len({c.legs[1].strike - c.legs[0].strike for c in first.candidates}), 6)
+        old = {**first.next_cursor, "version": 1, "positions": [0], "next": 0}
+        lexical = scan_page("XSP", 100, rows, VALUATION, settings, cursor=old, max_attempts=32)
+        self.assertEqual((lexical.attempted, lexical.evaluated), (32, 32))
+        self.assertFalse(any(all(95 <= leg.strike <= 105 for leg in c.legs) for c in lexical.candidates))
+        self.assertFalse(first.complete)
 
 
 if __name__ == "__main__":

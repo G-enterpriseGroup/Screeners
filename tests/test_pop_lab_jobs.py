@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
+import math
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -12,6 +14,7 @@ from unittest.mock import patch
 
 from src import pop_lab_jobs
 from src.pop_lab_jobs import ScanJob, job_signature, start_job
+from src.pop_lab_math import analyze
 from tests.test_pop_lab_data import broker_leg, chain, quote
 
 
@@ -96,6 +99,115 @@ class PopLabJobTests(unittest.TestCase):
             if status["state"].startswith("COMPLETE"):
                 return status
         self.fail(f"job failed to complete: {job.summary()}")
+
+    def ranked_query_fixture(self):
+        """Store real modeled contract variants to exercise SQL beyond one page."""
+        client = RecordedClosingClient(expiries=EXPIRIES[:1])
+        job = start_job(["XSP"], dict(SETTINGS))
+        self.complete(job, client)
+        base = job.query()[0]
+
+        def candidate(symbol, score, put_strike, call_strike=None, expiry=EXPIRIES[0]):
+            call_strike = put_strike if call_strike is None else call_strike
+            quotes = tuple(replace(q, symbol=symbol, root_symbol=symbol, expiration=expiry,
+                                   strike=put_strike if q.kind == "PUT" else call_strike,
+                                   settlement_time=q.settlement_time.replace(year=expiry.year, month=expiry.month, day=expiry.day),
+                                   exercise_style="EUROPEAN" if symbol in {"XSP", "MRUT"} else "AMERICAN",
+                                   settlement="CASH" if symbol in {"XSP", "MRUT"} else "PHYSICAL",
+                                   osi_key=f"{symbol}{expiry:%y%m%d}{q.kind[0]}{round((put_strike if q.kind == 'PUT' else call_strike)*1000):08d}")
+                           for q in base.quotes)
+            legs = tuple(q.to_leg("BUY") for q in quotes)
+            analysis = analyze(legs, spot=base.spot, atm_iv=base.atm_iv, valuation_time=NOW,
+                               settlement_time=quotes[0].settlement_time)
+            return replace(base, symbol=symbol, strategy=analysis.strategy, expiry=expiry,
+                           quotes=quotes, legs=legs, analysis=analysis, score=score,
+                           is_index=symbol in {"XSP", "MRUT"})
+
+        records = [(f"leader-{index:03}", candidate("XSP", 100. if index < 2 else 99.-index/100,
+                                                    700.+index/10), True)
+                   for index in range(150)]
+        records.extend((
+            ("other-symbol", candidate("MRUT", 10., 706.), True),
+            ("other-strategy", candidate("XSP", 9., 700., 710.), True),
+            ("other-date", candidate("XSP", 8., 706., expiry=EXPIRIES[1]), True),
+            ("rejected-only", candidate("QQQ", 7., 706.), False),
+        ))
+        with sqlite3.connect(job.path) as connection:
+            connection.execute("DELETE FROM results")
+            for row_id, modeled, qualified in reversed(records):
+                ratio = modeled.effective_reward_risk
+                reasons = () if qualified else ("POP below selected minimum",)
+                connection.execute("INSERT INTO results VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", (
+                    row_id, modeled.symbol, modeled.expiry.isoformat(), int(qualified), modeled.score,
+                    modeled.analysis.pop*100, ratio if ratio is not None and math.isfinite(ratio) else None,
+                    int(ratio is not None and math.isinf(ratio)), int(modeled.research_only), len(reasons),
+                    pop_lab_jobs._pack(replace(modeled, reasons=reasons)), modeled.strategy,
+                    pop_lab_jobs._pack(reasons)))
+        return job, records
+
+    def test_grouping_uses_global_ranked_groups_before_the_hundred_row_limit(self):
+        job, records = self.ranked_query_fixture()
+        flat = job.query()
+        self.assertEqual(len(flat), 100)
+        self.assertEqual({(row.symbol, row.strategy, row.expiry) for row in flat},
+                         {("XSP", "Long straddle", EXPIRIES[0])})
+        grouped = job.query(grouped=True)
+        self.assertEqual(len(grouped), 4)
+        self.assertEqual({(row.symbol, row.strategy, row.expiry) for row in grouped}, {
+            ("XSP", "Long straddle", EXPIRIES[0]), ("MRUT", "Long straddle", EXPIRIES[0]),
+            ("XSP", "Long strangle", EXPIRIES[0]), ("XSP", "Long straddle", EXPIRIES[1])})
+        # Equal-scored leaders were inserted in reverse ID order; the stable lower ID wins.
+        expected = records[0][1]
+        self.assertEqual(identity(grouped[0]), identity(expected))
+        self.assertEqual(grouped[0].score, 100.)
+        self.assertEqual([identity(row) for row in job.query(grouped=True)],
+                         [identity(row) for row in grouped])
+        self.assertEqual(job.result_count(grouped=True), 4)
+        self.assertEqual(len(job.query(grouped=True, limit=2, offset=2)), 2)
+
+    def test_all_match_pagination_preserves_every_contract_variant(self):
+        job, records = self.ranked_query_fixture()
+        expected = {identity(row) for _, row, qualified in records if qualified}
+        self.assertEqual(job.result_count(), 153)
+        pages = [job.query(offset=offset) for offset in (0, 100, 200)]
+        self.assertEqual([len(page) for page in pages], [100, 53, 0])
+        retained = [row for page in pages for row in page]
+        self.assertEqual(len(retained), 153)
+        self.assertEqual({identity(row) for row in retained}, expected)
+        self.assertEqual(len({identity(row) for row in retained}), 153)
+        self.assertEqual(sum(row.symbol == "XSP" and row.strategy == "Long straddle"
+                             and row.expiry == EXPIRIES[0] for row in retained), 150)
+        self.assertEqual(len(job.query(limit=10000)), 100)
+
+    def test_global_result_filters_counts_and_options_are_sql_safe(self):
+        job, _ = self.ranked_query_fixture()
+        self.assertEqual(job.result_options(), {"symbols": ["MRUT", "XSP"],
+                                                "strategies": ["Long straddle", "Long strangle"]})
+        self.assertEqual(job.result_count(symbol="MRUT"), 1)
+        self.assertEqual([row.symbol for row in job.query(symbol="MRUT")], ["MRUT"])
+        self.assertEqual(job.result_count(symbol="XSP", strategy="Long straddle"), 151)
+        self.assertEqual(job.result_count(grouped=True, symbol="XSP", strategy="Long straddle"), 2)
+        self.assertEqual(len(job.query(grouped=True, symbol="XSP", strategy="Long straddle")), 2)
+        self.assertEqual(job.result_count(strategy="Long strangle"), 1)
+        self.assertEqual([row.strategy for row in job.query(strategy="Long strangle")], ["Long strangle"])
+        for filters in ({"symbol": "XSP' OR 1=1 --"}, {"strategy": "Long straddle' OR 1=1 --"}):
+            for grouped in (False, True):
+                with self.subTest(filters=filters, grouped=grouped):
+                    self.assertEqual(job.query(grouped=grouped, **filters), [])
+                    self.assertEqual(job.result_count(grouped=grouped, **filters), 0)
+        self.assertEqual(job.result_count(), 153)
+        self.assertEqual(len(job.query(qualified=False, symbol="QQQ")), 1)
+
+    def test_replaced_generation_exposes_no_grouped_or_filtered_results(self):
+        first, _ = self.ranked_query_fixture()
+        second = start_job(["XSP"], dict(SETTINGS), previous=first, refresh=True)
+        self.assertFalse(first.valid())
+        for grouped in (False, True):
+            self.assertEqual(first.query(grouped=grouped, symbol="XSP", strategy="Long straddle"), [])
+            self.assertEqual(first.result_count(grouped=grouped, symbol="XSP", strategy="Long straddle"), 0)
+        self.assertEqual(first.result_options(), {"symbols": [], "strategies": []})
+        self.assertEqual(second.result_count(), 0)
+        self.assertEqual(second.result_options(), {"symbols": [], "strategies": []})
 
     def test_empty_counts_are_numeric_and_closing_sources_survive_zero_matches_and_replay(self):
         empty = start_job([], dict(SETTINGS)).summary()

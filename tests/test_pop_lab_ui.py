@@ -72,6 +72,20 @@ class ClosingResearchClient:
         raise AssertionError("Closing research must never preview orders")
 
 
+class MultiCombinationClosingClient(ClosingResearchClient):
+    """Several qualifying wing choices per ticker and strategy, using real scan math."""
+
+    def get_option_chain(self, symbol, year, month, day, **kwargs):
+        payload = super().get_option_chain(symbol, year, month, day, **kwargs)
+        pairs = payload["OptionChainResponse"]["OptionPair"]
+        for kind, strike in (("PUT", 87.5), ("CALL", 112.5)):
+            row = copy.deepcopy(next(pair[kind.title()] for pair in pairs if kind.title() in pair))
+            row.update(strikePrice=strike, bid=.25, ask=.30,
+                       osiKey=f"{symbol:<6}{self.expiry:%y%m%d}{kind[0]}{round(strike*1000):08d}")
+            pairs.append({kind.title(): row})
+        return payload
+
+
 def _render_fixture():
     """Consistent live-time synthetic condor with POP between 85 and 90%."""
     eastern = ZoneInfo("America/New_York")
@@ -252,6 +266,8 @@ class PopLabUiTests(unittest.TestCase):
         try:
             app = AppTest.from_string(script).run(timeout=20)
             self.assertFalse(app.exception, [repr(x) for x in app.exception])
+            self.assertFalse(any(x.key == "pop_selected_result" for x in app.selectbox))
+            next(x for x in app.get("toggle") if x.key == "pop_show_analysis").set_value(True).run(timeout=20)
             identity = ui._result_key(selected)
             app.selectbox(key="pop_selected_result").select(identity).run(timeout=20)
             self.assertEqual(app.selectbox(key="pop_selected_result").value, identity)
@@ -292,6 +308,231 @@ class PopLabUiTests(unittest.TestCase):
         done = {**summary,"state":"COMPLETE WITH DATA GAPS","tickers_done":550,"prepared":550}
         self.assertEqual(ui._progress_status(done)[0], 1)
         self.assertIn("COMPLETE WITH DATA GAPS",ui._progress_status(done)[1])
+
+    def test_compact_results_keep_numeric_precision_exact_legs_and_source_modes(self) -> None:
+        base, _ = _render_fixture()
+        closing = replace(base, research_only=True, quotes=tuple(SimpleNamespace(**{
+            **vars(q), "research_only": True, "quote_type": "CLOSING"}) for q in base.quotes))
+        american = replace(base, research_only=True,
+                           research_reasons=("American short assignment risk",))
+        ratio = replace(base, legs=(replace(base.legs[0], quantity=2), *base.legs[1:]))
+        long_legs = (replace(base.legs[0], strike=base.spot),
+                     replace(base.legs[-1], action="BUY", strike=base.spot))
+        analysis = analyze(long_legs, spot=base.spot, atm_iv=base.atm_iv,
+                           valuation_time=base.analysis.valuation_time,
+                           settlement_time=base.analysis.settlement_time)
+        unbounded = replace(base, strategy="Long straddle", legs=long_legs, analysis=analysis)
+        frame = ui._compact_rows([base, closing, american, ratio, unbounded])
+        self.assertEqual(list(frame.columns), ["Ticker", "Strategy", "Expiration", "Strikes", "POP",
+                                               "Exp. Risk $", "Reward/Risk", "Data"])
+        self.assertEqual(frame["Data"].tolist(), ["LIVE/DELAYED", "NOT LIVE", "RESEARCH",
+                                                 "LIVE/DELAYED", "LIVE/DELAYED"])
+        self.assertEqual(frame.loc[0, "Strikes"], "P:B660/S665 · C:S733/B738")
+        self.assertIn("B2×660", frame.loc[3, "Strikes"])
+        self.assertEqual(frame.loc[0, "POP"], round(base.analysis.pop * 100, 2))
+        self.assertEqual(frame.loc[0, "Exp. Risk $"], round(base.analysis.max_loss, 2))
+        self.assertTrue(math.isinf(frame.loc[4, "Reward/Risk"]))
+        self.assertEqual(frame["POP"].dtype.kind, "f")
+        self.assertEqual(frame["Reward/Risk"].dtype.kind, "f")
+        columns = ui._compact_columns()
+        self.assertEqual(columns["POP"]["type_config"]["format"], "%.2f%%")
+        self.assertEqual(columns["Exp. Risk $"]["type_config"]["format"], "$%.2f")
+        self.assertIn("interim exposure is not capped", columns["Exp. Risk $"]["help"])
+        self.assertIn("preview disabled", columns["Data"]["help"])
+
+    def test_shortlist_all_matches_and_global_view_filters_preserve_scan_and_reads(self) -> None:
+        initial = ui._clean_state({"watchlists": {"Cash-Settled Indexes": ["XSP", "MRUT"]},
+                                  "selected": ["XSP", "MRUT"], "settings": {"min_pop": 60, "min_rr": 0}})
+        def restored(vault):
+            return ui._clean_state(ui.st.session_state.get("_pop_state_" + ui._memory_key(vault), initial)), True
+        client = MultiCombinationClosingClient()
+        globals()["_multi_match_client"] = client
+        try:
+            with patch.object(ui, "_load", side_effect=restored), patch.object(ui, "_MEMORY", return_value=None):
+                app = AppTest.from_string("from src.pop_lab_ui import render_pop_lab\n"
+                                          "from tests.test_pop_lab_ui import _multi_match_client\n"
+                                          "render_pop_lab(_multi_match_client, vault_key='view-filters')\n").run(timeout=30)
+                app.button(key="pop_run").click().run(timeout=30)
+                job = self._complete_job(app)
+                summary, settings, calls, generation = job.summary(), job.settings(), list(client.calls), job.generation
+                all_matches, shortlist = job.query(limit=1000), job.query(grouped=True, limit=1000)
+                self.assertGreater(len(all_matches), len(shortlist))
+                self.assertLess(len(all_matches), 100)
+                self.assertEqual(app.radio(key="pop_result_view").value, "Shortlist")
+                compact = next(frame.value for frame in app.dataframe if "Strikes" in frame.value.columns)
+                self.assertEqual(len(compact), len(shortlist))
+                self.assertEqual(len(compact.drop_duplicates(["Ticker", "Strategy", "Expiration"])), len(compact))
+                self.assertEqual(app.session_state["_pop_result_snapshot"]["summary"]["view_count"], len(shortlist))
+                self.assertFalse(any(box.key == "pop_selected_result" for box in app.selectbox))
+                self.assertFalse(app.get("plotly_chart"))
+                app.radio(key="pop_result_view").set_value("All matches").run(timeout=30)
+                self.assertFalse(app.exception, [repr(x) for x in app.exception])
+                compact = next(frame.value for frame in app.dataframe if "Strikes" in frame.value.columns)
+                self.assertEqual(len(compact), len(all_matches))
+                self.assertGreater(len(compact), len(compact.drop_duplicates(["Ticker", "Strategy", "Expiration"])))
+                app.session_state["pop_result_page"] = 5
+                app.selectbox(key="pop_result_symbol").select("MRUT").run(timeout=30)
+                self.assertEqual(app.session_state["pop_result_page"], 1)
+                compact = next(frame.value for frame in app.dataframe if "Strikes" in frame.value.columns)
+                self.assertEqual(set(compact["Ticker"]), {"MRUT"})
+                selected_strategy = compact["Strategy"].iloc[0]
+                app.selectbox(key="pop_result_strategy").select(selected_strategy).run(timeout=30)
+                self.assertFalse(app.exception, [repr(x) for x in app.exception])
+                compact = next(frame.value for frame in app.dataframe if "Strikes" in frame.value.columns)
+                expected = job.query(symbol="MRUT", strategy=selected_strategy, limit=1000)
+                self.assertEqual(len(compact), len(expected))
+                self.assertEqual(set(compact["Ticker"]), {"MRUT"})
+                self.assertEqual(set(compact["Strategy"]), {selected_strategy})
+                self.assertEqual(app.session_state["_pop_result_snapshot"]["summary"]["view_count"], len(expected))
+                self.assertTrue((compact["Data"] == "NOT LIVE").all())
+                self.assertEqual(app.session_state["_pop_job"].generation, generation)
+                self.assertEqual(job.settings(), settings)
+                self.assertEqual((job.summary()["attempted"], job.summary()["evaluated"], job.summary()["qualified"]),
+                                 (summary["attempted"], summary["evaluated"], summary["qualified"]))
+                self.assertEqual(client.calls, calls)
+        finally:
+            del globals()["_multi_match_client"]
+
+    def test_near_matches_stay_collapsed_with_no_qualifying_results(self) -> None:
+        candidate, batch = _render_fixture()
+        globals()["_rejected_compact_batch"] = batch
+        try:
+            app = AppTest.from_string("from src.pop_lab_ui import _show_results,_clean_state\n"
+                                      "from tests.test_pop_lab_ui import _rejected_compact_batch\n"
+                                      "coverage=dict(state='COMPLETE',requested=1,prepared=1,qualified=0,evaluated=1,contracts=4)\n"
+                                      "_show_results(None,_clean_state({'settings':{'min_pop':99,'min_rr':0}}),[_rejected_compact_batch],None,coverage=coverage)\n").run(timeout=20)
+            self.assertFalse(app.exception, [repr(x) for x in app.exception])
+            near = next(box for box in app.expander if box.label.startswith("NEAR MATCHES / REJECTED"))
+            self.assertFalse(near.proto.expanded)
+            table = next(frame.value for frame in near.get("dataframe"))
+            self.assertEqual(len(table), 1)
+            self.assertIn("POP", table.loc[0, "Failed requirements"])
+            audit = next(box for box in app.expander if box.label == "DATA DETAILS / SCAN COVERAGE")
+            self.assertFalse(audit.proto.expanded)
+            self.assertFalse(app.get("plotly_chart"))
+        finally:
+            del globals()["_rejected_compact_batch"]
+
+    def test_clicking_compact_row_opens_exact_candidate_and_does_not_override_later_selection(self) -> None:
+        base, _ = _render_fixture()
+        closing = replace(base, research_only=True, quotes=tuple(SimpleNamespace(**{
+            **vars(q), "research_only": True, "quote_type": "CLOSING"}) for q in base.quotes))
+        second_legs = tuple(replace(leg, strike=leg.strike+1) for leg in closing.legs)
+        second_analysis = analyze(second_legs, spot=base.spot, atm_iv=base.atm_iv,
+                                  valuation_time=base.analysis.valuation_time,
+                                  settlement_time=base.analysis.settlement_time)
+        second = replace(closing, legs=second_legs, analysis=second_analysis,
+                         quotes=tuple(SimpleNamespace(**{**vars(q), "strike":q.strike+1}) for q in closing.quotes),
+                         score=closing.score-1)
+        globals()["_row_choice_fixture"] = ScanResult((closing,second),2,8,(),symbol="XSP")
+        original = ui.st.dataframe
+        def dataframe(data, *args, **kwargs):
+            result = original(data, *args, **kwargs)
+            return {"selection":{"rows":[1]}} if "Strikes" in data.columns else result
+        numerical = SimpleNamespace(pop=.86,pop_disagreement_pp=0.,samples=100,consistent_at_99_percent=True)
+        try:
+            with patch.object(ui.st,"dataframe",side_effect=dataframe), patch.object(ui,"_show_chart"), \
+                 patch.object(ui,"_selected_checks",return_value=(numerical,None)):
+                app = AppTest.from_string("from src.pop_lab_ui import _show_results,_clean_state\n"
+                                          "from tests.test_pop_lab_ui import _row_choice_fixture\n"
+                                          "coverage=dict(state='COMPLETE',requested=1,prepared=1,qualified=2,evaluated=2,contracts=8,source_research=True)\n"
+                                          "_show_results(None,_clean_state({'settings':{'min_pop':60,'min_rr':0}}),[_row_choice_fixture],None,coverage=coverage)\n").run(timeout=20)
+                self.assertFalse(app.exception, [repr(x) for x in app.exception])
+                # The visible table determines the exact row chosen, independently of ranking.
+                table = next(frame.value for frame in app.dataframe if "Strikes" in frame.value.columns)
+                selected = app.session_state["_pop_selected_candidate"]
+                self.assertEqual(ui._compact_rows([selected]).iloc[0]["Strikes"], table.iloc[1]["Strikes"])
+                self.assertTrue(next(toggle for toggle in app.get("toggle") if toggle.key == "pop_show_analysis").value)
+                audit = next(frame.value for frame in app.dataframe if "Contract timestamp" in frame.value.columns)
+                self.assertEqual(audit["Strike"].tolist(), [leg.strike for leg in selected.legs])
+                other = next(candidate for candidate in (closing,second) if ui._result_key(candidate) != ui._result_key(selected))
+                app.selectbox(key="pop_selected_result").select(ui._result_key(other)).run(timeout=20)
+                self.assertFalse(app.exception, [repr(x) for x in app.exception])
+                self.assertEqual(ui._result_key(app.session_state["_pop_selected_candidate"]), ui._result_key(other))
+                self.assertFalse(any(button.key == "pop_preview_order" for button in app.button))
+        finally:
+            del globals()["_row_choice_fixture"]
+
+    def test_visible_row_callback_pins_exact_contracts_before_new_rankings_are_queried(self) -> None:
+        base, _ = _render_fixture()
+        def shifted(shift):
+            legs = tuple(replace(leg, strike=leg.strike+shift) for leg in base.legs)
+            analysis = analyze(legs, spot=base.spot, atm_iv=base.atm_iv,
+                               valuation_time=base.analysis.valuation_time,
+                               settlement_time=base.analysis.settlement_time)
+            quotes = tuple(SimpleNamespace(**{**vars(q), "strike":leg.strike,
+                "research_only":True,"quote_type":"CLOSING"}) for q,leg in zip(base.quotes,legs))
+            return replace(base,legs=legs,analysis=analysis,quotes=quotes,research_only=True)
+        first, second, newer = shifted(0), shifted(1), shifted(2)
+        fixture = {"candidates":[first,second], "click":False}
+        globals()["_visible_row_callback_fixture"] = fixture
+        original = ui.st.dataframe
+        def dataframe(data,*args,**kwargs):
+            result = original(data,*args,**kwargs)
+            if "Strikes" in data.columns:
+                fixture["key"], fixture["callback"] = kwargs["key"], kwargs["on_select"]
+                return {"selection":{"rows":[]}}
+            return result
+        numerical = SimpleNamespace(pop=.86,pop_disagreement_pp=0.,samples=100,consistent_at_99_percent=True)
+        try:
+            with patch.object(ui.st,"dataframe",side_effect=dataframe), patch.object(ui,"_show_chart"), \
+                 patch.object(ui,"_selected_checks",return_value=(numerical,None)):
+                app = AppTest.from_string("import streamlit as st\n"
+                                          "from src.pop_lab_ui import _show_results,_clean_state\n"
+                                          "from src.pop_lab_scan import ScanResult\n"
+                                          "from tests.test_pop_lab_ui import _visible_row_callback_fixture as fixture\n"
+                                          "if fixture['click']:\n"
+                                          "    st.session_state[fixture['key']]={'selection':{'rows':[1]}}\n"
+                                          "    fixture['callback']()\n"
+                                          "    fixture['click']=False\n"
+                                          "rows=fixture['candidates']\n"
+                                          "coverage=dict(state='RUNNING',requested=1,prepared=1,qualified=2,evaluated=2,contracts=8,source_research=True,view_count=len(rows))\n"
+                                          "_show_results(None,_clean_state({'settings':{'min_pop':60,'min_rr':0}}),[ScanResult(tuple(rows),2,8,(),symbol='XSP')],None,coverage=coverage)\n").run(timeout=20)
+                self.assertFalse(app.exception, [repr(x) for x in app.exception])
+                visible = next(frame.value for frame in app.dataframe if "Strikes" in frame.value.columns)
+                chosen = next(candidate for candidate in (first,second)
+                              if ui._compact_rows([candidate]).loc[0,"Strikes"] == visible.iloc[1]["Strikes"])
+                other = first if chosen is second else second
+                old_key = fixture["key"]
+                fixture.update(candidates=[newer,other], click=True)
+                app.run(timeout=20)
+                self.assertFalse(app.exception, [repr(x) for x in app.exception])
+                self.assertNotEqual(fixture["key"], old_key)
+                self.assertEqual(app.selectbox(key="pop_selected_result").value, ui._result_key(chosen))
+                self.assertEqual(ui._result_key(app.session_state["_pop_selected_candidate"]), ui._result_key(chosen))
+                audit = next(frame.value for frame in app.dataframe if "Contract timestamp" in frame.value.columns)
+                self.assertEqual(audit["Strike"].tolist(), [leg.strike for leg in chosen.legs])
+                app.selectbox(key="pop_selected_result").select(ui._result_key(other)).run(timeout=20)
+                self.assertEqual(ui._result_key(app.session_state["_pop_selected_candidate"]), ui._result_key(other))
+                self.assertFalse(any(button.key == "pop_preview_order" for button in app.button))
+                app.session_state["_pop_selected_candidate"] = replace(other,
+                    research_reasons=("American shorts: interim assignment exposure is not bounded",))
+                fixture["candidates"] = []
+                app.run(timeout=20)
+                self.assertFalse(app.exception, [repr(x) for x in app.exception])
+                self.assertTrue(any("No matches for these view filters" in item.value for item in app.info))
+                self.assertEqual(app.selectbox(key="pop_selected_result").value, ui._result_key(other))
+                self.assertTrue(any("AMERICAN SHORTS" in item.value and "not capped" in item.value for item in app.caption))
+                self.assertTrue(any("CLOSING SNAPSHOT // NOT LIVE" in item.value for item in app.caption))
+                audit = next(frame.value for frame in app.dataframe if "Contract timestamp" in frame.value.columns)
+                self.assertEqual(audit["Strike"].tolist(), [leg.strike for leg in other.legs])
+                self.assertFalse(any(button.key == "pop_preview_order" for button in app.button))
+        finally:
+            del globals()["_visible_row_callback_fixture"]
+
+    def test_deselecting_then_reselecting_same_row_is_a_new_exact_selection(self) -> None:
+        first, _ = _render_fixture()
+        second = replace(first, legs=(replace(first.legs[0], strike=first.legs[0].strike+1), *first.legs[1:]))
+        session = {}
+        with patch.object(ui, "st", SimpleNamespace(session_state=session)):
+            ui._select_compact_row("grid", [first,second], {"selection":{"rows":[1]}})
+            self.assertEqual(session["pop_selected_result"], ui._result_key(second))
+            session["pop_selected_result"] = ui._result_key(first)
+            session["_pop_selected_candidate"] = first
+            ui._select_compact_row("grid", [first,second], {"selection":{"rows":[]}})
+            self.assertEqual(session["pop_selected_result"], ui._result_key(first))
+            ui._select_compact_row("grid", [first,second], {"selection":{"rows":[1]}})
+            self.assertEqual(session["pop_selected_result"], ui._result_key(second))
 
     def test_watchlist_text_and_defaults(self) -> None:
         state = ui._clean_state(None)
@@ -389,7 +630,9 @@ class PopLabUiTests(unittest.TestCase):
                                       "from tests.test_pop_lab_ui import _closing_client\n"
                                       "render_pop_lab(_closing_client, vault_key='closing-fixture')").run(timeout=20)
             self.assertFalse(app.exception)
-            self.assertTrue(any("SCAN NOT RUN" in item.value for item in app.info))
+            self.assertTrue(any("Select a watchlist and press SCAN NOW" in item.value for item in app.info))
+            self.assertNotIn("_pop_job", app.session_state)
+            self.assertFalse(app.dataframe)
             self.assertFalse(app.error)
             try:
                 app.button(key="pop_run").click().run(timeout=30)
@@ -459,20 +702,24 @@ class PopLabUiTests(unittest.TestCase):
                 self.assertGreater(job.summary()["qualified"], 0)
                 self.assertTrue(job.query())
                 self.assertTrue(all(c.research_only for c in job.query()))
-                self.assertTrue(any("AFTER-HOURS RESEARCH" in x.value and "NOT LIVE" in x.value for x in app.warning))
-                self.assertTrue(any(_research_client.asof.strftime("%Y-%m-%d") in x.value for x in app.caption))
+                self.assertTrue(any("CLOSING SNAPSHOT // NOT LIVE" in x.value and "preview disabled" in x.value for x in app.caption))
                 self.assertFalse(app.get("plotly_chart"))
-                self.assertTrue(any("QUALIFYING MATCHES" in item.value for item in app.subheader))
+                compact = [d.value for d in app.dataframe if "Strikes" in d.value.columns]
+                self.assertEqual(len(compact), 1)
+                self.assertGreater(len(compact[0]), 0)
                 self.assertFalse(any(x.key == "pop_preview_order" for x in app.button))
                 sources = [d.value for d in app.dataframe if "Contract timestamp" in d.value.columns]
-                self.assertEqual(len(sources), 1)
-                self.assertTrue((sources[0]["Contract timestamp"] == "NOT PROVIDED").all())
-                self.assertTrue(any("Data" in d.value and d.value["Data"].str.contains("NOT LIVE").all()
-                                    for d in app.dataframe))
+                self.assertFalse(sources)
+                self.assertTrue((compact[0]["Data"] == "NOT LIVE").all())
                 calls = list(_research_client.calls)
                 next(x for x in app.get("toggle") if x.key == "pop_show_analysis").set_value(True).run(timeout=30)
                 self.assertFalse(app.exception, [repr(x) for x in app.exception])
                 self.assertTrue(app.get("plotly_chart"))
+                self.assertTrue(any(_research_client.asof.strftime("%Y-%m-%d") in x.value for x in app.caption))
+                sources = [d.value for d in app.dataframe if "Contract timestamp" in d.value.columns]
+                self.assertEqual(len(sources), 1)
+                self.assertTrue((sources[0]["Contract timestamp"] == "NOT PROVIDED").all())
+                self.assertFalse(any(x.key == "pop_preview_order" for x in app.button))
                 self.assertEqual(_research_client.calls, calls)
                 next(x for x in app.get("toggle") if x.key == "pop_show_analysis").set_value(False).run(timeout=30)
                 generation = job.generation

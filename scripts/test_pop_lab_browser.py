@@ -164,6 +164,10 @@ def main() -> int:
                 WebDriverWait(driver, 30).until(
                     lambda browser: len(browser.find_elements(By.CSS_SELECTOR, "[data-testid='stPlotlyChart']")) > 0
                 )
+                for title in ("SCANNER SETTINGS", "MANAGE WATCHLIST"):
+                    summary = driver.find_element(By.XPATH, "//summary[contains(.,'" + title + "')]")
+                    if not summary.find_element(By.XPATH, "..").get_attribute("open"):
+                        summary.click()
                 observed = driver.execute_script("""
                 const viewport = document.documentElement.clientWidth;
                 const cards = [...document.querySelectorAll('.st-key-pop_lab .pl-card')];
@@ -314,6 +318,49 @@ def main() -> int:
                 assert observed["uploaderHints"] and all(item["text"] and
                     item["ratio"] >= 4.5 for item in observed["uploaderHints"]), observed
                 assert "E*TRADE PREVIEW ACCEPTED" not in driver.find_element(By.TAG_NAME, "body").text
+                driver.find_element(By.CSS_SELECTOR,
+                    '.st-key-pop_lab button[aria-label="Show/hide columns"]').click()
+                menu = WebDriverWait(driver, 20).until(lambda browser: browser.find_element(
+                    By.CSS_SELECTOR, '[data-testid="stDataFrameColumnVisibilityMenu"]'))
+                strategy_label = menu.find_element(By.XPATH, './/label[normalize-space(.)="Strategy"]')
+                ActionChains(driver).move_to_element(strategy_label).perform()
+                menu_observed = driver.execute_script("""
+                    const menu=arguments[0];
+                    const channels=value=>(value.match(/[\\d.]+/g)||[]).map(Number);
+                    const luminance=value=>{
+                        const rgb=channels(value).slice(0,3).map(v=>{
+                            v/=255;return v<=.04045?v/12.92:Math.pow((v+.055)/1.055,2.4);
+                        });
+                        return .2126*rgb[0]+.7152*rgb[1]+.0722*rgb[2];
+                    };
+                    const backdrop=el=>{
+                        for(let node=el;node;node=node.parentElement){
+                            const bg=getComputedStyle(node).backgroundColor, c=channels(bg);
+                            if(c.length===3 || c[3]>0) return bg;
+                        }
+                        return 'rgb(0,0,0)';
+                    };
+                    const rows=[...menu.querySelectorAll('label')].map(label=>{
+                        const foreground=getComputedStyle(label.lastElementChild).color;
+                        const a=luminance(foreground),b=luminance(backdrop(label));
+                        return {text:label.textContent.trim(),color:foreground,
+                            ratio:(Math.max(a,b)+.05)/(Math.min(a,b)+.05)};
+                    });
+                    const bounds=menu.getBoundingClientRect();
+                    return {rows,left:bounds.left,right:bounds.right};
+                """, menu)
+                assert menu_observed["rows"] and all(row["text"] and row["ratio"] >= 4.5
+                    for row in menu_observed["rows"]), menu_observed
+                assert menu_observed["left"] >= -2 and menu_observed["right"] <= width+3, menu_observed
+                strategy_checkbox = strategy_label.find_element(By.CSS_SELECTOR, 'input[type="checkbox"]')
+                selected = strategy_checkbox.is_selected()
+                strategy_label.click()
+                WebDriverWait(driver, 10).until(lambda _: strategy_checkbox.is_selected() != selected)
+                strategy_label.click()
+                WebDriverWait(driver, 10).until(lambda _: strategy_checkbox.is_selected() == selected)
+                ActionChains(driver).send_keys(Keys.ESCAPE).perform()
+                WebDriverWait(driver, 10).until(lambda browser: not browser.find_elements(
+                    By.CSS_SELECTOR, '[data-testid="stDataFrameColumnVisibilityMenu"]'))
                 switch_xpath = ("//div[contains(@class,'st-key-pop_lab')]"
                                 "//label[.//input[@role='switch']]"
                                 "[contains(.,'CASH-SETTLED ONLY')]")
@@ -421,6 +468,7 @@ def main() -> int:
                       {"alignmentGaps": observed["alignmentGaps"],
                        "switches": observed["switches"], "tags": observed["tags"],
                        "disabledSwitch": disabled,
+                       "columnMenu": menu_observed,
                        "runningToolbar": toolbar,
                        "minimumInputContrast": min(x["ratio"] for x in observed["inputs"])})
             return 0
