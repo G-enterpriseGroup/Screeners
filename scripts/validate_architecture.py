@@ -71,6 +71,8 @@ PRODUCTION_PYTHON_FILES = [
     SRC / "pop_lab_math.py",
     SRC / "pop_lab_data.py",
     SRC / "pop_lab_scan.py",
+    SRC / "pop_lab_jobs.py",
+    SRC / "pop_lab_universe.py",
     SRC / "pop_lab_ui.py",
     SRC / "earnings_calendar.py",
     SRC / "earnings_calendar_sources.py",

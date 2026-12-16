@@ -510,6 +510,97 @@ def verify_contract(client: Any, row: OptionQuote, *, now: datetime | None = Non
                    issues=tuple(dict.fromkeys(issues)))
 
 
+def prepare_symbol(client: Any, symbol: str, min_dte: int, max_dte: int, *, now: datetime | None = None,
+                   force_refresh: bool = False, allow_closing: bool = False) -> LoadedSymbol:
+    """Read one underlying and its eligible expiry inventory, without chains."""
+    now = _now(now)
+    symbol = str(symbol or "").strip().upper()
+    if not symbol or client is None or getattr(client, "is_offline", False):
+        return LoadedSymbol(symbol, None, (), (), ("Connect E*TRADE to scan options",), None, None, ())
+    warnings: list[str] = []
+    spot = None
+    try:
+        quote_payload = _market_read(client.get_quote, symbol, force_refresh=force_refresh)
+        if _cached_source_invalid(client):
+            return LoadedSymbol(symbol, None, (), (), ("INCOMPLETE SCAN: underlying quote was a cached/offline fallback",), None, None, ())
+        spot = normalize_spot(quote_payload, symbol, now=now, allow_closing=allow_closing)
+        product = _record(quote_payload).get("Product") or _record(quote_payload).get("product") or {}
+        returned_symbol = str(product.get("symbol") or "").strip().upper() if isinstance(product, dict) else ""
+        if returned_symbol and returned_symbol != symbol:
+            spot = replace(spot, issues=(*spot.issues, "underlying symbol differs from request"))
+        warnings.extend(f"underlying: {issue}" for issue in spot.issues)
+        warnings.extend(f"underlying: {note}" for note in spot.quality_notes)
+        if spot.issues:
+            return LoadedSymbol(symbol, spot.price, (), (), tuple(warnings), spot.quote_time, spot, (),
+                                research_only=spot.research_only)
+        expirations = _market_read(client.get_option_expirations, symbol, force_refresh=force_refresh)
+        if _cached_source_invalid(client):
+            return LoadedSymbol(symbol, spot.price, (), (), ("INCOMPLETE SCAN: expirations were a cached/offline fallback",), spot.quote_time, spot, (),
+                                research_only=spot.research_only)
+        today = now.astimezone(ET).date()
+        eligible = tuple(day for day in _expiration_dates(expirations)
+                         if min_dte <= (day - today).days <= max_dte)
+        if not eligible:
+            warnings.append("No E*TRADE expirations inside the selected DTE range")
+        return LoadedSymbol(symbol, spot.price, (), eligible, tuple(warnings), spot.quote_time,
+                            spot, (), research_only=spot.research_only)
+    except Exception as exc:
+        if spot is not None and spot.research_only:
+            return LoadedSymbol(symbol, spot.price, (), (), (*warnings, f"E*TRADE market data unavailable: {exc}"),
+                                spot.quote_time, spot, (), research_only=True)
+        return LoadedSymbol(symbol, None, (), (), (f"E*TRADE market data unavailable: {exc}",), None, None, ())
+
+
+def load_expiration(client: Any, prepared: LoadedSymbol, expiry: date, *, now: datetime | None = None,
+                    force_refresh: bool = False) -> LoadedSymbol:
+    """Read exactly one requested expiry using a still-valid prepared spot."""
+    now = _now(now)
+    if type(expiry) is not date or expiry not in prepared.expiries:
+        raise ValueError("Expiration must be one of the prepared broker dates")
+    result = replace(prepared, quote_rows=(), expiries=(expiry,), snapshots=(), complete=False)
+    if expiry < now.astimezone(ET).date():
+        return replace(result, warnings=(*prepared.warnings, "Prepared expiration has elapsed; prepare the symbol again"))
+    if client is None or getattr(client, "is_offline", False):
+        return replace(result, warnings=(*prepared.warnings, "Connect E*TRADE to scan options"))
+    spot = prepared.spot_quote
+    if (spot is None or spot.issues or spot.symbol != prepared.symbol or
+            spot.price is None or spot.price != prepared.spot or
+            prepared.research_only != spot.research_only):
+        return replace(result, warnings=(*prepared.warnings, "Prepared underlying failed validation; prepare the symbol again"))
+    if spot.research_only:
+        invalid_time = spot.quote_time is None or spot.quote_time > now
+        invalid_status = spot.quote_status not in CLOSING_STATUSES
+    else:
+        invalid_time = _freshness(spot.quote_time, now, spot.quote_status) is not None
+        invalid_status = spot.quote_status not in {"REALTIME", "DELAYED"}
+    if invalid_time or invalid_status:
+        return replace(result, warnings=(*prepared.warnings, "Prepared underlying is stale or unverified; prepare the symbol again"))
+    try:
+        payload = _market_read(client.get_option_chain, prepared.symbol, expiry.year, expiry.month, expiry.day,
+                               no_of_strikes=None, chain_type="CALLPUT", force_refresh=force_refresh)
+        fallback = _cached_source_invalid(client)
+        snapshot = normalize_chain(payload, prepared.symbol, expiry, now=now,
+                                   security_type=spot.security_type, spot_time=spot.quote_time,
+                                   research_only=spot.research_only)
+        if fallback:
+            snapshot = replace(snapshot, options=(), rejected=tuple(
+                replace(row, issues=tuple(dict.fromkeys((*row.issues, "cached/offline chain fallback"))))
+                for row in (*snapshot.options, *snapshot.rejected)),
+                warnings=(*snapshot.warnings, "cached/offline chain fallback"))
+        rows = (*snapshot.options, *snapshot.rejected)
+        stamps = [stamp for stamp in (spot.quote_time, *(row.quote_time for row in rows)) if stamp]
+        if spot.research_only and snapshot.chain_time:
+            stamps.append(snapshot.chain_time)
+        warnings = (*prepared.warnings, *(f"{expiry}: {issue}" for issue in snapshot.warnings))
+        if fallback:
+            warnings += ("INCOMPLETE SCAN: E*TRADE used a cached/offline chain fallback",)
+        return replace(result, quote_rows=tuple(rows), snapshots=(snapshot,), warnings=warnings,
+                       data_updated=min(stamps) if stamps else None,
+                       complete=bool(rows) and not fallback)
+    except Exception as exc:
+        return replace(result, warnings=(*prepared.warnings, f"{expiry}: option chain unavailable: {exc}"))
+
+
 def load_symbol(client: Any, symbol: str, min_dte: int, max_dte: int, *, now: datetime | None = None,
                 force_refresh: bool = False, progress: Callable[[int, int], None] | None = None,
                 max_expirations: int | None = None, allow_closing: bool = False) -> LoadedSymbol:

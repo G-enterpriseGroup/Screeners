@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 from dataclasses import replace
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 import math
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 
 from src import pop_lab_scan
 from src.pop_lab_data import OptionQuote
-from src.pop_lab_scan import _reliability, _score, qualification, rescore, scan_symbol
+from src.pop_lab_scan import _reliability, _score, qualification, rescore, scan_page, scan_symbol
 from src.vertical_options import validate_vertical
 
 
@@ -144,7 +144,7 @@ class PopLabScanTests(unittest.TestCase):
             self.assertTrue(args["buy_strike"] < args["sell_strike"] if args["call_put"] == "CALL"
                             else args["buy_strike"] > args["sell_strike"])
 
-    def test_american_short_is_excluded_even_if_user_relaxes_assignment_filter(self):
+    def test_american_short_requires_assignment_opt_out_and_remains_research(self):
         rows = [quote("CALL", 700, 7, 7.1, symbol="SPY", root="SPY",
                       style="AMERICAN", settlement="PHYSICAL"),
                 quote("CALL", 710, 3, 3.1, symbol="SPY", root="SPY",
@@ -154,8 +154,14 @@ class PopLabScanTests(unittest.TestCase):
         scan = scan_symbol("SPY", 705, rows, VALUATION,
                            {**BASE_SETTINGS, "assignment_free": False, "cash_only": False})
         self.assertTrue(scan.candidates)
+        shorts = [candidate for candidate in scan.candidates if any(leg.action == "SELL" for leg in candidate.legs)]
+        self.assertTrue(shorts)
+        self.assertTrue(all(candidate.research_only and candidate.research_reasons for candidate in shorts))
+        self.assertTrue(all(any("expiration-only" in note for note in candidate.reliability_notes) for candidate in shorts))
+        strict = scan_symbol("SPY", 705, rows, VALUATION,
+                             {**BASE_SETTINGS, "assignment_free": True, "cash_only": False})
         self.assertFalse(any(any(leg.action == "SELL" for leg in candidate.legs)
-                             for candidate in scan.candidates))
+                             for candidate in strict.candidates))
 
     def test_contract_ceiling_does_not_multiply_one_lot_risk(self):
         candidate = next(c for c in self._xsp().candidates if c.strategy == "Iron condor"
@@ -282,6 +288,205 @@ class PopLabScanTests(unittest.TestCase):
                                              replace(candidate.quotes[1], root_symbol="SPXW")))
         self.assertTrue(any("Mixed or unverified option roots" in issue for issue in
                             qualification(altered, {**BASE_SETTINGS, "min_pop": 1, "max_risk": 550})))
+
+    def _deep_settings(self, **overrides):
+        return {**BASE_SETTINGS, "min_pop": 1, "min_rr": 0, "max_risk": 100000,
+                "fee_per_contract": 0, "max_spread": 1, "strategy": "Bull call debit spread", **overrides}
+
+    def _deep_rows(self, count=41):
+        strikes = sorted({*range(80, 80+count), 100})
+        return [quote("CALL", strike, (200-strike)*.1, (200-strike)*.1+.01)
+                for strike in strikes] + [quote("PUT", 100, 1, 1.01)]
+
+    def _pages(self, rows, settings, *, quantum=137, spot=100):
+        cursor, pages = None, []
+        while True:
+            page = scan_page("XSP", spot, rows, VALUATION, settings,
+                             cursor=cursor, max_attempts=quantum)
+            pages.append(page)
+            self.assertLessEqual(page.attempted, quantum)
+            self.assertLessEqual(len(page.candidates), quantum)
+            self.assertEqual(page.complete, page.next_cursor is None)
+            if page.complete:
+                return pages
+            cursor = page.next_cursor
+            # The checkpoint must survive SQLite/JSON round trips.
+            import json
+            cursor = json.loads(json.dumps(cursor))
+            self.assertLess(len(pages), 10000)
+
+    def test_dte_uses_new_york_date_after_utc_midnight_in_both_scanners(self):
+        valuation_utc = datetime(2026, 12, 16, 4, tzinfo=timezone.utc)
+        valuation_et = valuation_utc.astimezone(ET)
+        self.assertEqual(valuation_et.date(), date(2026, 12, 15))
+        expiry = date(2026, 12, 16)
+        settlement = datetime(2026, 12, 16, 16, tzinfo=ET)
+        closed = datetime(2026, 12, 15, 16, tzinfo=ET)
+        rows = [replace(row, expiration=expiry, settlement_time=settlement,
+                        quote_time=closed, chain_time=closed,
+                        research_only=True, quote_type="CLOSING") for row in (
+            quote("CALL", 100, 3.1, 3.2), quote("CALL", 105, 1.1, 1.2),
+            quote("PUT", 100, 3.1, 3.2))]
+        settings = self._deep_settings(min_dte=1, max_dte=1)
+        utc_page = scan_page("XSP", 100, rows, valuation_utc, settings, max_attempts=1)
+        et_page = scan_page("XSP", 100, rows, valuation_et, settings, max_attempts=1)
+        self.assertEqual(utc_page, et_page)
+        self.assertTrue(utc_page.complete)
+        self.assertEqual((utc_page.attempted, utc_page.evaluated), (1, 1))
+        self.assertEqual(len(utc_page.candidates), 1)
+        self.assertEqual(utc_page.candidates[0].expiry, expiry)
+        utc_legacy = scan_symbol("XSP", 100, rows, valuation_utc, settings)
+        et_legacy = scan_symbol("XSP", 100, rows, valuation_et, settings)
+        self.assertEqual(utc_legacy, et_legacy)
+        self.assertEqual(len(utc_legacy.candidates), 1)
+        # The same contract is DTE0 after New York midnight, not UTC midnight.
+        next_market_day = datetime(2026, 12, 16, 5, tzinfo=timezone.utc)
+        self.assertFalse(scan_page("XSP", 100, rows, next_market_day, settings).candidates)
+        for scanner in (scan_page, scan_symbol):
+            with self.assertRaisesRegex(ValueError, "timezone"):
+                scanner("XSP", 100, rows, valuation_utc.replace(tzinfo=None), settings)
+
+    def test_deep_page_reaches_far_strikes_beyond_nearest_eighteen(self):
+        rows, settings = self._deep_rows(), self._deep_settings()
+        pages = self._pages(rows, settings)
+        candidates = [candidate for page in pages for candidate in page.candidates]
+        self.assertEqual(sum(page.attempted for page in pages), 41*40//2)
+        self.assertEqual(sum(page.evaluated for page in pages), 41*40//2)
+        self.assertEqual(pages[-1].contracts_analyzed, 42)
+        self.assertTrue(any([leg.strike for leg in candidate.legs] == [80,120] for candidate in candidates))
+        self.assertFalse(any("scope capped" in note for page in pages for note in page.diagnostics))
+        legacy = scan_symbol("XSP", 100, rows, VALUATION, settings)
+        self.assertFalse(any([leg.strike for leg in c.legs] == [80,120] for c in legacy.candidates))
+
+    def test_deep_pages_finish_beyond_five_thousand_pairs_without_duplicates(self):
+        rows, settings = self._deep_rows(110), self._deep_settings()
+        pages = self._pages(rows, settings)
+        candidates = [candidate for page in pages for candidate in page.candidates]
+        self.assertEqual(sum(page.attempted for page in pages), 110*109//2)
+        self.assertEqual(sum(page.evaluated for page in pages), 110*109//2)
+        self.assertGreater(len(candidates), 5000)
+        identities = [(c.expiry, c.strategy, tuple((leg.kind, leg.strike, leg.action) for leg in c.legs)) for c in candidates]
+        self.assertEqual(len(identities), len(set(identities)))
+        self.assertTrue(pages[-1].complete)
+        self.assertIsNone(pages[-1].next_cursor)
+
+    def test_deep_cursor_determinism_deduplication_and_quantum_independence(self):
+        rows, settings = self._deep_rows(12), self._deep_settings()
+        first = self._pages(rows, settings, quantum=7)
+        reordered = self._pages(list(reversed(rows)) + [rows[0], rows[-1]], settings, quantum=19)
+        def ordered(pages):
+            return sorted((c.strategy, tuple((leg.kind, leg.strike) for leg in c.legs), c.analysis)
+                          for page in pages for c in page.candidates)
+        self.assertEqual(ordered(first), ordered(reordered))
+        self.assertEqual(sum(p.attempted for p in first), sum(p.attempted for p in reordered))
+        source = scan_page("XSP", 100, rows, VALUATION, settings, max_attempts=1)
+        for changed_rows, changed_settings, changed_time in (
+                (rows, {**settings, "min_rr": 1}, VALUATION),
+                ([replace(rows[0], bid=rows[0].bid+.01), *rows[1:]], settings, VALUATION),
+                (rows, settings, VALUATION+timedelta(seconds=1))):
+            with self.assertRaisesRegex(ValueError, "cursor does not match"):
+                scan_page("XSP", 100, changed_rows, changed_time, changed_settings,
+                          cursor=source.next_cursor, max_attempts=1)
+        with self.assertRaisesRegex(ValueError, "positive integer"):
+            scan_page("XSP", 100, rows, VALUATION, settings, max_attempts=0)
+
+    def test_deep_families_round_robin_and_iron_fly_body_need_not_equal_spot(self):
+        rows = [quote("PUT", 660, .08, .10), quote("PUT", 665, .35, .40),
+                quote("PUT", 706, 2.4, 2.5), quote("CALL", 706, 2.4, 2.5),
+                quote("CALL", 733, .45, .49), quote("CALL", 738, .17, .20)]
+        page = scan_page("XSP", 706.62, rows, VALUATION,
+                         self._deep_settings(strategy="Automatic"), max_attempts=10)
+        families = {candidate.strategy for candidate in page.candidates}
+        self.assertIn("Iron condor", families)
+        self.assertIn("Iron butterfly", families)
+        fly = next(candidate for candidate in page.candidates if candidate.strategy == "Iron butterfly")
+        self.assertEqual((fly.legs[1].strike, fly.legs[2].strike), (706,706))
+        self.assertNotEqual(fly.legs[1].strike, fly.spot)
+        self.assertTrue(page.next_cursor)
+
+    def test_deep_put_butterfly_is_modeled_with_exact_middle_quantity(self):
+        rows = [quote("PUT", 95, 1., 1.01), quote("PUT", 100, 3., 3.01),
+                quote("PUT", 105, 6., 6.01), quote("CALL", 100, 3., 3.01)]
+        pages = self._pages(rows, self._deep_settings(strategy="Defined-risk butterfly"))
+        butterfly = next(c for p in pages for c in p.candidates)
+        self.assertTrue(all(leg.kind == "PUT" for leg in butterfly.legs))
+        self.assertEqual([leg.quantity for leg in butterfly.legs], [1,2,1])
+
+    def test_deep_cheap_pruning_matches_exact_qualification_and_avoids_models(self):
+        rows, settings = self._deep_rows(9), self._deep_settings()
+        original = [c for p in self._pages(rows, settings) for c in p.candidates]
+        for pricing in ("Natural", "Midpoint"):
+            constrained = {**settings, "pricing": pricing, "max_risk": 26,
+                           "min_rr": 4, "fee_per_contract": .65, "slippage_per_contract": .02}
+            broad = {**constrained, "max_risk": 100000, "min_rr": 0}
+            all_modeled = [c for p in self._pages(rows, broad) for c in p.candidates]
+            expected = {tuple(leg.strike for leg in c.legs) for c in all_modeled if not qualification(c, constrained)}
+            pages = self._pages(rows, constrained)
+            actual = {tuple(leg.strike for leg in c.legs) for p in pages for c in p.candidates if not c.reasons}
+            self.assertEqual(actual, expected)
+            self.assertGreater(sum(p.prefiltered for p in pages), 0)
+            boundary = all_modeled[0]
+            equal = {**broad, "max_risk": boundary.analysis.max_loss,
+                     "min_rr": boundary.analysis.reward_risk}
+            equality_pages = self._pages(rows, equal)
+            self.assertTrue(any(tuple(leg.strike for leg in c.legs) == tuple(leg.strike for leg in boundary.legs)
+                                for p in equality_pages for c in p.candidates))
+        with patch.object(pop_lab_scan, "analyze", side_effect=AssertionError("must prune first")):
+            page = scan_page("XSP", 100, rows, VALUATION,
+                             {**settings, "min_oi": 1000000}, max_attempts=20)
+        self.assertEqual(page.prefiltered, page.attempted)
+        self.assertEqual(page.evaluated, 0)
+        self.assertTrue(page.contract_rejection_counts)
+        self.assertTrue(original)
+
+    def test_deep_filters_known_bad_legs_before_pair_cursor_and_keeps_atm_inventory(self):
+        rows = [replace(quote("CALL", strike, (250-strike)*.02, (250-strike)*.02+.01),
+                        open_interest=1000 if strike >= 179 else 0)
+                for strike in range(1,201)]
+        rows.append(replace(quote("PUT", 100, 1, 1.01), open_interest=0))
+        settings = self._deep_settings()
+        first = scan_page("XSP", 100, rows, VALUATION, settings, max_attempts=50)
+        self.assertEqual(first.contracts_analyzed, 201)
+        self.assertEqual(first.attempted, 50)
+        self.assertEqual(first.evaluated, 50)
+        self.assertTrue(first.candidates)
+        self.assertTrue(all(all(leg.strike >= 179 for leg in c.legs) for c in first.candidates))
+        self.assertEqual(sum(count for _, count in first.contract_rejection_counts), 179)
+        self.assertTrue(any("contracts excluded before combinations" in note for note in first.diagnostics))
+        second = scan_page("XSP", 100, rows, VALUATION, settings,
+                           cursor=first.next_cursor, max_attempts=50)
+        self.assertFalse(second.contract_rejection_counts)
+        self.assertFalse(any("contracts excluded before combinations" in note for note in second.diagnostics))
+        # Even an excluded quote is part of the frozen source fingerprint.
+        with self.assertRaisesRegex(ValueError, "cursor does not match"):
+            scan_page("XSP", 100, [replace(rows[0], bid=rows[0].bid+.001), *rows[1:]],
+                      VALUATION, settings, cursor=first.next_cursor)
+        small = self._deep_rows(8)
+        small = [replace(q, open_interest=0) if q.kind == "CALL" and q.strike < 83 else q for q in small]
+        brute = [c for p in self._pages(small, {**settings, "min_oi": 0}) for c in p.candidates]
+        expected = {tuple(leg.strike for leg in c.legs) for c in brute if not qualification(c, settings)}
+        filtered = [c for p in self._pages(small, settings) for c in p.candidates]
+        self.assertEqual({tuple(leg.strike for leg in c.legs) for c in filtered if not c.reasons}, expected)
+
+    def test_deep_pages_keep_expirations_roots_and_assignment_research_separate(self):
+        rows = self._deep_rows(4)
+        second_expiry = EXPIRY + timedelta(days=7)
+        second = [replace(row, expiration=second_expiry, root_symbol="SPXW",
+                          settlement_time=SETTLE+timedelta(days=7), osi_key="second-"+row.osi_key) for row in rows]
+        pages = self._pages(rows+second, self._deep_settings(), quantum=2)
+        self.assertEqual({c.expiry for p in pages for c in p.candidates}, {EXPIRY,second_expiry})
+        self.assertTrue(all(len({q.root_symbol for q in c.quotes}) == 1 for p in pages for c in p.candidates))
+        american = [replace(row, symbol="SPY", root_symbol="SPY", exercise_style="AMERICAN", settlement="PHYSICAL") for row in rows]
+        allowed = self._pages(american, self._deep_settings(assignment_free=False, cash_only=False))
+        self.assertTrue(all(c.research_only and c.research_reasons for p in allowed for c in p.candidates))
+        self.assertTrue(any(p.candidates for p in allowed))
+        blocked = self._pages(american, self._deep_settings(assignment_free=True, cash_only=False))
+        self.assertFalse(any(p.candidates for p in blocked))
+        self.assertTrue(any("early assignment" in reason for p in blocked for reason, _ in p.rejection_counts))
+        with patch("builtins.open", side_effect=AssertionError("pure scanner did file I/O")), \
+             patch("socket.create_connection", side_effect=AssertionError("pure scanner did network I/O")):
+            pure = scan_page("XSP", 100, rows, VALUATION, self._deep_settings(), max_attempts=2)
+        self.assertGreater(pure.evaluated, 0)
 
 
 if __name__ == "__main__":

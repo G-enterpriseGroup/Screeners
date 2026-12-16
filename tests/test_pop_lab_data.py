@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from src.pop_lab_data import load_symbol, normalize_chain, normalize_spot, series_terms, verify_contract
+from src.pop_lab_data import load_expiration, load_symbol, normalize_chain, normalize_spot, prepare_symbol, series_terms, verify_contract
 
 
 NOW = datetime(2026, 12, 14, 15, 0, tzinfo=timezone.utc)
@@ -83,7 +83,149 @@ class ClosingQuoteClient:
         return chain(*pairs, status="CLOSING", timestamp=self.closing_time)
 
 
+class IncrementalClient:
+    is_offline = False
+
+    def __init__(self, *, status="REALTIME", timestamp=NOW):
+        self.calls = []
+        self.status, self.timestamp = status, timestamp
+        self.dates = (date(2026, 12, 10), EXPIRY, date(2026, 12, 25), date(2027, 12, 18))
+
+    def get_quote(self, symbol, force_refresh=False):
+        self.calls.append(("quote", symbol, force_refresh))
+        payload = quote(status=self.status, timestamp=self.timestamp)
+        payload["QuoteResponse"]["QuoteData"][0]["Product"]["symbol"] = symbol
+        return payload
+
+    def get_option_expirations(self, symbol, force_refresh=False):
+        self.calls.append(("expirations", symbol, force_refresh))
+        return {"OptionExpireDateResponse": {"ExpirationDate": [
+            {"year": expiry.year, "month": expiry.month, "day": expiry.day}
+            for expiry in reversed((*self.dates, EXPIRY))]}}
+
+    def get_option_chain(self, symbol, year, month, day, *, no_of_strikes, chain_type,
+                         force_refresh=False):
+        self.calls.append(("chain", symbol, date(year, month, day), no_of_strikes, chain_type, force_refresh))
+        payload = chain({"Call": broker_leg(root=symbol, timeStamp=int(self.timestamp.timestamp())),
+                         "Put": broker_leg("Put", root=symbol, timeStamp=int(self.timestamp.timestamp()))},
+                        status=self.status, timestamp=self.timestamp)
+        payload["OptionChainResponse"]["SelectedED"] = {"year": year, "month": month, "day": day}
+        return payload
+
+
 class POpLabDataTests(unittest.TestCase):
+    def test_incremental_reads_cover_all_prepared_expiries_once_without_cross_symbol_state(self):
+        client = IncrementalClient()
+        prepared = prepare_symbol(client, "xsp", 1, 14, now=NOW, force_refresh=True)
+        self.assertEqual(prepared.expiries, (EXPIRY, date(2026, 12, 25)))
+        self.assertFalse(prepared.complete)
+        self.assertEqual(prepared.quote_rows, ())
+        self.assertEqual(prepared.snapshots, ())
+        self.assertEqual(client.calls, [("quote", "XSP", True), ("expirations", "XSP", True)])
+        loaded = [load_expiration(client, prepared, expiry, now=NOW, force_refresh=True)
+                  for expiry in prepared.expiries]
+        self.assertTrue(all(result.complete for result in loaded))
+        self.assertEqual([result.expiries for result in loaded], [(EXPIRY,), (date(2026, 12, 25),)])
+        self.assertEqual([result.snapshots[0].expiration for result in loaded], list(prepared.expiries))
+        self.assertTrue(all(len(result.snapshots) == 1 and len(result.quote_rows) == 2 for result in loaded))
+        self.assertTrue(all(result.spot_quote is prepared.spot_quote and result.spot == prepared.spot for result in loaded))
+        self.assertEqual(client.calls[2:], [("chain", "XSP", expiry, None, "CALLPUT", True)
+                                           for expiry in prepared.expiries])
+        second = prepare_symbol(client, "MRUT", 1, 14, now=NOW)
+        other = load_expiration(client, second, EXPIRY, now=NOW)
+        self.assertTrue(all(row.symbol == "MRUT" and row.root_symbol == "MRUT" for row in other.quote_rows))
+        self.assertEqual(prepared.symbol, "XSP")
+        self.assertTrue(all(row.symbol == "XSP" for result in loaded for row in result.quote_rows))
+        self.assertEqual([call[0] for call in client.calls],
+                         ["quote", "expirations", "chain", "chain", "quote", "expirations", "chain"])
+
+    def test_incremental_load_refuses_unrequested_or_invalid_expiry_without_broker_calls(self):
+        client = IncrementalClient()
+        prepared = prepare_symbol(client, "XSP", 1, 14, now=NOW)
+        before = list(client.calls)
+        for expiry in (NOW, "2026-12-18", date(2026, 12, 19)):
+            with self.subTest(expiry=expiry), self.assertRaisesRegex(ValueError, "prepared broker dates"):
+                load_expiration(client, prepared, expiry, now=NOW)
+        self.assertEqual(client.calls, before)
+
+    def test_incremental_live_spot_must_stay_fresh_and_can_be_reprepared(self):
+        for status, maximum in (("REALTIME", 300), ("DELAYED", 1200)):
+            with self.subTest(status=status):
+                client = IncrementalClient(status=status)
+                prepared = prepare_symbol(client, "XSP", 1, 14, now=NOW)
+                stale_at = NOW + timedelta(seconds=maximum + 1)
+                blocked = load_expiration(client, prepared, EXPIRY, now=stale_at)
+                self.assertFalse(blocked.quote_rows)
+                self.assertFalse(blocked.complete)
+                self.assertTrue(any("prepare the symbol again" in warning for warning in blocked.warnings))
+                self.assertEqual(len(client.calls), 2)
+                client.timestamp = stale_at
+                fresh = prepare_symbol(client, "XSP", 1, 14, now=stale_at, force_refresh=True)
+                loaded = load_expiration(client, fresh, EXPIRY, now=stale_at, force_refresh=True)
+                self.assertTrue(loaded.complete)
+                self.assertTrue(all(not row.issues for row in loaded.quote_rows))
+                self.assertEqual(loaded.spot_quote.quote_time, stale_at)
+                self.assertEqual([call[0] for call in client.calls], ["quote", "expirations", "quote", "expirations", "chain"])
+
+    def test_incremental_closing_research_keeps_original_spot_and_contract_times(self):
+        client = IncrementalClient(status="CLOSING", timestamp=NOW-timedelta(hours=8))
+        strict = prepare_symbol(client, "XSP", 1, 14, now=NOW)
+        self.assertFalse(strict.expiries)
+        self.assertEqual(len(client.calls), 1)
+        prepared = prepare_symbol(client, "XSP", 1, 14, now=NOW, allow_closing=True)
+        loaded = load_expiration(client, prepared, EXPIRY, now=NOW+timedelta(hours=1))
+        self.assertTrue(loaded.complete)
+        self.assertTrue(loaded.research_only)
+        self.assertIs(loaded.spot_quote, prepared.spot_quote)
+        self.assertEqual(loaded.data_updated, client.timestamp)
+        self.assertTrue(all(row.research_only and row.quote_time == client.timestamp for row in loaded.quote_rows))
+
+    def test_incremental_preparation_rejects_bad_or_other_underlying_before_expirations(self):
+        class BadQuote(IncrementalClient):
+            def get_quote(self, symbol, force_refresh=False):
+                payload = super().get_quote(symbol, force_refresh)
+                payload["QuoteResponse"]["QuoteData"][0]["All"]["lastTrade"] = None
+                return payload
+
+        class OtherQuote(IncrementalClient):
+            def get_quote(self, symbol, force_refresh=False):
+                payload = super().get_quote(symbol, force_refresh)
+                payload["QuoteResponse"]["QuoteData"][0]["Product"]["symbol"] = "MRUT"
+                return payload
+
+        for client, reason in ((BadQuote(), "missing underlying price"),
+                               (OtherQuote(), "underlying symbol differs from request")):
+            with self.subTest(reason=reason):
+                result = prepare_symbol(client, "XSP", 1, 14, now=NOW)
+                self.assertFalse(result.expiries)
+                self.assertFalse(result.quote_rows)
+                self.assertEqual([call[0] for call in client.calls], ["quote"])
+                self.assertTrue(any(reason in warning for warning in result.warnings))
+
+    def test_incremental_reads_reject_offline_and_cache_fallbacks(self):
+        client = IncrementalClient()
+        with patch("src.pop_lab_data._cached_source_invalid", side_effect=(False, True)):
+            rejected = prepare_symbol(client, "XSP", 1, 14, now=NOW)
+        self.assertFalse(rejected.expiries)
+        self.assertTrue(any("cached/offline" in warning for warning in rejected.warnings))
+        client.calls.clear()
+        with patch("src.pop_lab_data._cached_source_invalid", return_value=True):
+            rejected = prepare_symbol(client, "XSP", 1, 14, now=NOW)
+        self.assertEqual([call[0] for call in client.calls], ["quote"])
+        self.assertFalse(rejected.expiries)
+        prepared = prepare_symbol(client, "XSP", 1, 14, now=NOW)
+        with patch("src.pop_lab_data._cached_source_invalid", return_value=True):
+            rejected = load_expiration(client, prepared, EXPIRY, now=NOW)
+        self.assertFalse(rejected.complete)
+        self.assertTrue(all(row.issues for row in rejected.quote_rows))
+        self.assertFalse(rejected.snapshots[0].options)
+        self.assertTrue(any("cached/offline" in warning for warning in rejected.warnings))
+        client.is_offline = True
+        before = list(client.calls)
+        self.assertFalse(prepare_symbol(client, "XSP", 1, 14, now=NOW).expiries)
+        self.assertFalse(load_expiration(client, prepared, EXPIRY, now=NOW).quote_rows)
+        self.assertEqual(client.calls, before)
+
     def test_exact_series_terms_do_not_guess_ambiguous_indexes(self):
         self.assertEqual(series_terms("XSP", EXPIRY)[0:3], ("EUROPEAN", "CASH", 100))
         self.assertEqual(series_terms("XSP", EXPIRY)[3].isoformat(), "2026-12-18T16:00:00-05:00")

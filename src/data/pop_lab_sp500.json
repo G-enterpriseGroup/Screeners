@@ -1,0 +1,3047 @@
+{
+  "schema_version": 1,
+  "index": "S&P 500",
+  "source_name": "State Street SPY daily holdings, common-share tickers",
+  "source_url": "https://www.ssga.com/library-content/products/fund-data/etfs/us/holdings-daily-us-en-spy.xlsx",
+  "source_page_url": "https://www.ssga.com/us/en/intermediary/etfs/state-street-spdr-sp-500-etf-trust-spy",
+  "source_as_of": "2026-12-14",
+  "retrieved_at": "2026-12-16T03:47:22+00:00",
+  "source_sha256": "c196dafa7d96b7acc5b9948c735b7851e86a2909f6e2a0c6ccb304b6cbaa6570",
+  "crosscheck_url": "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies",
+  "crosscheck_sha256": "ed4ca131fbeaf0097dd95446a46585c3b61c50e1eb1aebcaa5b1dbaa37b14b06",
+  "crosscheck_result": "All 503 source common-share symbols matched the current constituent table; 500 unique issuer CIKs.",
+  "constituent_count": 503,
+  "company_count": 500,
+  "order": "State Street holdings order; no weights or prices are stored.",
+  "symbol_convention": "Uppercase; class-share dots become hyphens for the existing Pop Lab watchlist convention. Original symbols are preserved.",
+  "excluded_source_holdings": [
+    {
+      "source_symbol": "-",
+      "name": "US DOLLAR"
+    },
+    {
+      "source_symbol": "2602335D",
+      "name": "CONTRA HOLOGIC INCORPO"
+    }
+  ],
+  "members": [
+    {
+      "symbol": "AAPL",
+      "source_symbol": "AAPL",
+      "name": "Apple Inc.",
+      "cik": "0000320193"
+    },
+    {
+      "symbol": "MSFT",
+      "source_symbol": "MSFT",
+      "name": "Microsoft",
+      "cik": "0000789019"
+    },
+    {
+      "symbol": "NVDA",
+      "source_symbol": "NVDA",
+      "name": "Nvidia",
+      "cik": "0001045810"
+    },
+    {
+      "symbol": "AMZN",
+      "source_symbol": "AMZN",
+      "name": "Amazon",
+      "cik": "0001018724"
+    },
+    {
+      "symbol": "AVGO",
+      "source_symbol": "AVGO",
+      "name": "Broadcom",
+      "cik": "0001730168"
+    },
+    {
+      "symbol": "GOOGL",
+      "source_symbol": "GOOGL",
+      "name": "Alphabet Inc. (Class A)",
+      "cik": "0001652044"
+    },
+    {
+      "symbol": "META",
+      "source_symbol": "META",
+      "name": "Meta Platforms",
+      "cik": "0001326801"
+    },
+    {
+      "symbol": "GOOG",
+      "source_symbol": "GOOG",
+      "name": "Alphabet Inc. (Class C)",
+      "cik": "0001652044"
+    },
+    {
+      "symbol": "LLY",
+      "source_symbol": "LLY",
+      "name": "Lilly (Eli)",
+      "cik": "0000059478"
+    },
+    {
+      "symbol": "BRK-B",
+      "source_symbol": "BRK.B",
+      "name": "Berkshire Hathaway",
+      "cik": "0001067983"
+    },
+    {
+      "symbol": "TSLA",
+      "source_symbol": "TSLA",
+      "name": "Tesla, Inc.",
+      "cik": "0001318605"
+    },
+    {
+      "symbol": "MU",
+      "source_symbol": "MU",
+      "name": "Micron Technology",
+      "cik": "0000723125"
+    },
+    {
+      "symbol": "JPM",
+      "source_symbol": "JPM",
+      "name": "JPMorgan Chase",
+      "cik": "0000019617"
+    },
+    {
+      "symbol": "V",
+      "source_symbol": "V",
+      "name": "Visa Inc.",
+      "cik": "0001403161"
+    },
+    {
+      "symbol": "AMD",
+      "source_symbol": "AMD",
+      "name": "Advanced Micro Devices",
+      "cik": "0000002488"
+    },
+    {
+      "symbol": "JNJ",
+      "source_symbol": "JNJ",
+      "name": "Johnson & Johnson",
+      "cik": "0000200406"
+    },
+    {
+      "symbol": "XOM",
+      "source_symbol": "XOM",
+      "name": "ExxonMobil",
+      "cik": "0002115436"
+    },
+    {
+      "symbol": "WMT",
+      "source_symbol": "WMT",
+      "name": "Walmart",
+      "cik": "0000104169"
+    },
+    {
+      "symbol": "MA",
+      "source_symbol": "MA",
+      "name": "Mastercard",
+      "cik": "0001141391"
+    },
+    {
+      "symbol": "ABBV",
+      "source_symbol": "ABBV",
+      "name": "AbbVie",
+      "cik": "0001551152"
+    },
+    {
+      "symbol": "CSCO",
+      "source_symbol": "CSCO",
+      "name": "Cisco",
+      "cik": "0000858877"
+    },
+    {
+      "symbol": "COST",
+      "source_symbol": "COST",
+      "name": "Costco",
+      "cik": "0000909832"
+    },
+    {
+      "symbol": "PLTR",
+      "source_symbol": "PLTR",
+      "name": "Palantir Technologies",
+      "cik": "0001321655"
+    },
+    {
+      "symbol": "PG",
+      "source_symbol": "PG",
+      "name": "Procter & Gamble",
+      "cik": "0000080424"
+    },
+    {
+      "symbol": "CVX",
+      "source_symbol": "CVX",
+      "name": "Chevron Corporation",
+      "cik": "0000093410"
+    },
+    {
+      "symbol": "KO",
+      "source_symbol": "KO",
+      "name": "Coca-Cola Company (The)",
+      "cik": "0000021344"
+    },
+    {
+      "symbol": "GE",
+      "source_symbol": "GE",
+      "name": "GE Aerospace",
+      "cik": "0000040545"
+    },
+    {
+      "symbol": "PANW",
+      "source_symbol": "PANW",
+      "name": "Palo Alto Networks",
+      "cik": "0001327567"
+    },
+    {
+      "symbol": "MRK",
+      "source_symbol": "MRK",
+      "name": "Merck & Co.",
+      "cik": "0000310158"
+    },
+    {
+      "symbol": "HD",
+      "source_symbol": "HD",
+      "name": "Home Depot (The)",
+      "cik": "0000354950"
+    },
+    {
+      "symbol": "UNH",
+      "source_symbol": "UNH",
+      "name": "UnitedHealth Group",
+      "cik": "0000731766"
+    },
+    {
+      "symbol": "BAC",
+      "source_symbol": "BAC",
+      "name": "Bank of America",
+      "cik": "0000070858"
+    },
+    {
+      "symbol": "PM",
+      "source_symbol": "PM",
+      "name": "Philip Morris International",
+      "cik": "0001413329"
+    },
+    {
+      "symbol": "RTX",
+      "source_symbol": "RTX",
+      "name": "RTX Corporation",
+      "cik": "0000101829"
+    },
+    {
+      "symbol": "INTC",
+      "source_symbol": "INTC",
+      "name": "Intel",
+      "cik": "0000050863"
+    },
+    {
+      "symbol": "AMGN",
+      "source_symbol": "AMGN",
+      "name": "Amgen",
+      "cik": "0000318154"
+    },
+    {
+      "symbol": "IBM",
+      "source_symbol": "IBM",
+      "name": "IBM",
+      "cik": "0000051143"
+    },
+    {
+      "symbol": "TMO",
+      "source_symbol": "TMO",
+      "name": "Thermo Fisher Scientific",
+      "cik": "0000097745"
+    },
+    {
+      "symbol": "NFLX",
+      "source_symbol": "NFLX",
+      "name": "Netflix",
+      "cik": "0001065280"
+    },
+    {
+      "symbol": "CAT",
+      "source_symbol": "CAT",
+      "name": "Caterpillar Inc.",
+      "cik": "0000018230"
+    },
+    {
+      "symbol": "TXN",
+      "source_symbol": "TXN",
+      "name": "Texas Instruments",
+      "cik": "0000097476"
+    },
+    {
+      "symbol": "AMAT",
+      "source_symbol": "AMAT",
+      "name": "Applied Materials",
+      "cik": "0000006951"
+    },
+    {
+      "symbol": "CRWD",
+      "source_symbol": "CRWD",
+      "name": "CrowdStrike",
+      "cik": "0001535527"
+    },
+    {
+      "symbol": "LIN",
+      "source_symbol": "LIN",
+      "name": "Linde plc",
+      "cik": "0001707925"
+    },
+    {
+      "symbol": "DIS",
+      "source_symbol": "DIS",
+      "name": "Walt Disney Company (The)",
+      "cik": "0001744489"
+    },
+    {
+      "symbol": "GS",
+      "source_symbol": "GS",
+      "name": "Goldman Sachs",
+      "cik": "0000886982"
+    },
+    {
+      "symbol": "WFC",
+      "source_symbol": "WFC",
+      "name": "Wells Fargo",
+      "cik": "0000072971"
+    },
+    {
+      "symbol": "LRCX",
+      "source_symbol": "LRCX",
+      "name": "Lam Research",
+      "cik": "0000707549"
+    },
+    {
+      "symbol": "MCD",
+      "source_symbol": "MCD",
+      "name": "McDonald's",
+      "cik": "0000063908"
+    },
+    {
+      "symbol": "VZ",
+      "source_symbol": "VZ",
+      "name": "Verizon",
+      "cik": "0000732712"
+    },
+    {
+      "symbol": "ANET",
+      "source_symbol": "ANET",
+      "name": "Arista Networks",
+      "cik": "0001596532"
+    },
+    {
+      "symbol": "GILD",
+      "source_symbol": "GILD",
+      "name": "Gilead Sciences",
+      "cik": "0000882095"
+    },
+    {
+      "symbol": "ORCL",
+      "source_symbol": "ORCL",
+      "name": "Oracle Corporation",
+      "cik": "0001341439"
+    },
+    {
+      "symbol": "MS",
+      "source_symbol": "MS",
+      "name": "Morgan Stanley",
+      "cik": "0000895421"
+    },
+    {
+      "symbol": "PEP",
+      "source_symbol": "PEP",
+      "name": "PepsiCo",
+      "cik": "0000077476"
+    },
+    {
+      "symbol": "GEV",
+      "source_symbol": "GEV",
+      "name": "GE Vernova",
+      "cik": "0001996810"
+    },
+    {
+      "symbol": "WELL",
+      "source_symbol": "WELL",
+      "name": "Welltower",
+      "cik": "0000766704"
+    },
+    {
+      "symbol": "ABT",
+      "source_symbol": "ABT",
+      "name": "Abbott Laboratories",
+      "cik": "0000001800"
+    },
+    {
+      "symbol": "APH",
+      "source_symbol": "APH",
+      "name": "Amphenol",
+      "cik": "0000820313"
+    },
+    {
+      "symbol": "C",
+      "source_symbol": "C",
+      "name": "Citigroup",
+      "cik": "0000831001"
+    },
+    {
+      "symbol": "KLAC",
+      "source_symbol": "KLAC",
+      "name": "KLA Corporation",
+      "cik": "0000319201"
+    },
+    {
+      "symbol": "UNP",
+      "source_symbol": "UNP",
+      "name": "Union Pacific Corporation",
+      "cik": "0000100885"
+    },
+    {
+      "symbol": "NEE",
+      "source_symbol": "NEE",
+      "name": "NextEra Energy",
+      "cik": "0000753308"
+    },
+    {
+      "symbol": "PFE",
+      "source_symbol": "PFE",
+      "name": "Pfizer",
+      "cik": "0000078003"
+    },
+    {
+      "symbol": "ADI",
+      "source_symbol": "ADI",
+      "name": "Analog Devices",
+      "cik": "0000006281"
+    },
+    {
+      "symbol": "QCOM",
+      "source_symbol": "QCOM",
+      "name": "Qualcomm",
+      "cik": "0000804328"
+    },
+    {
+      "symbol": "AXP",
+      "source_symbol": "AXP",
+      "name": "American Express",
+      "cik": "0000004962"
+    },
+    {
+      "symbol": "DE",
+      "source_symbol": "DE",
+      "name": "Deere & Company",
+      "cik": "0000315189"
+    },
+    {
+      "symbol": "BLK",
+      "source_symbol": "BLK",
+      "name": "BlackRock",
+      "cik": "0002012383"
+    },
+    {
+      "symbol": "T",
+      "source_symbol": "T",
+      "name": "AT&T",
+      "cik": "0000732717"
+    },
+    {
+      "symbol": "TJX",
+      "source_symbol": "TJX",
+      "name": "TJX Companies",
+      "cik": "0000109198"
+    },
+    {
+      "symbol": "COP",
+      "source_symbol": "COP",
+      "name": "ConocoPhillips",
+      "cik": "0001163165"
+    },
+    {
+      "symbol": "SCHW",
+      "source_symbol": "SCHW",
+      "name": "Charles Schwab Corporation",
+      "cik": "0000316709"
+    },
+    {
+      "symbol": "ISRG",
+      "source_symbol": "ISRG",
+      "name": "Intuitive Surgical",
+      "cik": "0001035267"
+    },
+    {
+      "symbol": "ACN",
+      "source_symbol": "ACN",
+      "name": "Accenture",
+      "cik": "0001467373"
+    },
+    {
+      "symbol": "DHR",
+      "source_symbol": "DHR",
+      "name": "Danaher Corporation",
+      "cik": "0000313616"
+    },
+    {
+      "symbol": "SPGI",
+      "source_symbol": "SPGI",
+      "name": "S&P Global",
+      "cik": "0000064040"
+    },
+    {
+      "symbol": "CRM",
+      "source_symbol": "CRM",
+      "name": "Salesforce",
+      "cik": "0001108524"
+    },
+    {
+      "symbol": "VRTX",
+      "source_symbol": "VRTX",
+      "name": "Vertex Pharmaceuticals",
+      "cik": "0000875320"
+    },
+    {
+      "symbol": "MRVL",
+      "source_symbol": "MRVL",
+      "name": "Marvell Technology",
+      "cik": "0001835632"
+    },
+    {
+      "symbol": "PGR",
+      "source_symbol": "PGR",
+      "name": "Progressive Corporation",
+      "cik": "0000080661"
+    },
+    {
+      "symbol": "MO",
+      "source_symbol": "MO",
+      "name": "Altria",
+      "cik": "0000764180"
+    },
+    {
+      "symbol": "LOW",
+      "source_symbol": "LOW",
+      "name": "Lowe's",
+      "cik": "0000060667"
+    },
+    {
+      "symbol": "CB",
+      "source_symbol": "CB",
+      "name": "Chubb Limited",
+      "cik": "0000896159"
+    },
+    {
+      "symbol": "LMT",
+      "source_symbol": "LMT",
+      "name": "Lockheed Martin",
+      "cik": "0000936468"
+    },
+    {
+      "symbol": "ETN",
+      "source_symbol": "ETN",
+      "name": "Eaton Corporation",
+      "cik": "0001551182"
+    },
+    {
+      "symbol": "UBER",
+      "source_symbol": "UBER",
+      "name": "Uber",
+      "cik": "0001543151"
+    },
+    {
+      "symbol": "MCK",
+      "source_symbol": "MCK",
+      "name": "McKesson",
+      "cik": "0000927653"
+    },
+    {
+      "symbol": "ADP",
+      "source_symbol": "ADP",
+      "name": "Automatic Data Processing",
+      "cik": "0000008670"
+    },
+    {
+      "symbol": "PLD",
+      "source_symbol": "PLD",
+      "name": "Prologis",
+      "cik": "0001045609"
+    },
+    {
+      "symbol": "BA",
+      "source_symbol": "BA",
+      "name": "Boeing",
+      "cik": "0000012927"
+    },
+    {
+      "symbol": "STX",
+      "source_symbol": "STX",
+      "name": "Seagate Technology",
+      "cik": "0001137789"
+    },
+    {
+      "symbol": "SBUX",
+      "source_symbol": "SBUX",
+      "name": "Starbucks",
+      "cik": "0000829224"
+    },
+    {
+      "symbol": "PH",
+      "source_symbol": "PH",
+      "name": "Parker Hannifin",
+      "cik": "0000076334"
+    },
+    {
+      "symbol": "APP",
+      "source_symbol": "APP",
+      "name": "AppLovin",
+      "cik": "0001751008"
+    },
+    {
+      "symbol": "MDT",
+      "source_symbol": "MDT",
+      "name": "Medtronic",
+      "cik": "0001613103"
+    },
+    {
+      "symbol": "WDC",
+      "source_symbol": "WDC",
+      "name": "Western Digital",
+      "cik": "0000106040"
+    },
+    {
+      "symbol": "BKNG",
+      "source_symbol": "BKNG",
+      "name": "Booking Holdings",
+      "cik": "0001075531"
+    },
+    {
+      "symbol": "CME",
+      "source_symbol": "CME",
+      "name": "CME Group",
+      "cik": "0001156375"
+    },
+    {
+      "symbol": "BMY",
+      "source_symbol": "BMY",
+      "name": "Bristol Myers Squibb",
+      "cik": "0000014272"
+    },
+    {
+      "symbol": "NEM",
+      "source_symbol": "NEM",
+      "name": "Newmont",
+      "cik": "0001164727"
+    },
+    {
+      "symbol": "SO",
+      "source_symbol": "SO",
+      "name": "Southern Company",
+      "cik": "0000092122"
+    },
+    {
+      "symbol": "FTNT",
+      "source_symbol": "FTNT",
+      "name": "Fortinet",
+      "cik": "0001262039"
+    },
+    {
+      "symbol": "COF",
+      "source_symbol": "COF",
+      "name": "Capital One",
+      "cik": "0000927628"
+    },
+    {
+      "symbol": "SYK",
+      "source_symbol": "SYK",
+      "name": "Stryker Corporation",
+      "cik": "0000310764"
+    },
+    {
+      "symbol": "CVS",
+      "source_symbol": "CVS",
+      "name": "CVS Health",
+      "cik": "0000064803"
+    },
+    {
+      "symbol": "REGN",
+      "source_symbol": "REGN",
+      "name": "Regeneron Pharmaceuticals",
+      "cik": "0000872589"
+    },
+    {
+      "symbol": "SNDK",
+      "source_symbol": "SNDK",
+      "name": "Sandisk",
+      "cik": "0002023554"
+    },
+    {
+      "symbol": "ICE",
+      "source_symbol": "ICE",
+      "name": "Intercontinental Exchange",
+      "cik": "0001571949"
+    },
+    {
+      "symbol": "MRSH",
+      "source_symbol": "MRSH",
+      "name": "Marsh McLennan",
+      "cik": "0000062709"
+    },
+    {
+      "symbol": "DUK",
+      "source_symbol": "DUK",
+      "name": "Duke Energy",
+      "cik": "0001326160"
+    },
+    {
+      "symbol": "MPC",
+      "source_symbol": "MPC",
+      "name": "Marathon Petroleum",
+      "cik": "0001510295"
+    },
+    {
+      "symbol": "EQIX",
+      "source_symbol": "EQIX",
+      "name": "Equinix",
+      "cik": "0001101239"
+    },
+    {
+      "symbol": "VLO",
+      "source_symbol": "VLO",
+      "name": "Valero Energy",
+      "cik": "0001035002"
+    },
+    {
+      "symbol": "HWM",
+      "source_symbol": "HWM",
+      "name": "Howmet Aerospace",
+      "cik": "0000004281"
+    },
+    {
+      "symbol": "GD",
+      "source_symbol": "GD",
+      "name": "General Dynamics",
+      "cik": "0000040533"
+    },
+    {
+      "symbol": "MMM",
+      "source_symbol": "MMM",
+      "name": "3M",
+      "cik": "0000066740"
+    },
+    {
+      "symbol": "PSX",
+      "source_symbol": "PSX",
+      "name": "Phillips 66",
+      "cik": "0001534701"
+    },
+    {
+      "symbol": "BNY",
+      "source_symbol": "BNY",
+      "name": "BNY Mellon",
+      "cik": "0001390777"
+    },
+    {
+      "symbol": "CMCSA",
+      "source_symbol": "CMCSA",
+      "name": "Comcast",
+      "cik": "0001166691"
+    },
+    {
+      "symbol": "MSI",
+      "source_symbol": "MSI",
+      "name": "Motorola Solutions",
+      "cik": "0000068505"
+    },
+    {
+      "symbol": "DELL",
+      "source_symbol": "DELL",
+      "name": "Dell Technologies",
+      "cik": "0001571996"
+    },
+    {
+      "symbol": "WM",
+      "source_symbol": "WM",
+      "name": "Waste Management",
+      "cik": "0000823768"
+    },
+    {
+      "symbol": "CSX",
+      "source_symbol": "CSX",
+      "name": "CSX Corporation",
+      "cik": "0000277948"
+    },
+    {
+      "symbol": "PWR",
+      "source_symbol": "PWR",
+      "name": "Quanta Services",
+      "cik": "0001050915"
+    },
+    {
+      "symbol": "AMT",
+      "source_symbol": "AMT",
+      "name": "American Tower",
+      "cik": "0001053507"
+    },
+    {
+      "symbol": "MAR",
+      "source_symbol": "MAR",
+      "name": "Marriott International",
+      "cik": "0001048286"
+    },
+    {
+      "symbol": "TT",
+      "source_symbol": "TT",
+      "name": "Trane Technologies",
+      "cik": "0001466258"
+    },
+    {
+      "symbol": "SNPS",
+      "source_symbol": "SNPS",
+      "name": "Synopsys",
+      "cik": "0000883241"
+    },
+    {
+      "symbol": "EMR",
+      "source_symbol": "EMR",
+      "name": "Emerson Electric",
+      "cik": "0000032604"
+    },
+    {
+      "symbol": "WMB",
+      "source_symbol": "WMB",
+      "name": "Williams Companies",
+      "cik": "0000107263"
+    },
+    {
+      "symbol": "MRNA",
+      "source_symbol": "MRNA",
+      "name": "Moderna",
+      "cik": "0001682852"
+    },
+    {
+      "symbol": "CDNS",
+      "source_symbol": "CDNS",
+      "name": "Cadence Design Systems",
+      "cik": "0000813672"
+    },
+    {
+      "symbol": "BX",
+      "source_symbol": "BX",
+      "name": "Blackstone Inc.",
+      "cik": "0001393818"
+    },
+    {
+      "symbol": "ADBE",
+      "source_symbol": "ADBE",
+      "name": "Adobe Inc.",
+      "cik": "0000796343"
+    },
+    {
+      "symbol": "UPS",
+      "source_symbol": "UPS",
+      "name": "United Parcel Service",
+      "cik": "0001090727"
+    },
+    {
+      "symbol": "HLT",
+      "source_symbol": "HLT",
+      "name": "Hilton Worldwide",
+      "cik": "0001585689"
+    },
+    {
+      "symbol": "JCI",
+      "source_symbol": "JCI",
+      "name": "Johnson Controls",
+      "cik": "0000833444"
+    },
+    {
+      "symbol": "NOW",
+      "source_symbol": "NOW",
+      "name": "ServiceNow",
+      "cik": "0001373715"
+    },
+    {
+      "symbol": "MDLZ",
+      "source_symbol": "MDLZ",
+      "name": "Mondelez International",
+      "cik": "0001103982"
+    },
+    {
+      "symbol": "USB",
+      "source_symbol": "USB",
+      "name": "U.S. Bancorp",
+      "cik": "0000036104"
+    },
+    {
+      "symbol": "GLW",
+      "source_symbol": "GLW",
+      "name": "Corning Inc.",
+      "cik": "0000024741"
+    },
+    {
+      "symbol": "ELV",
+      "source_symbol": "ELV",
+      "name": "Elevance Health",
+      "cik": "0001156039"
+    },
+    {
+      "symbol": "RCL",
+      "source_symbol": "RCL",
+      "name": "Royal Caribbean Group",
+      "cik": "0000884887"
+    },
+    {
+      "symbol": "SHW",
+      "source_symbol": "SHW",
+      "name": "Sherwin-Williams",
+      "cik": "0000089800"
+    },
+    {
+      "symbol": "TRV",
+      "source_symbol": "TRV",
+      "name": "Travelers Companies (The)",
+      "cik": "0000086312"
+    },
+    {
+      "symbol": "ABNB",
+      "source_symbol": "ABNB",
+      "name": "Airbnb",
+      "cik": "0001559720"
+    },
+    {
+      "symbol": "CEG",
+      "source_symbol": "CEG",
+      "name": "Constellation Energy",
+      "cik": "0001868275"
+    },
+    {
+      "symbol": "PNC",
+      "source_symbol": "PNC",
+      "name": "PNC Financial Services",
+      "cik": "0000713676"
+    },
+    {
+      "symbol": "NOC",
+      "source_symbol": "NOC",
+      "name": "Northrop Grumman",
+      "cik": "0001133421"
+    },
+    {
+      "symbol": "CL",
+      "source_symbol": "CL",
+      "name": "Colgate-Palmolive",
+      "cik": "0000021665"
+    },
+    {
+      "symbol": "TMUS",
+      "source_symbol": "TMUS",
+      "name": "T-Mobile US",
+      "cik": "0001283699"
+    },
+    {
+      "symbol": "CTAS",
+      "source_symbol": "CTAS",
+      "name": "Cintas",
+      "cik": "0000723254"
+    },
+    {
+      "symbol": "ECL",
+      "source_symbol": "ECL",
+      "name": "Ecolab",
+      "cik": "0000031462"
+    },
+    {
+      "symbol": "INTU",
+      "source_symbol": "INTU",
+      "name": "Intuit",
+      "cik": "0000896878"
+    },
+    {
+      "symbol": "TGT",
+      "source_symbol": "TGT",
+      "name": "Target Corporation",
+      "cik": "0000027419"
+    },
+    {
+      "symbol": "SPG",
+      "source_symbol": "SPG",
+      "name": "Simon Property Group",
+      "cik": "0001063761"
+    },
+    {
+      "symbol": "GM",
+      "source_symbol": "GM",
+      "name": "General Motors",
+      "cik": "0001467858"
+    },
+    {
+      "symbol": "ORLY",
+      "source_symbol": "ORLY",
+      "name": "O'Reilly Automotive",
+      "cik": "0000898173"
+    },
+    {
+      "symbol": "EOG",
+      "source_symbol": "EOG",
+      "name": "EOG Resources",
+      "cik": "0000821189"
+    },
+    {
+      "symbol": "NSC",
+      "source_symbol": "NSC",
+      "name": "Norfolk Southern",
+      "cik": "0000702165"
+    },
+    {
+      "symbol": "HON",
+      "source_symbol": "HON",
+      "name": "Honeywell Technologies",
+      "cik": "0000773840"
+    },
+    {
+      "symbol": "HCA",
+      "source_symbol": "HCA",
+      "name": "HCA Healthcare",
+      "cik": "0000860730"
+    },
+    {
+      "symbol": "ITW",
+      "source_symbol": "ITW",
+      "name": "Illinois Tool Works",
+      "cik": "0000049826"
+    },
+    {
+      "symbol": "AJG",
+      "source_symbol": "AJG",
+      "name": "Arthur J. Gallagher & Co.",
+      "cik": "0000354190"
+    },
+    {
+      "symbol": "FCX",
+      "source_symbol": "FCX",
+      "name": "Freeport-McMoRan",
+      "cik": "0000831259"
+    },
+    {
+      "symbol": "MCO",
+      "source_symbol": "MCO",
+      "name": "Moody's Corporation",
+      "cik": "0001059556"
+    },
+    {
+      "symbol": "TDG",
+      "source_symbol": "TDG",
+      "name": "TransDigm Group",
+      "cik": "0001260221"
+    },
+    {
+      "symbol": "COR",
+      "source_symbol": "COR",
+      "name": "Cencora",
+      "cik": "0001140859"
+    },
+    {
+      "symbol": "CI",
+      "source_symbol": "CI",
+      "name": "Cigna",
+      "cik": "0001739940"
+    },
+    {
+      "symbol": "AON",
+      "source_symbol": "AON",
+      "name": "Aon plc",
+      "cik": "0000315293"
+    },
+    {
+      "symbol": "AEP",
+      "source_symbol": "AEP",
+      "name": "American Electric Power",
+      "cik": "0000004904"
+    },
+    {
+      "symbol": "VRT",
+      "source_symbol": "VRT",
+      "name": "Vertiv",
+      "cik": "0001674101"
+    },
+    {
+      "symbol": "BSX",
+      "source_symbol": "BSX",
+      "name": "Boston Scientific",
+      "cik": "0000885725"
+    },
+    {
+      "symbol": "APD",
+      "source_symbol": "APD",
+      "name": "Air Products",
+      "cik": "0000002969"
+    },
+    {
+      "symbol": "DASH",
+      "source_symbol": "DASH",
+      "name": "DoorDash",
+      "cik": "0001792789"
+    },
+    {
+      "symbol": "FDX",
+      "source_symbol": "FDX",
+      "name": "FedEx",
+      "cik": "0001048911"
+    },
+    {
+      "symbol": "KMB",
+      "source_symbol": "KMB",
+      "name": "Kimberly-Clark",
+      "cik": "0000055785"
+    },
+    {
+      "symbol": "URI",
+      "source_symbol": "URI",
+      "name": "United Rentals",
+      "cik": "0001067701"
+    },
+    {
+      "symbol": "MPWR",
+      "source_symbol": "MPWR",
+      "name": "Monolithic Power Systems",
+      "cik": "0001280452"
+    },
+    {
+      "symbol": "TRGP",
+      "source_symbol": "TRGP",
+      "name": "Targa Resources",
+      "cik": "0001389170"
+    },
+    {
+      "symbol": "SLB",
+      "source_symbol": "SLB",
+      "name": "Schlumberger",
+      "cik": "0000087347"
+    },
+    {
+      "symbol": "ALL",
+      "source_symbol": "ALL",
+      "name": "Allstate",
+      "cik": "0000899051"
+    },
+    {
+      "symbol": "ROST",
+      "source_symbol": "ROST",
+      "name": "Ross Stores",
+      "cik": "0000745732"
+    },
+    {
+      "symbol": "GWW",
+      "source_symbol": "GWW",
+      "name": "W. W. Grainger",
+      "cik": "0000277135"
+    },
+    {
+      "symbol": "CAH",
+      "source_symbol": "CAH",
+      "name": "Cardinal Health",
+      "cik": "0000721371"
+    },
+    {
+      "symbol": "MNST",
+      "source_symbol": "MNST",
+      "name": "Monster Beverage",
+      "cik": "0000865752"
+    },
+    {
+      "symbol": "KMI",
+      "source_symbol": "KMI",
+      "name": "Kinder Morgan",
+      "cik": "0001506307"
+    },
+    {
+      "symbol": "EW",
+      "source_symbol": "EW",
+      "name": "Edwards Lifesciences",
+      "cik": "0001099800"
+    },
+    {
+      "symbol": "NXPI",
+      "source_symbol": "NXPI",
+      "name": "NXP Semiconductors",
+      "cik": "0001413447"
+    },
+    {
+      "symbol": "KKR",
+      "source_symbol": "KKR",
+      "name": "KKR & Co.",
+      "cik": "0001404912"
+    },
+    {
+      "symbol": "FAST",
+      "source_symbol": "FAST",
+      "name": "Fastenal",
+      "cik": "0000815556"
+    },
+    {
+      "symbol": "DDOG",
+      "source_symbol": "DDOG",
+      "name": "Datadog",
+      "cik": "0001561550"
+    },
+    {
+      "symbol": "TEL",
+      "source_symbol": "TEL",
+      "name": "TE Connectivity",
+      "cik": "0001385157"
+    },
+    {
+      "symbol": "CRH",
+      "source_symbol": "CRH",
+      "name": "CRH plc",
+      "cik": "0000849395"
+    },
+    {
+      "symbol": "CMI",
+      "source_symbol": "CMI",
+      "name": "Cummins",
+      "cik": "0000026172"
+    },
+    {
+      "symbol": "BDX",
+      "source_symbol": "BDX",
+      "name": "Becton Dickinson",
+      "cik": "0000010795"
+    },
+    {
+      "symbol": "CVNA",
+      "source_symbol": "CVNA",
+      "name": "Carvana",
+      "cik": "0001690820"
+    },
+    {
+      "symbol": "DLR",
+      "source_symbol": "DLR",
+      "name": "Digital Realty",
+      "cik": "0001297996"
+    },
+    {
+      "symbol": "O",
+      "source_symbol": "O",
+      "name": "Realty Income",
+      "cik": "0000726728"
+    },
+    {
+      "symbol": "PCAR",
+      "source_symbol": "PCAR",
+      "name": "Paccar",
+      "cik": "0000075362"
+    },
+    {
+      "symbol": "D",
+      "source_symbol": "D",
+      "name": "Dominion Energy",
+      "cik": "0000715957"
+    },
+    {
+      "symbol": "NUE",
+      "source_symbol": "NUE",
+      "name": "Nucor",
+      "cik": "0000073309"
+    },
+    {
+      "symbol": "OKE",
+      "source_symbol": "OKE",
+      "name": "Oneok",
+      "cik": "0001039684"
+    },
+    {
+      "symbol": "HPE",
+      "source_symbol": "HPE",
+      "name": "Hewlett Packard Enterprise",
+      "cik": "0001645590"
+    },
+    {
+      "symbol": "IDXX",
+      "source_symbol": "IDXX",
+      "name": "Idexx Laboratories",
+      "cik": "0000874716"
+    },
+    {
+      "symbol": "PSA",
+      "source_symbol": "PSA",
+      "name": "Public Storage",
+      "cik": "0001393311"
+    },
+    {
+      "symbol": "HOOD",
+      "source_symbol": "HOOD",
+      "name": "Robinhood Markets",
+      "cik": "0001783879"
+    },
+    {
+      "symbol": "AME",
+      "source_symbol": "AME",
+      "name": "Ametek",
+      "cik": "0001037868"
+    },
+    {
+      "symbol": "BE",
+      "source_symbol": "BE",
+      "name": "Bloom Energy",
+      "cik": "0001664703"
+    },
+    {
+      "symbol": "KEYS",
+      "source_symbol": "KEYS",
+      "name": "Keysight Technologies",
+      "cik": "0001601046"
+    },
+    {
+      "symbol": "HONA",
+      "source_symbol": "HONA",
+      "name": "Honeywell Aerospace",
+      "cik": "0002089271"
+    },
+    {
+      "symbol": "AZO",
+      "source_symbol": "AZO",
+      "name": "AutoZone",
+      "cik": "0000866787"
+    },
+    {
+      "symbol": "LITE",
+      "source_symbol": "LITE",
+      "name": "Lumentum",
+      "cik": "0001633978"
+    },
+    {
+      "symbol": "SRE",
+      "source_symbol": "SRE",
+      "name": "Sempra",
+      "cik": "0001032208"
+    },
+    {
+      "symbol": "APO",
+      "source_symbol": "APO",
+      "name": "Apollo Global Management",
+      "cik": "0001858681"
+    },
+    {
+      "symbol": "TFC",
+      "source_symbol": "TFC",
+      "name": "Truist Financial",
+      "cik": "0000092230"
+    },
+    {
+      "symbol": "AFL",
+      "source_symbol": "AFL",
+      "name": "Aflac",
+      "cik": "0000004977"
+    },
+    {
+      "symbol": "COHR",
+      "source_symbol": "COHR",
+      "name": "Coherent Corp.",
+      "cik": "0000820318"
+    },
+    {
+      "symbol": "LHX",
+      "source_symbol": "LHX",
+      "name": "L3Harris",
+      "cik": "0000202058"
+    },
+    {
+      "symbol": "A",
+      "source_symbol": "A",
+      "name": "Agilent Technologies",
+      "cik": "0001090872"
+    },
+    {
+      "symbol": "HUM",
+      "source_symbol": "HUM",
+      "name": "Humana",
+      "cik": "0000049071"
+    },
+    {
+      "symbol": "DAL",
+      "source_symbol": "DAL",
+      "name": "Delta Air Lines",
+      "cik": "0000027904"
+    },
+    {
+      "symbol": "NDAQ",
+      "source_symbol": "NDAQ",
+      "name": "Nasdaq, Inc.",
+      "cik": "0001120193"
+    },
+    {
+      "symbol": "XEL",
+      "source_symbol": "XEL",
+      "name": "Xcel Energy",
+      "cik": "0000072903"
+    },
+    {
+      "symbol": "RSG",
+      "source_symbol": "RSG",
+      "name": "Republic Services",
+      "cik": "0001060391"
+    },
+    {
+      "symbol": "VMRK",
+      "source_symbol": "VMRK",
+      "name": "Vivmark Residential",
+      "cik": "0000906107"
+    },
+    {
+      "symbol": "CMG",
+      "source_symbol": "CMG",
+      "name": "Chipotle Mexican Grill",
+      "cik": "0001058090"
+    },
+    {
+      "symbol": "ADSK",
+      "source_symbol": "ADSK",
+      "name": "Autodesk",
+      "cik": "0000769397"
+    },
+    {
+      "symbol": "WAB",
+      "source_symbol": "WAB",
+      "name": "Wabtec",
+      "cik": "0000943452"
+    },
+    {
+      "symbol": "MET",
+      "source_symbol": "MET",
+      "name": "MetLife",
+      "cik": "0001099219"
+    },
+    {
+      "symbol": "ETR",
+      "source_symbol": "ETR",
+      "name": "Entergy",
+      "cik": "0000065984"
+    },
+    {
+      "symbol": "KDP",
+      "source_symbol": "KDP",
+      "name": "Keurig Dr Pepper",
+      "cik": "0001418135"
+    },
+    {
+      "symbol": "FERG",
+      "source_symbol": "FERG",
+      "name": "Ferguson Enterprises",
+      "cik": "0002011641"
+    },
+    {
+      "symbol": "YUM",
+      "source_symbol": "YUM",
+      "name": "Yum! Brands",
+      "cik": "0001041061"
+    },
+    {
+      "symbol": "PYPL",
+      "source_symbol": "PYPL",
+      "name": "PayPal",
+      "cik": "0001633917"
+    },
+    {
+      "symbol": "VTR",
+      "source_symbol": "VTR",
+      "name": "Ventas",
+      "cik": "0000740260"
+    },
+    {
+      "symbol": "MSCI",
+      "source_symbol": "MSCI",
+      "name": "MSCI",
+      "cik": "0001408198"
+    },
+    {
+      "symbol": "GRMN",
+      "source_symbol": "GRMN",
+      "name": "Garmin",
+      "cik": "0001121788"
+    },
+    {
+      "symbol": "F",
+      "source_symbol": "F",
+      "name": "Ford Motor Company",
+      "cik": "0000037996"
+    },
+    {
+      "symbol": "VYLR",
+      "source_symbol": "VYLR",
+      "name": "Vylor",
+      "cik": "0002128626"
+    },
+    {
+      "symbol": "WAT",
+      "source_symbol": "WAT",
+      "name": "Waters Corporation",
+      "cik": "0001000697"
+    },
+    {
+      "symbol": "ROP",
+      "source_symbol": "ROP",
+      "name": "Roper Technologies",
+      "cik": "0000882835"
+    },
+    {
+      "symbol": "EXC",
+      "source_symbol": "EXC",
+      "name": "Exelon",
+      "cik": "0001109357"
+    },
+    {
+      "symbol": "BKR",
+      "source_symbol": "BKR",
+      "name": "Baker Hughes",
+      "cik": "0001701605"
+    },
+    {
+      "symbol": "BIIB",
+      "source_symbol": "BIIB",
+      "name": "Biogen",
+      "cik": "0000875045"
+    },
+    {
+      "symbol": "DVN",
+      "source_symbol": "DVN",
+      "name": "Devon Energy",
+      "cik": "0001090012"
+    },
+    {
+      "symbol": "ED",
+      "source_symbol": "ED",
+      "name": "Consolidated Edison",
+      "cik": "0001047862"
+    },
+    {
+      "symbol": "ROK",
+      "source_symbol": "ROK",
+      "name": "Rockwell Automation",
+      "cik": "0001024478"
+    },
+    {
+      "symbol": "IQV",
+      "source_symbol": "IQV",
+      "name": "IQVIA",
+      "cik": "0001478242"
+    },
+    {
+      "symbol": "STT",
+      "source_symbol": "STT",
+      "name": "State Street Corporation",
+      "cik": "0000093751"
+    },
+    {
+      "symbol": "CARR",
+      "source_symbol": "CARR",
+      "name": "Carrier Global",
+      "cik": "0001783180"
+    },
+    {
+      "symbol": "NKE",
+      "source_symbol": "NKE",
+      "name": "Nike, Inc.",
+      "cik": "0000320187"
+    },
+    {
+      "symbol": "EBAY",
+      "source_symbol": "EBAY",
+      "name": "eBay Inc.",
+      "cik": "0001065088"
+    },
+    {
+      "symbol": "FITB",
+      "source_symbol": "FITB",
+      "name": "Fifth Third Bancorp",
+      "cik": "0000035527"
+    },
+    {
+      "symbol": "AMP",
+      "source_symbol": "AMP",
+      "name": "Ameriprise Financial",
+      "cik": "0000820027"
+    },
+    {
+      "symbol": "VST",
+      "source_symbol": "VST",
+      "name": "Vistra Corp .",
+      "cik": "0001692819"
+    },
+    {
+      "symbol": "XYZ",
+      "source_symbol": "XYZ",
+      "name": "Block, Inc.",
+      "cik": "0001512673"
+    },
+    {
+      "symbol": "VEEV",
+      "source_symbol": "VEEV",
+      "name": "Veeva Systems",
+      "cik": "0001393052"
+    },
+    {
+      "symbol": "KR",
+      "source_symbol": "KR",
+      "name": "Kroger",
+      "cik": "0000056873"
+    },
+    {
+      "symbol": "AIG",
+      "source_symbol": "AIG",
+      "name": "American International Group",
+      "cik": "0000005272"
+    },
+    {
+      "symbol": "FIX",
+      "source_symbol": "FIX",
+      "name": "Comfort Systems USA",
+      "cik": "0001035983"
+    },
+    {
+      "symbol": "CBOE",
+      "source_symbol": "CBOE",
+      "name": "Cboe Global Markets",
+      "cik": "0001374310"
+    },
+    {
+      "symbol": "WEC",
+      "source_symbol": "WEC",
+      "name": "WEC Energy Group",
+      "cik": "0000783325"
+    },
+    {
+      "symbol": "CBRE",
+      "source_symbol": "CBRE",
+      "name": "CBRE Group",
+      "cik": "0001138118"
+    },
+    {
+      "symbol": "SYY",
+      "source_symbol": "SYY",
+      "name": "Sysco",
+      "cik": "0000096021"
+    },
+    {
+      "symbol": "TTWO",
+      "source_symbol": "TTWO",
+      "name": "Take-Two Interactive",
+      "cik": "0000946581"
+    },
+    {
+      "symbol": "PRU",
+      "source_symbol": "PRU",
+      "name": "Prudential Financial",
+      "cik": "0001137774"
+    },
+    {
+      "symbol": "VMC",
+      "source_symbol": "VMC",
+      "name": "Vulcan Materials Company",
+      "cik": "0001396009"
+    },
+    {
+      "symbol": "PEG",
+      "source_symbol": "PEG",
+      "name": "Public Service Enterprise Group",
+      "cik": "0000788784"
+    },
+    {
+      "symbol": "CCL",
+      "source_symbol": "CCL",
+      "name": "Carnival Corporation",
+      "cik": "0000815097"
+    },
+    {
+      "symbol": "CCI",
+      "source_symbol": "CCI",
+      "name": "Crown Castle",
+      "cik": "0001051470"
+    },
+    {
+      "symbol": "OXY",
+      "source_symbol": "OXY",
+      "name": "Occidental Petroleum",
+      "cik": "0000797468"
+    },
+    {
+      "symbol": "P",
+      "source_symbol": "P",
+      "name": "Everpure",
+      "cik": "0001474432"
+    },
+    {
+      "symbol": "UAL",
+      "source_symbol": "UAL",
+      "name": "United Airlines Holdings",
+      "cik": "0000100517"
+    },
+    {
+      "symbol": "CIEN",
+      "source_symbol": "CIEN",
+      "name": "Ciena",
+      "cik": "0000936395"
+    },
+    {
+      "symbol": "IBKR",
+      "source_symbol": "IBKR",
+      "name": "Interactive Brokers",
+      "cik": "0001381197"
+    },
+    {
+      "symbol": "DHI",
+      "source_symbol": "DHI",
+      "name": "D. R. Horton",
+      "cik": "0000882184"
+    },
+    {
+      "symbol": "PAYX",
+      "source_symbol": "PAYX",
+      "name": "Paychex",
+      "cik": "0000723531"
+    },
+    {
+      "symbol": "GEHC",
+      "source_symbol": "GEHC",
+      "name": "GE HealthCare",
+      "cik": "0001932393"
+    },
+    {
+      "symbol": "RMD",
+      "source_symbol": "RMD",
+      "name": "ResMed",
+      "cik": "0000943819"
+    },
+    {
+      "symbol": "TER",
+      "source_symbol": "TER",
+      "name": "Teradyne",
+      "cik": "0000097210"
+    },
+    {
+      "symbol": "ACGL",
+      "source_symbol": "ACGL",
+      "name": "Arch Capital Group",
+      "cik": "0000947484"
+    },
+    {
+      "symbol": "FANG",
+      "source_symbol": "FANG",
+      "name": "Diamondback Energy",
+      "cik": "0001539838"
+    },
+    {
+      "symbol": "MLM",
+      "source_symbol": "MLM",
+      "name": "Martin Marietta Materials",
+      "cik": "0000916076"
+    },
+    {
+      "symbol": "HIG",
+      "source_symbol": "HIG",
+      "name": "Hartford (The)",
+      "cik": "0000874766"
+    },
+    {
+      "symbol": "ZTS",
+      "source_symbol": "ZTS",
+      "name": "Zoetis",
+      "cik": "0001555280"
+    },
+    {
+      "symbol": "MTD",
+      "source_symbol": "MTD",
+      "name": "Mettler Toledo",
+      "cik": "0001037646"
+    },
+    {
+      "symbol": "WDAY",
+      "source_symbol": "WDAY",
+      "name": "Workday, Inc.",
+      "cik": "0001327811"
+    },
+    {
+      "symbol": "EXR",
+      "source_symbol": "EXR",
+      "name": "Extra Space Storage",
+      "cik": "0001289490"
+    },
+    {
+      "symbol": "OKTA",
+      "source_symbol": "OKTA",
+      "name": "Okta, Inc.",
+      "cik": "0001660134"
+    },
+    {
+      "symbol": "NTAP",
+      "source_symbol": "NTAP",
+      "name": "NetApp",
+      "cik": "0001002047"
+    },
+    {
+      "symbol": "PCG",
+      "source_symbol": "PCG",
+      "name": "PG&E Corporation",
+      "cik": "0001004980"
+    },
+    {
+      "symbol": "AXON",
+      "source_symbol": "AXON",
+      "name": "Axon Enterprise",
+      "cik": "0001069183"
+    },
+    {
+      "symbol": "WTW",
+      "source_symbol": "WTW",
+      "name": "Willis Towers Watson",
+      "cik": "0001140536"
+    },
+    {
+      "symbol": "AWK",
+      "source_symbol": "AWK",
+      "name": "American Water Works",
+      "cik": "0001410636"
+    },
+    {
+      "symbol": "ODFL",
+      "source_symbol": "ODFL",
+      "name": "Old Dominion",
+      "cik": "0000878927"
+    },
+    {
+      "symbol": "DG",
+      "source_symbol": "DG",
+      "name": "Dollar General",
+      "cik": "0000029534"
+    },
+    {
+      "symbol": "MCHP",
+      "source_symbol": "MCHP",
+      "name": "Microchip Technology",
+      "cik": "0000827054"
+    },
+    {
+      "symbol": "LYV",
+      "source_symbol": "LYV",
+      "name": "Live Nation Entertainment",
+      "cik": "0001335258"
+    },
+    {
+      "symbol": "EQT",
+      "source_symbol": "EQT",
+      "name": "EQT Corporation",
+      "cik": "0000033213"
+    },
+    {
+      "symbol": "ILMN",
+      "source_symbol": "ILMN",
+      "name": "Illumina, Inc.",
+      "cik": "0001110803"
+    },
+    {
+      "symbol": "LH",
+      "source_symbol": "LH",
+      "name": "Labcorp",
+      "cik": "0000920148"
+    },
+    {
+      "symbol": "IRM",
+      "source_symbol": "IRM",
+      "name": "Iron Mountain",
+      "cik": "0001020569"
+    },
+    {
+      "symbol": "TDY",
+      "source_symbol": "TDY",
+      "name": "Teledyne Technologies",
+      "cik": "0001094285"
+    },
+    {
+      "symbol": "ADM",
+      "source_symbol": "ADM",
+      "name": "Archer Daniels Midland",
+      "cik": "0000007084"
+    },
+    {
+      "symbol": "CNC",
+      "source_symbol": "CNC",
+      "name": "Centene Corporation",
+      "cik": "0001071739"
+    },
+    {
+      "symbol": "AEE",
+      "source_symbol": "AEE",
+      "name": "Ameren",
+      "cik": "0001002910"
+    },
+    {
+      "symbol": "DXCM",
+      "source_symbol": "DXCM",
+      "name": "Dexcom",
+      "cik": "0001093557"
+    },
+    {
+      "symbol": "DGX",
+      "source_symbol": "DGX",
+      "name": "Quest Diagnostics",
+      "cik": "0001022079"
+    },
+    {
+      "symbol": "CPAY",
+      "source_symbol": "CPAY",
+      "name": "Corpay",
+      "cik": "0001175454"
+    },
+    {
+      "symbol": "IR",
+      "source_symbol": "IR",
+      "name": "Ingersoll Rand",
+      "cik": "0001699150"
+    },
+    {
+      "symbol": "VLTO",
+      "source_symbol": "VLTO",
+      "name": "Veralto",
+      "cik": "0001967680"
+    },
+    {
+      "symbol": "EME",
+      "source_symbol": "EME",
+      "name": "Emcor",
+      "cik": "0000105634"
+    },
+    {
+      "symbol": "CASY",
+      "source_symbol": "CASY",
+      "name": "Casey's",
+      "cik": "0000726958"
+    },
+    {
+      "symbol": "DLTR",
+      "source_symbol": "DLTR",
+      "name": "Dollar Tree",
+      "cik": "0000935703"
+    },
+    {
+      "symbol": "ATO",
+      "source_symbol": "ATO",
+      "name": "Atmos Energy",
+      "cik": "0000731802"
+    },
+    {
+      "symbol": "ARES",
+      "source_symbol": "ARES",
+      "name": "Ares Management",
+      "cik": "0001176948"
+    },
+    {
+      "symbol": "DTE",
+      "source_symbol": "DTE",
+      "name": "DTE Energy",
+      "cik": "0000936340"
+    },
+    {
+      "symbol": "NTRS",
+      "source_symbol": "NTRS",
+      "name": "Northern Trust",
+      "cik": "0000073124"
+    },
+    {
+      "symbol": "STLD",
+      "source_symbol": "STLD",
+      "name": "Steel Dynamics",
+      "cik": "0001022671"
+    },
+    {
+      "symbol": "EXPE",
+      "source_symbol": "EXPE",
+      "name": "Expedia Group",
+      "cik": "0001324424"
+    },
+    {
+      "symbol": "CPRT",
+      "source_symbol": "CPRT",
+      "name": "Copart",
+      "cik": "0000900075"
+    },
+    {
+      "symbol": "VRSK",
+      "source_symbol": "VRSK",
+      "name": "Verisk Analytics",
+      "cik": "0001442145"
+    },
+    {
+      "symbol": "CTSH",
+      "source_symbol": "CTSH",
+      "name": "Cognizant",
+      "cik": "0001058290"
+    },
+    {
+      "symbol": "CINF",
+      "source_symbol": "CINF",
+      "name": "Cincinnati Financial",
+      "cik": "0000020286"
+    },
+    {
+      "symbol": "MTB",
+      "source_symbol": "MTB",
+      "name": "M&T Bank",
+      "cik": "0000036270"
+    },
+    {
+      "symbol": "ULTA",
+      "source_symbol": "ULTA",
+      "name": "Ulta Beauty",
+      "cik": "0001403568"
+    },
+    {
+      "symbol": "EL",
+      "source_symbol": "EL",
+      "name": "Estée Lauder Companies (The)",
+      "cik": "0001001250"
+    },
+    {
+      "symbol": "VRSN",
+      "source_symbol": "VRSN",
+      "name": "Verisign",
+      "cik": "0001014473"
+    },
+    {
+      "symbol": "OTIS",
+      "source_symbol": "OTIS",
+      "name": "Otis Worldwide",
+      "cik": "0001781335"
+    },
+    {
+      "symbol": "VICI",
+      "source_symbol": "VICI",
+      "name": "Vici Properties",
+      "cik": "0001705696"
+    },
+    {
+      "symbol": "DRI",
+      "source_symbol": "DRI",
+      "name": "Darden Restaurants",
+      "cik": "0000940944"
+    },
+    {
+      "symbol": "FLEX",
+      "source_symbol": "FLEX",
+      "name": "Flex Ltd.",
+      "cik": "0000866374"
+    },
+    {
+      "symbol": "CNP",
+      "source_symbol": "CNP",
+      "name": "CenterPoint Energy",
+      "cik": "0001130310"
+    },
+    {
+      "symbol": "CHD",
+      "source_symbol": "CHD",
+      "name": "Church & Dwight",
+      "cik": "0000313927"
+    },
+    {
+      "symbol": "HSY",
+      "source_symbol": "HSY",
+      "name": "Hershey Company (The)",
+      "cik": "0000047111"
+    },
+    {
+      "symbol": "RJF",
+      "source_symbol": "RJF",
+      "name": "Raymond James Financial",
+      "cik": "0000720005"
+    },
+    {
+      "symbol": "PPG",
+      "source_symbol": "PPG",
+      "name": "PPG Industries",
+      "cik": "0000079879"
+    },
+    {
+      "symbol": "TWLO",
+      "source_symbol": "TWLO",
+      "name": "Twilio",
+      "cik": "0001447669"
+    },
+    {
+      "symbol": "DOV",
+      "source_symbol": "DOV",
+      "name": "Dover Corporation",
+      "cik": "0000029905"
+    },
+    {
+      "symbol": "ES",
+      "source_symbol": "ES",
+      "name": "Eversource Energy",
+      "cik": "0000072741"
+    },
+    {
+      "symbol": "HBAN",
+      "source_symbol": "HBAN",
+      "name": "Huntington Bancshares",
+      "cik": "0000049196"
+    },
+    {
+      "symbol": "EXPD",
+      "source_symbol": "EXPD",
+      "name": "Expeditors International",
+      "cik": "0000746515"
+    },
+    {
+      "symbol": "FISV",
+      "source_symbol": "FISV",
+      "name": "Fiserv",
+      "cik": "0000798354"
+    },
+    {
+      "symbol": "WST",
+      "source_symbol": "WST",
+      "name": "West Pharmaceutical Services",
+      "cik": "0000105770"
+    },
+    {
+      "symbol": "HPQ",
+      "source_symbol": "HPQ",
+      "name": "HP Inc.",
+      "cik": "0000047217"
+    },
+    {
+      "symbol": "OMC",
+      "source_symbol": "OMC",
+      "name": "Omnicom Group",
+      "cik": "0000029989"
+    },
+    {
+      "symbol": "PPL",
+      "source_symbol": "PPL",
+      "name": "PPL Corporation",
+      "cik": "0000922224"
+    },
+    {
+      "symbol": "JBL",
+      "source_symbol": "JBL",
+      "name": "Jabil",
+      "cik": "0000898293"
+    },
+    {
+      "symbol": "EIX",
+      "source_symbol": "EIX",
+      "name": "Edison International",
+      "cik": "0000827052"
+    },
+    {
+      "symbol": "STE",
+      "source_symbol": "STE",
+      "name": "Steris",
+      "cik": "0001757898"
+    },
+    {
+      "symbol": "TPR",
+      "source_symbol": "TPR",
+      "name": "Tapestry, Inc.",
+      "cik": "0001116132"
+    },
+    {
+      "symbol": "ON",
+      "source_symbol": "ON",
+      "name": "ON Semiconductor",
+      "cik": "0001097864"
+    },
+    {
+      "symbol": "FE",
+      "source_symbol": "FE",
+      "name": "FirstEnergy",
+      "cik": "0001031296"
+    },
+    {
+      "symbol": "FOXA",
+      "source_symbol": "FOXA",
+      "name": "Fox Corporation (Class A)",
+      "cik": "0001754301"
+    },
+    {
+      "symbol": "CFG",
+      "source_symbol": "CFG",
+      "name": "Citizens Financial Group",
+      "cik": "0000759944"
+    },
+    {
+      "symbol": "VTRS",
+      "source_symbol": "VTRS",
+      "name": "Viatris",
+      "cik": "0001792044"
+    },
+    {
+      "symbol": "HUBB",
+      "source_symbol": "HUBB",
+      "name": "Hubbell Incorporated",
+      "cik": "0000048898"
+    },
+    {
+      "symbol": "PHM",
+      "source_symbol": "PHM",
+      "name": "PulteGroup",
+      "cik": "0000822416"
+    },
+    {
+      "symbol": "FFIV",
+      "source_symbol": "FFIV",
+      "name": "F5, Inc.",
+      "cik": "0001048695"
+    },
+    {
+      "symbol": "HAL",
+      "source_symbol": "HAL",
+      "name": "Halliburton",
+      "cik": "0000045012"
+    },
+    {
+      "symbol": "XYL",
+      "source_symbol": "XYL",
+      "name": "Xylem Inc.",
+      "cik": "0001524472"
+    },
+    {
+      "symbol": "BR",
+      "source_symbol": "BR",
+      "name": "Broadridge Financial Solutions",
+      "cik": "0001383312"
+    },
+    {
+      "symbol": "CMS",
+      "source_symbol": "CMS",
+      "name": "CMS Energy",
+      "cik": "0000811156"
+    },
+    {
+      "symbol": "Q",
+      "source_symbol": "Q",
+      "name": "Qnity Electronics",
+      "cik": "0002058873"
+    },
+    {
+      "symbol": "WSM",
+      "source_symbol": "WSM",
+      "name": "Williams-Sonoma, Inc.",
+      "cik": "0000719955"
+    },
+    {
+      "symbol": "PKG",
+      "source_symbol": "PKG",
+      "name": "Packaging Corporation of America",
+      "cik": "0000075677"
+    },
+    {
+      "symbol": "PTC",
+      "source_symbol": "PTC",
+      "name": "PTC Inc.",
+      "cik": "0000857005"
+    },
+    {
+      "symbol": "NRG",
+      "source_symbol": "NRG",
+      "name": "NRG Energy",
+      "cik": "0001013871"
+    },
+    {
+      "symbol": "KHC",
+      "source_symbol": "KHC",
+      "name": "Kraft Heinz",
+      "cik": "0001637459"
+    },
+    {
+      "symbol": "COIN",
+      "source_symbol": "COIN",
+      "name": "Coinbase",
+      "cik": "0001679788"
+    },
+    {
+      "symbol": "STZ",
+      "source_symbol": "STZ",
+      "name": "Constellation Brands",
+      "cik": "0000016918"
+    },
+    {
+      "symbol": "INCY",
+      "source_symbol": "INCY",
+      "name": "Incyte",
+      "cik": "0000879169"
+    },
+    {
+      "symbol": "BRO",
+      "source_symbol": "BRO",
+      "name": "Brown & Brown",
+      "cik": "0000079282"
+    },
+    {
+      "symbol": "IFF",
+      "source_symbol": "IFF",
+      "name": "International Flavors & Fragrances",
+      "cik": "0000051253"
+    },
+    {
+      "symbol": "CDW",
+      "source_symbol": "CDW",
+      "name": "CDW Corporation",
+      "cik": "0001402057"
+    },
+    {
+      "symbol": "LUV",
+      "source_symbol": "LUV",
+      "name": "Southwest Airlines",
+      "cik": "0000092380"
+    },
+    {
+      "symbol": "RF",
+      "source_symbol": "RF",
+      "name": "Regions Financial Corporation",
+      "cik": "0001281761"
+    },
+    {
+      "symbol": "DD",
+      "source_symbol": "DD",
+      "name": "DuPont",
+      "cik": "0001666700"
+    },
+    {
+      "symbol": "ZBH",
+      "source_symbol": "ZBH",
+      "name": "Zimmer Biomet",
+      "cik": "0001136869"
+    },
+    {
+      "symbol": "NI",
+      "source_symbol": "NI",
+      "name": "NiSource",
+      "cik": "0001111711"
+    },
+    {
+      "symbol": "SW",
+      "source_symbol": "SW",
+      "name": "Smurfit Westrock",
+      "cik": "0002005951"
+    },
+    {
+      "symbol": "EFX",
+      "source_symbol": "EFX",
+      "name": "Equifax",
+      "cik": "0000033185"
+    },
+    {
+      "symbol": "TROW",
+      "source_symbol": "TROW",
+      "name": "T. Rowe Price",
+      "cik": "0001113169"
+    },
+    {
+      "symbol": "SYF",
+      "source_symbol": "SYF",
+      "name": "Synchrony Financial",
+      "cik": "0001601712"
+    },
+    {
+      "symbol": "SN",
+      "source_symbol": "SN",
+      "name": "SharkNinja",
+      "cik": "0001957132"
+    },
+    {
+      "symbol": "CHTR",
+      "source_symbol": "CHTR",
+      "name": "Charter Communications",
+      "cik": "0001091667"
+    },
+    {
+      "symbol": "AMCR",
+      "source_symbol": "AMCR",
+      "name": "Amcor",
+      "cik": "0001748790"
+    },
+    {
+      "symbol": "GPN",
+      "source_symbol": "GPN",
+      "name": "Global Payments",
+      "cik": "0001123360"
+    },
+    {
+      "symbol": "SBAC",
+      "source_symbol": "SBAC",
+      "name": "SBA Communications",
+      "cik": "0001034054"
+    },
+    {
+      "symbol": "FTV",
+      "source_symbol": "FTV",
+      "name": "Fortive",
+      "cik": "0001659166"
+    },
+    {
+      "symbol": "EVRG",
+      "source_symbol": "EVRG",
+      "name": "Evergy",
+      "cik": "0001711269"
+    },
+    {
+      "symbol": "EXE",
+      "source_symbol": "EXE",
+      "name": "Expand Energy",
+      "cik": "0000895126"
+    },
+    {
+      "symbol": "BBY",
+      "source_symbol": "BBY",
+      "name": "Best Buy",
+      "cik": "0000764478"
+    },
+    {
+      "symbol": "DOW",
+      "source_symbol": "DOW",
+      "name": "Dow Inc.",
+      "cik": "0001751788"
+    },
+    {
+      "symbol": "PFG",
+      "source_symbol": "PFG",
+      "name": "Principal Financial Group",
+      "cik": "0001126328"
+    },
+    {
+      "symbol": "TSCO",
+      "source_symbol": "TSCO",
+      "name": "Tractor Supply",
+      "cik": "0000916365"
+    },
+    {
+      "symbol": "LNT",
+      "source_symbol": "LNT",
+      "name": "Alliant Energy",
+      "cik": "0000352541"
+    },
+    {
+      "symbol": "TSN",
+      "source_symbol": "TSN",
+      "name": "Tyson Foods",
+      "cik": "0000100493"
+    },
+    {
+      "symbol": "SNA",
+      "source_symbol": "SNA",
+      "name": "Snap-on",
+      "cik": "0000091440"
+    },
+    {
+      "symbol": "ESS",
+      "source_symbol": "ESS",
+      "name": "Essex Property Trust",
+      "cik": "0000920522"
+    },
+    {
+      "symbol": "SWKS",
+      "source_symbol": "SWKS",
+      "name": "Skyworks Solutions",
+      "cik": "0000004127"
+    },
+    {
+      "symbol": "LDOS",
+      "source_symbol": "LDOS",
+      "name": "Leidos",
+      "cik": "0001336920"
+    },
+    {
+      "symbol": "NDSN",
+      "source_symbol": "NDSN",
+      "name": "Nordson Corporation",
+      "cik": "0000072331"
+    },
+    {
+      "symbol": "J",
+      "source_symbol": "J",
+      "name": "Jacobs Solutions",
+      "cik": "0000052988"
+    },
+    {
+      "symbol": "L",
+      "source_symbol": "L",
+      "name": "Loews Corporation",
+      "cik": "0000060086"
+    },
+    {
+      "symbol": "BALL",
+      "source_symbol": "BALL",
+      "name": "Ball Corporation",
+      "cik": "0000009389"
+    },
+    {
+      "symbol": "GIS",
+      "source_symbol": "GIS",
+      "name": "General Mills",
+      "cik": "0000040704"
+    },
+    {
+      "symbol": "HST",
+      "source_symbol": "HST",
+      "name": "Host Hotels & Resorts",
+      "cik": "0001070750"
+    },
+    {
+      "symbol": "GEN",
+      "source_symbol": "GEN",
+      "name": "Gen Digital",
+      "cik": "0000849399"
+    },
+    {
+      "symbol": "IEX",
+      "source_symbol": "IEX",
+      "name": "IDEX Corporation",
+      "cik": "0000832101"
+    },
+    {
+      "symbol": "HAS",
+      "source_symbol": "HAS",
+      "name": "Hasbro",
+      "cik": "0000046080"
+    },
+    {
+      "symbol": "CHRW",
+      "source_symbol": "CHRW",
+      "name": "C.H. Robinson",
+      "cik": "0001043277"
+    },
+    {
+      "symbol": "KIM",
+      "source_symbol": "KIM",
+      "name": "Kimco Realty",
+      "cik": "0000879101"
+    },
+    {
+      "symbol": "WRB",
+      "source_symbol": "WRB",
+      "name": "W. R. Berkley Corporation",
+      "cik": "0000011544"
+    },
+    {
+      "symbol": "RVTY",
+      "source_symbol": "RVTY",
+      "name": "Revvity",
+      "cik": "0000031791"
+    },
+    {
+      "symbol": "CF",
+      "source_symbol": "CF",
+      "name": "CF Industries",
+      "cik": "0001324404"
+    },
+    {
+      "symbol": "GPC",
+      "source_symbol": "GPC",
+      "name": "Genuine Parts Company",
+      "cik": "0000040987"
+    },
+    {
+      "symbol": "IP",
+      "source_symbol": "IP",
+      "name": "International Paper",
+      "cik": "0000051434"
+    },
+    {
+      "symbol": "JBHT",
+      "source_symbol": "JBHT",
+      "name": "J.B. Hunt",
+      "cik": "0000728535"
+    },
+    {
+      "symbol": "KEY",
+      "source_symbol": "KEY",
+      "name": "KeyCorp",
+      "cik": "0000091576"
+    },
+    {
+      "symbol": "MAS",
+      "source_symbol": "MAS",
+      "name": "Masco",
+      "cik": "0000062996"
+    },
+    {
+      "symbol": "TYL",
+      "source_symbol": "TYL",
+      "name": "Tyler Technologies",
+      "cik": "0000860731"
+    },
+    {
+      "symbol": "ALLE",
+      "source_symbol": "ALLE",
+      "name": "Allegion",
+      "cik": "0001579241"
+    },
+    {
+      "symbol": "TPL",
+      "source_symbol": "TPL",
+      "name": "Texas Pacific Land Corporation",
+      "cik": "0001811074"
+    },
+    {
+      "symbol": "AKAM",
+      "source_symbol": "AKAM",
+      "name": "Akamai Technologies",
+      "cik": "0001086222"
+    },
+    {
+      "symbol": "FSLR",
+      "source_symbol": "FSLR",
+      "name": "First Solar",
+      "cik": "0001274494"
+    },
+    {
+      "symbol": "RKT",
+      "source_symbol": "RKT",
+      "name": "Rocket Companies",
+      "cik": "0001805284"
+    },
+    {
+      "symbol": "CRL",
+      "source_symbol": "CRL",
+      "name": "Charles River Laboratories",
+      "cik": "0001100682"
+    },
+    {
+      "symbol": "AIZ",
+      "source_symbol": "AIZ",
+      "name": "Assurant",
+      "cik": "0001267238"
+    },
+    {
+      "symbol": "INVH",
+      "source_symbol": "INVH",
+      "name": "Invitation Homes",
+      "cik": "0001687229"
+    },
+    {
+      "symbol": "SWK",
+      "source_symbol": "SWK",
+      "name": "Stanley Black & Decker",
+      "cik": "0000093556"
+    },
+    {
+      "symbol": "RL",
+      "source_symbol": "RL",
+      "name": "Ralph Lauren Corporation",
+      "cik": "0001037038"
+    },
+    {
+      "symbol": "WY",
+      "source_symbol": "WY",
+      "name": "Weyerhaeuser",
+      "cik": "0000106535"
+    },
+    {
+      "symbol": "ZBRA",
+      "source_symbol": "ZBRA",
+      "name": "Zebra Technologies",
+      "cik": "0000877212"
+    },
+    {
+      "symbol": "FDXF",
+      "source_symbol": "FDXF",
+      "name": "FedEx Freight",
+      "cik": "0002082247"
+    },
+    {
+      "symbol": "LEN",
+      "source_symbol": "LEN",
+      "name": "Lennar",
+      "cik": "0000920760"
+    },
+    {
+      "symbol": "DOC",
+      "source_symbol": "DOC",
+      "name": "Healthpeak Properties",
+      "cik": "0000765880"
+    },
+    {
+      "symbol": "EG",
+      "source_symbol": "EG",
+      "name": "Everest Group",
+      "cik": "0001095073"
+    },
+    {
+      "symbol": "TXT",
+      "source_symbol": "TXT",
+      "name": "Textron",
+      "cik": "0000217346"
+    },
+    {
+      "symbol": "APA",
+      "source_symbol": "APA",
+      "name": "APA Corporation",
+      "cik": "0001841666"
+    },
+    {
+      "symbol": "BG",
+      "source_symbol": "BG",
+      "name": "Bunge Global",
+      "cik": "0001996862"
+    },
+    {
+      "symbol": "RDDT",
+      "source_symbol": "RDDT",
+      "name": "Reddit",
+      "cik": "0001713445"
+    },
+    {
+      "symbol": "MAA",
+      "source_symbol": "MAA",
+      "name": "Mid-America Apartment Communities",
+      "cik": "0000912595"
+    },
+    {
+      "symbol": "SJM",
+      "source_symbol": "SJM",
+      "name": "J.M. Smucker Company (The)",
+      "cik": "0000091419"
+    },
+    {
+      "symbol": "CLX",
+      "source_symbol": "CLX",
+      "name": "Clorox",
+      "cik": "0000021076"
+    },
+    {
+      "symbol": "FICO",
+      "source_symbol": "FICO",
+      "name": "Fair Isaac",
+      "cik": "0000814547"
+    },
+    {
+      "symbol": "NVR",
+      "source_symbol": "NVR",
+      "name": "NVR, Inc.",
+      "cik": "0000906163"
+    },
+    {
+      "symbol": "AVY",
+      "source_symbol": "AVY",
+      "name": "Avery Dennison",
+      "cik": "0000008818"
+    },
+    {
+      "symbol": "BAX",
+      "source_symbol": "BAX",
+      "name": "Baxter International",
+      "cik": "0000010456"
+    },
+    {
+      "symbol": "ECHO",
+      "source_symbol": "ECHO",
+      "name": "EchoStar",
+      "cik": "0001415404"
+    },
+    {
+      "symbol": "GDDY",
+      "source_symbol": "GDDY",
+      "name": "GoDaddy",
+      "cik": "0001609711"
+    },
+    {
+      "symbol": "TKO",
+      "source_symbol": "TKO",
+      "name": "TKO Group Holdings",
+      "cik": "0001973266"
+    },
+    {
+      "symbol": "CSGP",
+      "source_symbol": "CSGP",
+      "name": "CoStar Group",
+      "cik": "0001057352"
+    },
+    {
+      "symbol": "TRMB",
+      "source_symbol": "TRMB",
+      "name": "Trimble Inc.",
+      "cik": "0000864749"
+    },
+    {
+      "symbol": "MKC",
+      "source_symbol": "MKC",
+      "name": "McCormick & Company",
+      "cik": "0000063754"
+    },
+    {
+      "symbol": "SOLV",
+      "source_symbol": "SOLV",
+      "name": "Solventum",
+      "cik": "0001964738"
+    },
+    {
+      "symbol": "REG",
+      "source_symbol": "REG",
+      "name": "Regency Centers",
+      "cik": "0000910606"
+    },
+    {
+      "symbol": "LYB",
+      "source_symbol": "LYB",
+      "name": "LyondellBasell",
+      "cik": "0001489393"
+    },
+    {
+      "symbol": "DPZ",
+      "source_symbol": "DPZ",
+      "name": "Domino's",
+      "cik": "0001286681"
+    },
+    {
+      "symbol": "HII",
+      "source_symbol": "HII",
+      "name": "Huntington Ingalls Industries",
+      "cik": "0001501585"
+    },
+    {
+      "symbol": "SMCI",
+      "source_symbol": "SMCI",
+      "name": "Supermicro",
+      "cik": "0001375365"
+    },
+    {
+      "symbol": "GNRC",
+      "source_symbol": "GNRC",
+      "name": "Generac",
+      "cik": "0001474735"
+    },
+    {
+      "symbol": "FIS",
+      "source_symbol": "FIS",
+      "name": "Fidelity National Information Services",
+      "cik": "0001136893"
+    },
+    {
+      "symbol": "IVZ",
+      "source_symbol": "IVZ",
+      "name": "Invesco",
+      "cik": "0000914208"
+    },
+    {
+      "symbol": "PNW",
+      "source_symbol": "PNW",
+      "name": "Pinnacle West Capital",
+      "cik": "0000764622"
+    },
+    {
+      "symbol": "COO",
+      "source_symbol": "COO",
+      "name": "Cooper Companies (The)",
+      "cik": "0000711404"
+    },
+    {
+      "symbol": "LII",
+      "source_symbol": "LII",
+      "name": "Lennox International",
+      "cik": "0001069202"
+    },
+    {
+      "symbol": "ROL",
+      "source_symbol": "ROL",
+      "name": "Rollins, Inc.",
+      "cik": "0000084839"
+    },
+    {
+      "symbol": "IT",
+      "source_symbol": "IT",
+      "name": "Gartner",
+      "cik": "0000749251"
+    },
+    {
+      "symbol": "JKHY",
+      "source_symbol": "JKHY",
+      "name": "Jack Henry & Associates",
+      "cik": "0000779152"
+    },
+    {
+      "symbol": "GL",
+      "source_symbol": "GL",
+      "name": "Globe Life",
+      "cik": "0000320335"
+    },
+    {
+      "symbol": "FDS",
+      "source_symbol": "FDS",
+      "name": "FactSet",
+      "cik": "0001013237"
+    },
+    {
+      "symbol": "UDR",
+      "source_symbol": "UDR",
+      "name": "UDR, Inc.",
+      "cik": "0000074208"
+    },
+    {
+      "symbol": "PNR",
+      "source_symbol": "PNR",
+      "name": "Pentair",
+      "cik": "0000077360"
+    },
+    {
+      "symbol": "DECK",
+      "source_symbol": "DECK",
+      "name": "Deckers Brands",
+      "cik": "0000910521"
+    },
+    {
+      "symbol": "BXP",
+      "source_symbol": "BXP",
+      "name": "BXP, Inc.",
+      "cik": "0001037540"
+    },
+    {
+      "symbol": "CPT",
+      "source_symbol": "CPT",
+      "name": "Camden Property Trust",
+      "cik": "0000906345"
+    },
+    {
+      "symbol": "LULU",
+      "source_symbol": "LULU",
+      "name": "Lululemon Athletica",
+      "cik": "0001397187"
+    },
+    {
+      "symbol": "LVS",
+      "source_symbol": "LVS",
+      "name": "Las Vegas Sands",
+      "cik": "0001300514"
+    },
+    {
+      "symbol": "PODD",
+      "source_symbol": "PODD",
+      "name": "Insulet Corporation",
+      "cik": "0001145197"
+    },
+    {
+      "symbol": "NWSA",
+      "source_symbol": "NWSA",
+      "name": "News Corp (Class A)",
+      "cik": "0001564708"
+    },
+    {
+      "symbol": "ALGN",
+      "source_symbol": "ALGN",
+      "name": "Align Technology",
+      "cik": "0001097149"
+    },
+    {
+      "symbol": "ALB",
+      "source_symbol": "ALB",
+      "name": "Albemarle Corporation",
+      "cik": "0000915913"
+    },
+    {
+      "symbol": "UHS",
+      "source_symbol": "UHS",
+      "name": "Universal Health Services",
+      "cik": "0000352915"
+    },
+    {
+      "symbol": "BEN",
+      "source_symbol": "BEN",
+      "name": "Franklin Resources",
+      "cik": "0000038777"
+    },
+    {
+      "symbol": "FRT",
+      "source_symbol": "FRT",
+      "name": "Federal Realty Investment Trust",
+      "cik": "0000034903"
+    },
+    {
+      "symbol": "NCLH",
+      "source_symbol": "NCLH",
+      "name": "Norwegian Cruise Line Holdings",
+      "cik": "0001513761"
+    },
+    {
+      "symbol": "FOX",
+      "source_symbol": "FOX",
+      "name": "Fox Corporation (Class B)",
+      "cik": "0001754301"
+    },
+    {
+      "symbol": "HSIC",
+      "source_symbol": "HSIC",
+      "name": "Henry Schein",
+      "cik": "0001000228"
+    },
+    {
+      "symbol": "APTV",
+      "source_symbol": "APTV",
+      "name": "Aptiv",
+      "cik": "0001521332"
+    },
+    {
+      "symbol": "AOS",
+      "source_symbol": "AOS",
+      "name": "A. O. Smith",
+      "cik": "0000091142"
+    },
+    {
+      "symbol": "MOS",
+      "source_symbol": "MOS",
+      "name": "Mosaic Company (The)",
+      "cik": "0001285785"
+    },
+    {
+      "symbol": "ERIE",
+      "source_symbol": "ERIE",
+      "name": "Erie Indemnity",
+      "cik": "0000922621"
+    },
+    {
+      "symbol": "ARE",
+      "source_symbol": "ARE",
+      "name": "Alexandria Real Estate Equities",
+      "cik": "0001035443"
+    },
+    {
+      "symbol": "WYNN",
+      "source_symbol": "WYNN",
+      "name": "Wynn Resorts",
+      "cik": "0001174922"
+    },
+    {
+      "symbol": "MGM",
+      "source_symbol": "MGM",
+      "name": "MGM Resorts",
+      "cik": "0000789570"
+    },
+    {
+      "symbol": "HRL",
+      "source_symbol": "HRL",
+      "name": "Hormel Foods",
+      "cik": "0000048465"
+    },
+    {
+      "symbol": "DVA",
+      "source_symbol": "DVA",
+      "name": "DaVita",
+      "cik": "0000927066"
+    },
+    {
+      "symbol": "BF-B",
+      "source_symbol": "BF.B",
+      "name": "Brown–Forman",
+      "cik": "0000014693"
+    },
+    {
+      "symbol": "SKYD",
+      "source_symbol": "SKYD",
+      "name": "Skydance",
+      "cik": "0002041610"
+    },
+    {
+      "symbol": "NWS",
+      "source_symbol": "NWS",
+      "name": "News Corp (Class B)",
+      "cik": "0001564708"
+    }
+  ]
+}

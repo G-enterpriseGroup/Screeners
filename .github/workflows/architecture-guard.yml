@@ -75,7 +75,7 @@ jobs:
       - name: Test P.O.P Lab math, market data, scanner and preview-only UI
         run: |
           python -m py_compile src/pop_lab_math.py src/pop_lab_data.py src/pop_lab_scan.py src/pop_lab_ui.py
-          python -m unittest tests.test_pop_lab_math tests.test_pop_lab_data tests.test_pop_lab_scan tests.test_pop_lab_ui
+          python -m unittest tests.test_pop_lab_math tests.test_pop_lab_data tests.test_pop_lab_scan tests.test_pop_lab_ui tests.test_pop_lab_jobs tests.test_pop_lab_universe
 
       - name: Test P.O.P Lab iPhone viewport with synthetic data
         run: |

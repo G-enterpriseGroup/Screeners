@@ -27,7 +27,9 @@ import streamlit.components.v1 as components
 
 from src.option_book import build_preview_payload, preview_details
 from src.pop_lab_data import load_symbol, normalize_spot, verify_contract
-from src.pop_lab_scan import qualification, rescore, scan_symbol
+from src.pop_lab_scan import ScanResult, qualification, rescore, scan_symbol
+from src.pop_lab_jobs import ScanJob, job_signature, start_job
+from src.pop_lab_universe import universe_metadata, universe_watchlists
 from src.theme import install_native_switch_theme
 
 
@@ -38,6 +40,7 @@ DEFAULT_WATCHLISTS = {
     "Cash-Settled Indexes": ["XSP", "SPX", "RUT", "NDX", "XND", "MRUT"],
     "Liquid ETFs": ["SPY", "QQQ", "IWM", "DIA", "GLD", "TLT", "XLF"],
     "Liquid Stocks": ["AAPL", "MSFT", "AMZN", "GOOGL", "META", "TSLA", "AMD", "ORCL", "NKE", "PAYX"],
+    **universe_watchlists(),
 }
 DEFAULT_SETTINGS = {
     "min_pop": 85, "min_rr": 2.0, "max_risk": 500.0, "max_contracts": 1,
@@ -67,12 +70,12 @@ _ET = ZoneInfo("America/New_York")
 def _tickers(raw: Any) -> list[str]:
     items = re.split(r"[,\s;|]+", str(raw or "")) if isinstance(raw, str) else (raw or [])
     out: list[str] = []
+    seen = set()
     for item in items:
         symbol = str(item).upper().strip().replace(".", "-")
-        if _SYMBOL.fullmatch(symbol) and symbol not in out:
+        if _SYMBOL.fullmatch(symbol) and symbol not in seen:
             out.append(symbol)
-        if len(out) >= 60:
-            break
+            seen.add(symbol)
     return out
 
 
@@ -114,6 +117,10 @@ def _clean_state(raw: Any) -> dict[str, Any]:
         settings["pricing"] = "Natural"
     saved = raw.get("watchlists") if isinstance(raw.get("watchlists"), dict) else {}
     watchlists = {name: _tickers(saved.get(name, tickers)) for name, tickers in DEFAULT_WATCHLISTS.items()}
+    old_etfs = ["SPY", "QQQ", "IWM", "DIA", "GLD", "TLT", "XLF"]
+    expand_etfs = watchlists["Liquid ETFs"] == old_etfs
+    if expand_etfs:
+        watchlists["Liquid ETFs"] = list(DEFAULT_WATCHLISTS["Liquid ETFs"])
     for name, items in saved.items():
         if name not in watchlists and isinstance(name, str) and 1 <= len(name) <= 36 and isinstance(items, list):
             watchlists[name] = _tickers(items)
@@ -121,6 +128,8 @@ def _clean_state(raw: Any) -> dict[str, Any]:
     if selected_list not in watchlists:
         selected_list = "Cash-Settled Indexes"
     selected = _tickers(raw.get("selected", watchlists[selected_list]))
+    if expand_etfs and selected_list == "Liquid ETFs" and selected == old_etfs:
+        selected = list(watchlists[selected_list])
     return {"revision": max(0, int(raw.get("revision") or 0)),
             "saved_at": float(raw.get("saved_at") or 0), "settings": settings,
             "watchlists": watchlists, "selected_list": selected_list, "selected": selected}
@@ -225,6 +234,7 @@ def _settings_controls(saved: dict[str, Any]) -> dict[str, Any]:
             value=settings["allow_closing"], key=widget_key("allow_closing"),
             help="Use the latest available E*TRADE closing snapshot when live quotes are unavailable. Results are labeled NOT LIVE; broker preview is disabled.")
         install_native_switch_theme(widget_key("allow_closing"))
+        st.caption("Assignment-free excludes short American stock/ETF options. Turn it off to include expiration-only research; those trades cannot use broker preview. Each supported strategy uses one expiration; calendars and diagonals remain unavailable.")
         def request_reset() -> None:
             st.session_state["_pop_reset_pending"] = True
             st.session_state["_pop_controls_generation"] = generation + 1
@@ -245,6 +255,8 @@ def _watchlist_controls(state: dict[str, Any]) -> tuple[dict[str, Any], list[str
     names = list(watchlists)
     cols = st.columns((1, 2, 2), gap="small")
     selected_list = cols[0].selectbox("WATCHLIST", names, index=names.index(state["selected_list"]))
+    metadata = universe_metadata()
+    st.caption(f"{len(watchlists[selected_list]):,} available tickers // S&P 500 snapshot {metadata['source_as_of']} // all eligible dates in the selected DTE range")
     raw = cols[1].text_input("ADD TICKERS (comma separated)", value="", key="pop_add_tickers")
     file = cols[2].file_uploader("IMPORT TXT", type=["txt"], key="pop_import_txt")
     if raw and st.button("ADD TICKERS", key="pop_add"):
@@ -258,9 +270,18 @@ def _watchlist_controls(state: dict[str, Any]) -> tuple[dict[str, Any], list[str
         if clean_name not in watchlists:
             watchlists[clean_name] = []
         selected_list = clean_name
-    selected = st.multiselect("SCAN TICKERS // DESELECT TO REMOVE FROM SCAN", watchlists[selected_list],
-                              default=[x for x in state["selected"] if x in watchlists[selected_list]]
-                              if selected_list == state["selected_list"] else watchlists[selected_list])
+    selected_default = ([x for x in state["selected"] if x in watchlists[selected_list]]
+                        if selected_list == state["selected_list"] else watchlists[selected_list])
+    if len(watchlists[selected_list]) > 60:
+        st.caption(f"{len(selected_default):,} tickers selected for the search")
+        with st.expander("EDIT SCAN TICKERS", expanded=False):
+            excluded = st.multiselect("EXCLUDE FROM SCAN", watchlists[selected_list],
+                default=[x for x in watchlists[selected_list] if x not in selected_default],
+                key="pop_exclude_" + selected_list)
+            selected = [x for x in watchlists[selected_list] if x not in excluded]
+    else:
+        selected = st.multiselect("SCAN TICKERS // DESELECT TO REMOVE FROM SCAN", watchlists[selected_list],
+                                  default=selected_default)
     to_delete = st.multiselect("DELETE TICKERS FROM THIS WATCHLIST", watchlists[selected_list], default=[], key="pop_remove_tickers")
     if st.button("DELETE CHOSEN TICKERS", key="pop_delete") and to_delete:
         watchlists[selected_list] = [x for x in watchlists[selected_list] if x not in to_delete]
@@ -371,7 +392,7 @@ def _rows(candidates: list[Any]) -> pd.DataFrame:
         bes = tuple(getattr(analysis, "breakevens", ()) or ())
         quote_times = [q.quote_time for q in getattr(candidate, "quotes", ()) if getattr(q, "quote_time", None)]
         out.append({"#": n, "Ticker": candidate.symbol, "Strategy": candidate.strategy,
-                    "Data": "CLOSING SNAPSHOT // NOT LIVE" if _research_only(candidate) else "E*TRADE live/delayed",
+                    "Data": "CLOSING SNAPSHOT // NOT LIVE" if _closing_quotes(candidate) else "EXPIRATION-ONLY RESEARCH // AMERICAN ASSIGNMENT RISK" if _research_only(candidate) else "E*TRADE live/delayed",
                     "Oldest contract timestamp": _source_time(min(quote_times)) if quote_times else "NOT PROVIDED",
                     "DTE": (candidate.expiry - datetime.now(_ET).date()).days,
                     "POP": round(100 * analysis.pop, 2),
@@ -379,7 +400,7 @@ def _rows(candidates: list[Any]) -> pd.DataFrame:
                     "IV": round(100 * candidate.atm_iv, 2), "Expected Move %": round(move_pct, 2) if move_pct is not None else None,
                     "Entry Price": round(analysis.entry_debit, 3),
                     "Max Profit": round(analysis.max_profit, 2) if analysis.max_profit is not None else None,
-                    "Max Loss": round(analysis.max_loss, 2),
+                    "Expiration Max Loss": round(analysis.max_loss, 2),
                     "Reward/Risk": ("UNBOUNDED" if math.isinf(getattr(candidate, "effective_reward_risk", 0))
                                      else round(analysis.reward_risk, 3) if analysis.reward_risk is not None else None),
                     "Expected Value": round(analysis.expected_value, 2),
@@ -647,7 +668,7 @@ def _preview_selected(client: Any, candidate: Any, quantity: int, account: dict[
 def _winner(candidate: Any, vault_key: str = "") -> None:
     a = candidate.analysis
     legs = " · ".join(_leg_line(leg) for leg in candidate.legs)
-    title = "RESEARCH MATCH // NOT LIVE // " if _research_only(candidate) else "WINNER // "
+    title = "RESEARCH MATCH // NOT LIVE // " if _closing_quotes(candidate) else "EXPIRATION-ONLY RESEARCH // " if _research_only(candidate) else "WINNER // "
     st.markdown("<div class='pl-winner'><strong>" + title + html.escape(candidate.symbol) +
                 " // " + html.escape(candidate.strategy.upper()) + "</strong><br><span>" +
                 html.escape(legs) + "</span></div>", unsafe_allow_html=True)
@@ -657,7 +678,7 @@ def _winner(candidate: Any, vault_key: str = "") -> None:
                    ("POP before costs", _number(a.pop_before_costs*100) + "%"),
                    ("Worst stress POP", _number(min(p for _,p in a.stress_pop)*100) + "%" if a.stress_pop else "—"),
                    ("Natural / Mid debit", f"{_number(a.natural_debit)} / {_number(a.midpoint_debit)}"),
-                   ("Max profit / loss", f"${_number(a.max_profit)} / ${_number(a.max_loss)}"),
+                   ("Expiration max profit / loss", f"${_number(a.max_profit)} / ${_number(a.max_loss)}"),
                    ("Breakeven(s)", ", ".join(_number(x) for x in a.breakevens)),
                    ("Reward:risk", "UNBOUNDED" if math.isinf(candidate.effective_reward_risk) else _number(a.reward_risk)),
                    ("Expected value", "$" + _number(a.expected_value)),
@@ -689,6 +710,10 @@ def _research_only(candidate: Any) -> bool:
                 any(getattr(q, "research_only", False) for q in getattr(candidate, "quotes", ())))
 
 
+def _closing_quotes(candidate: Any) -> bool:
+    return any(getattr(q, "research_only", False) for q in getattr(candidate, "quotes", ()))
+
+
 def _source_time(value: Any) -> str:
     return value.astimezone(_ET).strftime("%Y-%m-%d %H:%M:%S %Z") if isinstance(value, datetime) else "NOT PROVIDED"
 
@@ -696,8 +721,8 @@ def _source_time(value: Any) -> str:
 def _research_details(candidate: Any) -> None:
     if not _research_only(candidate):
         return
-    st.warning("CLOSING SNAPSHOT // NOT LIVE // Research estimates using recorded bid/ask and IV. "
-               "These prices are not available fills; broker preview is disabled.")
+    for reason in getattr(candidate, "research_reasons", ()):
+        st.caption(reason)
     st.caption("Model valuation: " + _source_time(candidate.analysis.valuation_time) +
                ". Assumes the recorded underlying price and IV remain unchanged at that time. "
                "Broker timestamps below are preserved; missing contract times stay unknown.")
@@ -705,20 +730,51 @@ def _research_details(candidate: Any) -> None:
     for leg, q in zip(candidate.legs, candidate.quotes):
         table.append({"Action": leg.action, "Type": leg.kind, "Strike": leg.strike,
                       "Bid": q.bid, "Ask": q.ask,
-                      "Source": "E*TRADE closing snapshot // NOT LIVE",
+                      "Source": "E*TRADE closing snapshot // NOT LIVE" if getattr(q, "research_only", False) else "E*TRADE live/delayed",
                       "Broker status": getattr(q, "quote_type", None) or "NOT PROVIDED",
                       "Contract timestamp": _source_time(getattr(q, "quote_time", None)),
                       "Chain timestamp": _source_time(getattr(q, "chain_time", None)),
                       "Source notes": "; ".join(getattr(q, "quality_notes", ()))})
-    with st.expander("CLOSING QUOTE DETAILS // NOT LIVE", expanded=False):
-        st.dataframe(pd.DataFrame(table), width="stretch", hide_index=True)
+    st.dataframe(pd.DataFrame(table), width="stretch", hide_index=True)
+
+
+def _data_details(batches: list[Any], warnings: tuple[str, ...], research: list[Any],
+                  candidate: Any = None, coverage: dict[str, Any] | None = None) -> None:
+    if not (batches or warnings or research):
+        return
+    with st.expander("DATA DETAILS / SCAN COVERAGE", expanded=False):
+        if coverage:
+            st.caption("All modelable strikes in loaded chains; all eligible single-expiration dates within your DTE range. OTM iron condors require short put ≤ spot ≤ short call. Pending work is checkpointed; this is not a scan of every possible options strategy.")
+            for reason, count in coverage.get("rejections", {}).items():
+                st.caption(f"{reason}: {count:,}")
+            for note in coverage.get("coverage_notes", ()):
+                st.caption(f"{note['symbol']} // {note['expiry']} // {note['reason']}")
+            audit = st.session_state.get("_pop_job_audit") or []
+            if audit:
+                st.dataframe(pd.DataFrame(audit), hide_index=True, width="stretch")
+                st.caption("Coverage audit: first 100 ticker/date records. Failed sources are data gaps.")
+        if not any(batch.candidates for batch in batches):
+            st.write("No complete strategy could be modeled from the validated contracts and selected risk limits.")
+        for loaded in research:
+            source = loaded.spot_quote
+            st.caption(f"{loaded.symbol} // NOT LIVE // underlying {source.quote_status}: "
+                       f"{_source_time(source.quote_time)} // oldest recorded input: {_source_time(loaded.data_updated)}")
+        if not coverage and any(b.truncated or any("scope capped" in d for d in b.diagnostics) for b in batches):
+            st.write("SCAN SCOPE BOUNDED // Results cover only the displayed strikes and combination limits; absence of a match is not an exhaustive market search.")
+        for warning in dict.fromkeys(warnings):
+            st.caption(warning)
+        for batch in batches:
+            for diagnostic in dict.fromkeys(batch.diagnostics):
+                st.caption(f"{batch.symbol if hasattr(batch, 'symbol') else 'SCAN'} // {diagnostic}")
+        if candidate is not None:
+            _research_details(candidate)
 
 
 def _reasons(candidate: Any, settings: dict[str, Any]) -> tuple[str, ...]:
     failures = list(qualification(candidate, settings))
     now = datetime.now(_ET)
     if _research_only(candidate):
-        if not settings.get("allow_closing", False):
+        if _closing_quotes(candidate) and not settings.get("allow_closing", False):
             failures.append("Closing-quote research is disabled; run a live scan")
         if candidate.analysis.settlement_time <= now:
             failures.append("Contract has settled or expired")
@@ -745,26 +801,32 @@ def _reasons(candidate: Any, settings: dict[str, Any]) -> tuple[str, ...]:
 
 
 def _show_results(client: Any, state: dict[str, Any], batches: list[Any], last_update: Any,
-                  vault_key: str = "") -> None:
+                  vault_key: str = "", *, coverage: dict[str, Any] | None = None) -> None:
     settings = state["settings"]
     warnings = tuple(st.session_state.get("_pop_load_warnings") or ())
     scanned = bool(st.session_state.get("_pop_last_run") or batches)
     contracts = sum(batch.contracts_analyzed for batch in batches)
     all_candidates = sorted((rescore(c, settings) for batch in batches for c in batch.candidates),
                             key=lambda c: c.score, reverse=True)
-    winners = [c for c in all_candidates if not _reasons(c, settings)]
-    rejected = [(c, _reasons(c, settings)) for c in all_candidates if _reasons(c, settings)]
+    def failures(candidate: Any) -> tuple[str, ...]:
+        return qualification(candidate, settings) if coverage else _reasons(candidate, settings)
+    checked = [(c, failures(c)) for c in all_candidates]
+    winners = [c for c, reasons in checked if not reasons]
+    rejected = [(c, reasons) for c, reasons in checked if reasons]
     st.session_state["_pop_current_max_risk"] = float(settings["max_risk"])
     research = [loaded for loaded in (st.session_state.get("_pop_loaded") or {}).values()
                 if getattr(loaded, "research_only", False)]
-    if research or any(_research_only(c) for c in all_candidates):
-        st.warning("AFTER-HOURS RESEARCH // LATEST AVAILABLE CLOSING SNAPSHOTS // NOT LIVE. "
-                   "POP, payoff and risk use recorded prices, not executable quotes. Your filters still apply.")
-        for loaded in research:
-            source = loaded.spot_quote
-            st.caption(f"{loaded.symbol} // NOT LIVE // underlying {source.quote_status}: "
-                       f"{_source_time(source.quote_time)} // oldest recorded input: {_source_time(loaded.data_updated)}")
-    if winners:
+    if research or any(_closing_quotes(c) for c in all_candidates) or (coverage and coverage.get("source_research")):
+        st.warning("AFTER-HOURS RESEARCH // NOT LIVE // Closing quotes; broker preview disabled. Your filters still apply.")
+    if any(getattr(c, "research_reasons", ()) for c in all_candidates):
+        st.warning("EXPIRATION-ONLY RESEARCH // American shorts can be assigned early. Displayed maximum loss is an expiration payoff, not a cap on interim assignment or margin exposure. Broker preview disabled.")
+    if coverage:
+        if not coverage.get("qualified"):
+            if coverage["state"] in ("RUNNING", "PAUSED"):
+                st.info("SEARCH IN PROGRESS // Matches will appear as each batch finishes.")
+            else:
+                st.info("NO QUALIFYING TRADES IN COMPLETED COVERAGE // Your selected filters still apply.")
+    elif winners:
         _winner(winners[0], vault_key)
     elif not scanned:
         st.info("SCAN NOT RUN // Select tickers and press SCAN NOW to load E\\*TRADE chains. Closing snapshots are available for research when enabled.")
@@ -787,7 +849,20 @@ def _show_results(client: Any, state: dict[str, Any], batches: list[Any], last_u
             else:
                 st.warning("NO VALIDATED CONTRACTS // E\\*TRADE market data did not pass the "
                            "checks below. No trade can be modeled from this scan.")
-    _metric_cards([("Tickers scanned", str(len(batches))),
+    if coverage:
+        _metric_cards([("Tickers completed", f"{coverage['tickers_done']:,} / {coverage['requested']:,}"),
+                       ("Dates completed / discovered", f"{coverage['done']:,} / {coverage['n']:,}"),
+                       ("Contracts analyzed", f"{coverage['contracts']:,}"),
+                       ("Strategies modeled", f"{coverage['evaluated']:,}"),
+                       ("Matches at scan time", f"{coverage['qualified']:,}"),
+                       ("Minimum POP", f"{settings['min_pop']}%"),
+                       ("Highest retained POP", _number(coverage.get("highest_pop")) + "%"),
+                       ("Status", coverage["state"])])
+        st.caption(f"{coverage['prepared']:,} tickers prepared // {coverage['attempted']:,} combinations checked // {coverage['prefiltered']:,} rejected before expensive modeling // {coverage['failed'] + coverage['tickers_failed']:,} source failures. Matches reflect their scan time; live preview requires fresh quotes.")
+        if not coverage["qualified"] and coverage.get("rejections"):
+            st.caption("Leading exclusions: " + " · ".join(f"{reason}: {count:,}" for reason, count in list(coverage["rejections"].items())[:3]))
+    else:
+        _metric_cards([("Tickers scanned", str(len(batches))),
                    ("Contracts analyzed", str(contracts)),
                    ("Combinations evaluated", str(sum(b.evaluated for b in batches))),
                    ("Qualified", str(len(winners))),
@@ -802,33 +877,19 @@ def _show_results(client: Any, state: dict[str, Any], batches: list[Any], last_u
                     "INCOMPLETE" if any(b.truncated for b in batches) or
                     any("incomplete" in w.lower() for w in warnings)
                     else "READY" if batches else "NO SCAN")])
-    if any(b.truncated or any("scope capped" in d for d in b.diagnostics) for b in batches):
-        st.warning("SCAN SCOPE BOUNDED // Results cover only the displayed strikes and combination limits; absence of a match is not an exhaustive market search.")
-    for warning in warnings:
-        st.caption(warning)
     if winners:
-        st.subheader("QUALIFYING MATCHES // CLOSING DATA NOT LIVE" if any(_research_only(c) for c in winners) else "QUALIFYING TRADES")
+        st.subheader("QUALIFYING MATCHES // CLOSING DATA NOT LIVE" if any(_closing_quotes(c) for c in winners) else "QUALIFYING MATCHES")
         st.dataframe(_rows(winners), width="stretch", hide_index=True,
                      column_config={"Actions": st.column_config.LinkColumn("Actions", display_text="OPEN IN OPTIONSTRAT")})
     if rejected:
-        with st.expander(f"NEAR MATCHES / REJECTED ({len(rejected)})", expanded=not winners):
+        with st.expander(f"NEAR MATCHES / REJECTED ({len(rejected)}{' SAMPLE' if coverage else ''})", expanded=not winners):
             near = sorted(rejected, key=lambda pair: (len(pair[1]), -pair[0].score))[:100]
             table = _rows([c for c, _ in near])
             table["Failed requirements"] = ["; ".join(reasons) for _, reasons in near]
             st.dataframe(table, width="stretch", hide_index=True,
                          column_config={"Actions": st.column_config.LinkColumn("Actions", display_text="OPEN IN OPTIONSTRAT")})
-    for batch in batches:
-        for diagnostic in batch.diagnostics:
-            st.caption(f"{batch.symbol if hasattr(batch, 'symbol') else 'SCAN'} // {diagnostic}")
     if not all_candidates:
-        if batches or warnings:
-            with st.expander("REJECTED DATA / NEAR MATCHES", expanded=True):
-                st.write("No complete strategy could be modeled from the validated contracts and selected risk limits.")
-                for batch in batches:
-                    for diagnostic in batch.diagnostics:
-                        st.write(f"{batch.symbol}: {diagnostic}")
-                for warning in warnings:
-                    st.write(warning)
+        _data_details(batches, warnings, research, coverage=coverage)
         return
     lookup = [(c.symbol + " / " + c.strategy + " / " + c.expiry.isoformat() +
                " / " + ", ".join(f"{leg.action[0]}{leg.kind[0]}{leg.strike:g}" for leg in c.legs), c)
@@ -837,7 +898,9 @@ def _show_results(client: Any, state: dict[str, Any], batches: list[Any], last_u
     chosen_index = st.selectbox("EXPAND TRADE / ACTIONS", range(len(labels)),
                                 format_func=lambda i: labels[i], key="pop_selected_result")
     chosen = lookup[chosen_index][1]
-    _research_details(chosen)
+    _data_details(batches, warnings, research, chosen, coverage)
+    if coverage and not st.toggle("SHOW SELECTED TRADE ANALYSIS / ACTIONS", value=False, key="pop_show_analysis"):
+        return
     with st.expander("PAYOFF + EXPECTED MOVE + STRESS", expanded=True):
         _show_chart(chosen)
         st.caption("Light green: one standard deviation; dark green: expiration profit; red: expiration loss. "
@@ -877,7 +940,7 @@ def _show_results(client: Any, state: dict[str, Any], batches: list[Any], last_u
     else:
         st.caption("Exact OptionStrat prefill is unverified for this strategy/series; link withheld.")
     if _research_only(chosen):
-        st.caption("RESEARCH ONLY // Broker preview is disabled for closing snapshots. Run a fresh live scan before previewing.")
+        st.caption("RESEARCH ONLY // Broker preview is disabled for closing snapshots and American-short expiration models.")
     elif _reasons(chosen, settings):
         st.warning("Preview is limited to trades meeting the selected filters.")
     elif len(chosen.legs) <= 4:
@@ -913,12 +976,19 @@ def render_pop_lab(client: Any, *, vault_key: str = "") -> None:
             st.session_state.pop("_pop_load_warnings", None)
             st.session_state.pop("_pop_last_update", None)
             st.session_state["_pop_last_run"] = 0
+        job = st.session_state.get("_pop_job")
+        if isinstance(job, ScanJob) and job.valid() and job.signature() != job_signature(symbols, settings):
+            was_paused = job.summary()["paused"]
+            job = start_job(symbols, settings, vault_key=vault_key, previous=job)
+            job.set_paused(was_paused)
+            st.session_state["_pop_job"] = job
+            st.session_state.pop("pop_selected_result", None)
         math_signature = (settings["pricing"], settings["strategy"], settings["fee_per_contract"],
-                          settings["slippage_per_contract"])
+                          settings["slippage_per_contract"], settings["assignment_free"])
         if st.session_state.get("_pop_math_signature") != math_signature:
             st.session_state["_pop_math_signature"] = math_signature
             loaded = st.session_state.get("_pop_loaded") or {}
-            if loaded:
+            if loaded and not isinstance(job, ScanJob):
                 adjusted = []
                 now = datetime.now(_ET)
                 for symbol, observation in loaded.items():
@@ -936,63 +1006,56 @@ def render_pop_lab(client: Any, *, vault_key: str = "") -> None:
                     else:
                         st.session_state["_pop_load_warnings"] = [f"{symbol} // cached quotes expired; run a new scan"]
                 st.session_state["_pop_batches"] = adjusted
-        run_every = timedelta(seconds=int(settings["refresh_seconds"])) if settings["auto_refresh"] else None
+        active = isinstance(job, ScanJob) and job.valid() and job.summary()["state"] == "RUNNING"
+        run_every = timedelta(seconds=1 if active else int(settings["refresh_seconds"])) if active or settings["auto_refresh"] else None
 
         @st.fragment(run_every=run_every)
         def results_fragment() -> None:
             now = datetime.now(_ET)
-            controls = st.columns((1, 2), gap="small")
+            current = st.session_state.get("_pop_job")
+            current = current if isinstance(current, ScanJob) and current.valid() else None
+            before = current.summary() if current else None
+            controls = st.columns((1, 1, 3), gap="small")
             manual = controls[0].button("SCAN NOW", type="primary", key="pop_run", disabled=not symbols)
-            controls[1].caption("E*TRADE quotes: live when available; closing snapshots labeled NOT LIVE for research. Auto refresh runs during regular market hours.")
+            if current and before["state"] in ("RUNNING", "PAUSED"):
+                paused = before["state"] == "PAUSED"
+                if controls[1].button("RESUME" if paused else "PAUSE", key="pop_pause"):
+                    current.set_paused(not paused)
+                    st.rerun()
+            controls[2].caption("Resumable search // results appear while scanning // same ticker/date/quote-mode criteria changes reuse cached quotes. SCAN NOW refreshes quotes. Keep this tab open to continue.")
             due = now.timestamp() - float(st.session_state.get("_pop_last_run") or 0) >= int(settings["refresh_seconds"])
-            automatic = settings["auto_refresh"] and _market_open(now) and due and symbols
+            automatic = (settings["auto_refresh"] and _market_open(now) and due and symbols
+                         and (not before or before["state"] not in ("RUNNING", "PAUSED")))
             if manual or automatic:
                 if getattr(client, "is_offline", False) or st.session_state.get("_etrade_offline_mode"):
                     st.error("SCAN UNAVAILABLE // E*TRADE is offline. Existing results remain visible.")
                 else:
-                    progress = st.progress(0, text="Loading option chains…")
-                    batches = []
-                    updates = []
-                    warnings = []
-                    loaded_by_symbol = {}
-                    for index, symbol in enumerate(symbols):
-                        try:
-                            loaded = load_symbol(client, symbol, int(settings["min_dte"]),
-                                                 int(settings["max_dte"]), now=now,
-                                                 force_refresh=True,
-                                                 allow_closing=bool(settings["allow_closing"]),
-                                                 progress=lambda done,total: progress.progress(
-                                                     min(1.0, (index + done/max(total,1))/len(symbols)),
-                                                     text=f"{symbol} // expiration {done}/{total}"))
-                            if loaded.spot is None:
-                                warnings.append(f"{symbol} // no valid underlying quote")
-                                warnings.extend(f"{symbol} // {warning}" for warning in loaded.warnings)
-                                continue
-                            event = st.session_state.get("_etrade_cache_last_event") or {}
-                            if (event.get("stale") or getattr(client, "is_offline", False)
-                                    or st.session_state.get("_etrade_offline_mode")):
-                                warnings.append(f"{symbol} // E*TRADE returned an offline/stale fallback; results excluded")
-                                continue
-                            batch_settings = {**settings,
-                                              "earnings_date": loaded.spot_quote.earnings_date if loaded.spot_quote else None,
-                                              "is_index": symbol in ("XSP", "SPX", "RUT", "NDX", "XND", "MRUT")}
-                            batch = scan_symbol(symbol, loaded.spot, loaded.quote_rows, datetime.now(_ET), batch_settings)
-                            batches.append(batch)
-                            loaded_by_symbol[symbol] = loaded
-                            if not loaded.complete and loaded.expiries:
-                                warnings.append(f"{symbol} // incomplete E*TRADE expiration coverage; ranking is partial")
-                            updates.append(loaded.data_updated)
-                            for warning in loaded.warnings:
-                                warnings.append(f"{symbol} // {warning}")
-                        except Exception as exc:
-                            warnings.append(f"{symbol} // unavailable: {exc}")
-                        progress.progress((index+1)/len(symbols), text=f"Processed {index+1}/{len(symbols)} tickers")
-                    progress.empty()
-                    st.session_state["_pop_batches"] = batches
-                    st.session_state["_pop_loaded"] = loaded_by_symbol
-                    st.session_state["_pop_load_warnings"] = warnings
-                    st.session_state["_pop_last_update"] = max((t for t in updates if t), default=None)
+                    st.session_state["_pop_job"] = start_job(symbols, settings, vault_key=vault_key,
+                                                            previous=current, refresh=True)
+                    st.session_state.pop("pop_selected_result", None)
+                    st.session_state.pop("pop_result_page", None)
                     st.session_state["_pop_last_run"] = now.timestamp()
+                    st.rerun()
+            if current:
+                summary = current.advance(client, max_reads=2, max_models=2000, seconds=1.2)
+                if before["state"] == "RUNNING" and summary["state"] != "RUNNING":
+                    st.rerun()
+                st.progress(summary["tickers_done"] / max(summary["requested"], 1),
+                            text=f"{summary['state']} // {summary['activity']}")
+                count = int(summary["qualified"])
+                pages = max(1, math.ceil(count / 100))
+                old_page = int(st.session_state.get("pop_result_page", 1))
+                if old_page > pages:
+                    st.session_state["pop_result_page"] = pages
+                page = st.number_input("MATCH PAGE (100 per page)", 1, pages, key="pop_result_page") if pages > 1 else 1
+                candidates = current.query(offset=(int(page)-1)*100) + current.query(qualified=False)
+                st.session_state["_pop_loaded"] = current.observations(list(dict.fromkeys(c.symbol for c in candidates)))
+                st.session_state["_pop_job_audit"] = current.audit()
+                st.session_state["_pop_load_warnings"] = []
+                batch = ScanResult(tuple(candidates), summary["evaluated"], summary["contracts"], (),
+                                   truncated=summary["state"] in ("RUNNING", "PAUSED"), symbol="UNIVERSE")
+                _show_results(client, state, [batch], summary.get("last_data"), vault_key, coverage=summary)
+                return
             _show_results(client, state, st.session_state.get("_pop_batches") or [],
                           st.session_state.get("_pop_last_update"), vault_key)
 
