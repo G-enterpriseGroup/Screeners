@@ -12,6 +12,7 @@ from datetime import date, datetime, timezone
 import hashlib
 import json
 import math
+from heapq import nsmallest
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -22,7 +23,8 @@ import uuid
 import zlib
 
 from src.pop_lab_data import (ChainSnapshot, LoadedSymbol, OptionQuote, SpotQuote,
-                              load_expiration, prepare_symbol)
+                              fetch_spot_batch, load_expiration, prepare_symbol,
+                              prepared_spot_is_current)
 from src.pop_lab_math import Analysis, Leg
 from src.pop_lab_scan import Candidate, qualification, scan_page
 
@@ -31,6 +33,7 @@ _TYPES = {cls.__name__: cls for cls in
 _LOCKS: dict[str, threading.RLock] = {}
 _LOCKS_GUARD = threading.Lock()
 _NEAR_LIMIT = 100
+_QUICK_ATTEMPTS = 128
 _PRESENTATION_SETTINGS = frozenset({"auto_refresh", "refresh_seconds", "credit_target",
                                     "debit_target", "max_contracts"})
 
@@ -95,6 +98,14 @@ def _source_scope(symbols: list[str], settings: dict[str, Any]) -> str:
                  bool(settings.get("allow_closing"))))
 
 
+def _depth(settings: dict[str, Any]) -> str:
+    return "Quick" if settings.get("scan_depth") == "Quick" else "Deep"
+
+
+def _scanner_settings(settings: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in settings.items() if key != "scan_depth"}
+
+
 @dataclasses.dataclass(frozen=True)
 class ScanJob:
     path: str
@@ -145,21 +156,28 @@ class ScanJob:
             units = connection.execute("""SELECT COUNT(*) AS n,
                 COALESCE(SUM(status='COMPLETE'),0) AS done,COALESCE(SUM(status='FAILED'),0) AS failed,
                 COALESCE(SUM(status='PENDING'),0) AS pending,COALESCE(SUM(status='LOADED'),0) AS active,
+                COALESCE(SUM(status='LIMITED'),0) AS limited,COALESCE(SUM(status='DEFERRED'),0) AS deferred,
                 COALESCE(SUM(attempted),0) AS attempted,COALESCE(SUM(evaluated),0) AS evaluated,
                 COALESCE(SUM(prefiltered),0) AS prefiltered,COALESCE(SUM(contracts),0) AS contracts
                 FROM units""").fetchone()
             result = dict(units)
+            depth = self._meta(connection, "depth") or "Deep"
+            quick_checked = states.get("QUICK CHECKED", 0) + states.get("FAILED", 0)
             result.update(requested=sum(states.values()), prepared=sum(states.values())-states.get("PENDING", 0),
-                          tickers_done=states.get("COMPLETE", 0)+states.get("FAILED", 0),
+                          tickers_done=(quick_checked if depth == "Quick" else states.get("COMPLETE", 0)+states.get("FAILED", 0)),
+                          depth=depth, quick_checked=quick_checked if depth == "Quick" else 0,
                           tickers_failed=states.get("FAILED", 0),
                           paused=bool(self._meta(connection, "paused")),
                           activity=self._meta(connection, "activity") or "Ready",
                           started=self._meta(connection, "started"),
                           last_data=self._meta(connection, "last_data"))
             pending = states.get("PENDING", 0) or result["pending"] or result["active"]
+            finished = ("QUICK COMPLETE // LIMITED COVERAGE" if depth == "Quick" else "COMPLETE")
+            if result["failed"] or result["tickers_failed"]:
+                finished += " WITH DATA GAPS"
             result["state"] = ("PAUSED" if result["paused"] and pending else
                                "RUNNING" if pending else
-                               "COMPLETE WITH DATA GAPS" if result["failed"] or result["tickers_failed"] else "COMPLETE")
+                               finished)
             counts = connection.execute("""SELECT COALESCE(SUM(qualified),0) AS qualified,
                 COALESCE(SUM(qualified=0),0) AS near,MAX(pop) AS highest_pop,MAX(rr) AS best_rr,
                 COALESCE(MAX(unbounded),0) AS unbounded,COALESCE(MAX(research),0) AS research FROM results""").fetchone()
@@ -239,6 +257,68 @@ class ScanJob:
                     FROM symbols WHERE status='FAILED')
                 ORDER BY status='FAILED' DESC,symbol,expiry LIMIT ?""", (limit,))]
 
+    def _store_candidates(self, connection: sqlite3.Connection, candidates, settings) -> None:
+        records = []
+        near = {row["id"]: (row["failure_count"], -row["score"], row["id"])
+                for row in connection.execute("SELECT id,failure_count,score FROM results WHERE qualified=0")}
+        for candidate in candidates:
+            reasons = qualification(candidate, settings)
+            identity = _key((candidate.symbol, candidate.strategy, str(candidate.expiry),
+                [(q.root_symbol, q.kind, q.strike, leg.action, leg.quantity)
+                 for q, leg in zip(candidate.quotes, candidate.legs)]))
+            records.append((candidate, reasons, identity))
+            if reasons:
+                near.setdefault(identity, (len(reasons), -candidate.score, identity))
+        retained = set(nsmallest(_NEAR_LIMIT, near, key=near.__getitem__))
+        for candidate, reasons, identity in records:
+            if reasons and identity not in retained:
+                continue
+            rr = candidate.effective_reward_risk
+            connection.execute("INSERT OR IGNORE INTO results VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (identity, candidate.symbol, candidate.expiry.isoformat(), int(not reasons), candidate.score,
+                 candidate.analysis.pop*100, rr if rr is not None and math.isfinite(rr) else None,
+                 int(rr is not None and math.isinf(rr)), int(candidate.research_only), len(reasons),
+                 _pack(candidate), candidate.strategy, _pack(reasons)))
+        connection.execute("""DELETE FROM results WHERE id IN
+            (SELECT id FROM results WHERE qualified=0 ORDER BY failure_count,score DESC,id LIMIT -1 OFFSET ?)""",
+            (_NEAR_LIMIT,))
+
+    def _quick_spot(self, connection, client, symbol, settings, now, remaining):
+        prefetched = self._meta(connection, "prefetched") or {}
+        reads = 0
+        if symbol not in prefetched and not self._meta(connection, "batch_disabled") and remaining:
+            pending = [row[0] for row in connection.execute(
+                "SELECT symbol FROM symbols WHERE status='PENDING' ORDER BY rank LIMIT 25")]
+            try:
+                prefetched.update(fetch_spot_batch(client, pending, now=now, force_refresh=True,
+                                                   allow_closing=bool(settings.get("allow_closing"))))
+            except Exception as exc:
+                self._set(connection, "batch_disabled", True)
+                connection.execute("INSERT OR IGNORE INTO diagnostics VALUES ('','','COVERAGE NOTE // ' || ?,0)",
+                                   (f"Quote batch unavailable; using individual reads: {exc}",))
+            reads += 1
+        stamp = now or datetime.now(timezone.utc)
+        spot = prefetched.get(symbol)
+        if spot is not None and not spot.issues and not prepared_spot_is_current(
+                spot, symbol, stamp, bool(settings.get("allow_closing"))):
+            spot = None
+        needed = 1 if spot is not None else 2
+        # Leave an unconsumed valid/invalid batch record for the next quantum.
+        if reads + needed > remaining:
+            self._set(connection, "prefetched", prefetched)
+            return None, reads, False
+        prefetched.pop(symbol, None)
+        self._set(connection, "prefetched", prefetched)
+        if spot is not None and spot.issues:
+            warnings = tuple(f"underlying: {issue}" for issue in (*spot.issues, *spot.quality_notes))
+            header = LoadedSymbol(symbol, spot.price, (), (), warnings, spot.quote_time, spot, (),
+                                  research_only=spot.research_only)
+            return header, reads, True
+        header = prepare_symbol(client, symbol, int(settings["min_dte"]), int(settings["max_dte"]),
+            now=now, force_refresh=True, allow_closing=bool(settings.get("allow_closing")),
+            prepared_spot=spot, refresh_expirations=False)
+        return header, reads + needed, True
+
     def advance(self, client: Any, *, max_reads: int = 2, max_models: int = 500,
                 seconds: float = 1.5, now: datetime | None = None) -> dict[str, Any]:
         """Advance a short quantum. Repeated calls eventually cover every unit."""
@@ -252,6 +332,7 @@ class ScanJob:
                         self._meta(connection, "paused")):
                     return self.summary()
                 settings = self._meta(connection, "settings")
+                quick = self._meta(connection, "depth") == "Quick"
                 started = time.monotonic()
                 reads = models = 0
                 while time.monotonic()-started < seconds:
@@ -261,33 +342,50 @@ class ScanJob:
                     unit = connection.execute("SELECT * FROM units WHERE status='LOADED' ORDER BY turn,symbol,expiry LIMIT 1").fetchone()
                     pending_symbol = connection.execute("SELECT * FROM symbols WHERE status='PENDING' ORDER BY rank LIMIT 1").fetchone()
                     pending_unit = connection.execute("SELECT * FROM units WHERE status='PENDING' ORDER BY turn,symbol,expiry LIMIT 1").fetchone()
-                    do_read = reads < max_reads and (not unit or turn % 2 == 0)
-                    stamp = now or datetime.now(timezone.utc)
-                    if do_read and pending_symbol and reads+2 <= max_reads and (not pending_unit or turn % 4 == 0):
+                    do_read = reads < max_reads and (not unit if quick else not unit or turn % 2 == 0)
+                    discover = (not pending_unit if quick else reads+2 <= max_reads and
+                                (not pending_unit or turn % 4 == 0))
+                    if do_read and pending_symbol and discover:
                         symbol = pending_symbol["symbol"]
                         self._set(connection, "activity", f"{symbol} // discovering dates")
                         try:
-                            header = prepare_symbol(client, symbol, int(settings["min_dte"]), int(settings["max_dte"]),
-                                now=stamp, force_refresh=True, allow_closing=bool(settings.get("allow_closing")))
+                            if quick:
+                                header, used, ready = self._quick_spot(connection, client, symbol, settings,
+                                                                       now, max_reads-reads)
+                                reads += used
+                                if not ready:
+                                    connection.commit()
+                                    break
+                            else:
+                                header = prepare_symbol(client, symbol, int(settings["min_dte"]), int(settings["max_dte"]),
+                                    now=now, force_refresh=True, allow_closing=bool(settings.get("allow_closing")))
                             status = "READY" if header.spot is not None and header.expiries else "FAILED"
                             reason = "; ".join(header.warnings)
                             connection.execute("UPDATE symbols SET header=?,status=?,reason=? WHERE symbol=?",
                                                (_pack(header), status, reason, symbol))
                             if header.research_only:
                                 self._set(connection, "source_research", True)
-                            for expiry in header.expiries:
-                                connection.execute("INSERT OR IGNORE INTO units(symbol,expiry,status,turn) VALUES (?,?,'PENDING',?)",
-                                                   (symbol, expiry.isoformat(), turn))
+                            if quick:
+                                connection.execute("UPDATE units SET status='DEFERRED' WHERE symbol=? AND status='PENDING'", (symbol,))
+                            for index, expiry in enumerate(header.expiries):
+                                unit_status = "DEFERRED" if quick and index else "PENDING"
+                                connection.execute("INSERT OR IGNORE INTO units(symbol,expiry,status,turn) VALUES (?,?,?,?)",
+                                                   (symbol, expiry.isoformat(), unit_status, turn))
+                                if unit_status == "PENDING":
+                                    connection.execute("UPDATE units SET status='PENDING' WHERE symbol=? AND expiry=? AND status='DEFERRED'",
+                                                       (symbol, expiry.isoformat()))
                         except Exception as exc:
                             connection.execute("UPDATE symbols SET status='FAILED',reason=? WHERE symbol=?", (str(exc), symbol))
-                        reads += 2
+                        if not quick:
+                            reads += 2
                     elif do_read and pending_unit:
                         symbol, expiry = pending_unit["symbol"], pending_unit["expiry"]
                         header_row = connection.execute("SELECT header FROM symbols WHERE symbol=?", (symbol,)).fetchone()
                         header = _unpack(header_row[0])
                         self._set(connection, "activity", f"{symbol} // loading {expiry}")
                         try:
-                            loaded = load_expiration(client, header, date.fromisoformat(expiry), now=stamp, force_refresh=True)
+                            loaded = load_expiration(client, header, date.fromisoformat(expiry), now=now, force_refresh=True)
+                            stamp = now or datetime.now(timezone.utc)
                             if loaded.data_updated:
                                 prior = self._meta(connection, "last_data")
                                 if prior is None or loaded.data_updated < prior:
@@ -314,18 +412,9 @@ class ScanJob:
                         page = scan_page(symbol, loaded.spot, loaded.quote_rows,
                             datetime.fromisoformat(unit["valuation"]), symbol_settings,
                             cursor=_unpack(unit["cursor"]) if unit["cursor"] else None,
-                            max_attempts=max(1, max_models-models))
-                        for candidate in page.candidates:
-                            reasons = qualification(candidate, settings)
-                            identity = _key((candidate.symbol, candidate.strategy, str(candidate.expiry),
-                                [(q.root_symbol, q.kind, q.strike, leg.action, leg.quantity)
-                                 for q, leg in zip(candidate.quotes, candidate.legs)]))
-                            rr = candidate.effective_reward_risk
-                            connection.execute("""INSERT OR IGNORE INTO results VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                                (identity, symbol, expiry, int(not reasons), candidate.score,
-                                 candidate.analysis.pop*100, rr if rr is not None and math.isfinite(rr) else None,
-                                 int(rr is not None and math.isinf(rr)), int(candidate.research_only), len(reasons),
-                                 _pack(candidate), candidate.strategy, _pack(reasons)))
+                            max_attempts=max(1, min(max_models-models,
+                                _QUICK_ATTEMPTS-int(unit["attempted"]) if quick else max_models-models)))
+                        self._store_candidates(connection, page.candidates, settings)
                         for reason, count in page.rejection_counts:
                             connection.execute("""INSERT INTO diagnostics VALUES (?,?,?,?)
                                 ON CONFLICT(symbol,expiry,reason) DO UPDATE SET n=n+excluded.n""", (symbol, expiry, reason, count))
@@ -342,18 +431,18 @@ class ScanJob:
                         connection.execute("""UPDATE units SET cursor=?,status=?,turn=?,attempted=attempted+?,
                             prefiltered=prefiltered+?,evaluated=evaluated+? WHERE symbol=? AND expiry=?""",
                             (_pack(page.next_cursor) if page.next_cursor is not None else None,
-                             "COMPLETE" if page.complete else "LOADED", turn, page.attempted,
+                             "COMPLETE" if page.complete else "LIMITED" if quick and
+                             int(unit["attempted"])+page.attempted >= _QUICK_ATTEMPTS else "LOADED", turn, page.attempted,
                              page.prefiltered, page.evaluated, symbol, expiry))
                         # Qualifiers are all retained on disk; only the clearly
                         # labeled near-match sample has a retention bound.
-                        connection.execute("""DELETE FROM results WHERE id IN
-                            (SELECT id FROM results WHERE qualified=0 ORDER BY failure_count,score DESC,id LIMIT -1 OFFSET ?)""", (_NEAR_LIMIT,))
                         models += page.attempted
                     else:
                         break
                     self._set(connection, "turn", turn+1)
-                    connection.execute("""UPDATE symbols SET status='COMPLETE' WHERE status='READY' AND
-                        NOT EXISTS(SELECT 1 FROM units WHERE units.symbol=symbols.symbol AND status IN ('PENDING','LOADED'))""")
+                    connection.execute("""UPDATE symbols SET status=? WHERE status='READY' AND
+                        NOT EXISTS(SELECT 1 FROM units WHERE units.symbol=symbols.symbol AND status IN ('PENDING','LOADED'))""",
+                        ("QUICK CHECKED" if quick else "COMPLETE",))
                     connection.commit()
             return self.summary()
         finally:
@@ -364,6 +453,8 @@ def start_job(symbols: list[str], settings: dict[str, Any], *, vault_key: str = 
               previous: ScanJob | None = None, refresh: bool = False) -> ScanJob:
     """Restart in the same private database; reuse matching sources unless refreshed."""
     symbols = list(dict.fromkeys(str(s).upper().strip() for s in symbols if str(s).strip()))
+    depth = _depth(settings)
+    model_settings = _scanner_settings(settings)
     scope = _source_scope(symbols, settings)
     existing = bool(previous and previous.valid())
     if existing:
@@ -378,6 +469,10 @@ def start_job(symbols: list[str], settings: dict[str, Any], *, vault_key: str = 
         if existing and job._meta(connection, "generation") != previous.generation:
             raise ValueError("Scan has been replaced")
         reuse = existing and not refresh and job._meta(connection, "source_scope") == scope
+        old_settings = job._meta(connection, "settings") if existing else None
+        resume_deep = (reuse and depth == "Deep" and job._meta(connection, "depth") == "Quick"
+                       and job_signature(symbols, {**old_settings, "scan_depth": "Deep"}) ==
+                       job_signature(symbols, {**model_settings, "scan_depth": "Deep"}))
         connection.execute("PRAGMA journal_mode=WAL")
         connection.executescript("""
             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value BLOB NOT NULL);
@@ -393,7 +488,13 @@ def start_job(symbols: list[str], settings: dict[str, Any], *, vault_key: str = 
             CREATE TABLE IF NOT EXISTS diagnostics(symbol TEXT,expiry TEXT,reason TEXT,n INTEGER,
                 PRIMARY KEY(symbol,expiry,reason));
         """)
-        if reuse:
+        if resume_deep:
+            # Preserve the exact scanner settings and valuation fingerprint of
+            # every saved cursor, including irrelevant presentation values.
+            model_settings = old_settings
+            connection.execute("UPDATE units SET status=CASE WHEN status='LIMITED' THEN 'LOADED' WHEN status='DEFERRED' THEN 'PENDING' ELSE status END")
+            connection.execute("UPDATE symbols SET status='READY' WHERE status='QUICK CHECKED'")
+        elif reuse:
             connection.execute("DELETE FROM results")
             connection.execute("DELETE FROM diagnostics")
             connection.execute("UPDATE units SET status=CASE WHEN source IS NULL THEN 'PENDING' ELSE 'LOADED' END,cursor=NULL,attempted=0,evaluated=0,prefiltered=0,turn=0")
@@ -402,8 +503,11 @@ def start_job(symbols: list[str], settings: dict[str, Any], *, vault_key: str = 
             for table in ("symbols", "units", "results", "diagnostics", "meta"):
                 connection.execute(f"DELETE FROM {table}")
             connection.executemany("INSERT INTO symbols(symbol,rank,status) VALUES (?,?,'PENDING')", enumerate_symbols(symbols))
+        if depth == "Quick":
+            connection.execute("""UPDATE units SET status='DEFERRED' WHERE expiry !=
+                (SELECT MIN(other.expiry) FROM units AS other WHERE other.symbol=units.symbol)""")
         source_research = bool(job._meta(connection, "source_research")) if reuse else False
-        for key, value in {"generation": job.generation, "settings": settings,
+        for key, value in {"generation": job.generation, "settings": model_settings, "depth": depth,
                            "signature": job_signature(symbols, settings), "source_scope": scope,
                            "source_research": source_research,
                            "paused": False, "turn": 0, "started": datetime.now(timezone.utc).isoformat()}.items():
@@ -417,5 +521,6 @@ def enumerate_symbols(symbols: list[str]):
 
 
 def job_signature(symbols: list[str], settings: dict[str, Any]) -> str:
-    return _key((symbols, {key: value for key, value in settings.items()
-                          if key not in _PRESENTATION_SETTINGS}))
+    return _key((symbols, {**{key: value for key, value in settings.items()
+                          if key not in _PRESENTATION_SETTINGS and key != "scan_depth"},
+                          "scan_depth": _depth(settings)}))

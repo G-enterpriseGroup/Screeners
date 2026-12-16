@@ -420,6 +420,69 @@ def _cached_source_invalid(client: Any) -> bool:
         return True  # Cannot verify a cached read: never label it fresh.
 
 
+def prepared_spot_is_current(spot: SpotQuote | None, symbol: str, now: datetime | None = None,
+                             allow_closing: bool = False) -> bool:
+    """Check an already validated, exact-symbol quote before avoiding a new read."""
+    now = _now(now)
+    symbol = str(symbol or "").strip().upper()
+    if (not isinstance(spot, SpotQuote) or spot.symbol != symbol or spot.issues or
+            (_num(spot.price) or 0) <= 0 or spot.price_basis not in {"LAST", "BID/ASK MIDPOINT"} or
+            not isinstance(spot.quote_time, datetime) or spot.quote_time.tzinfo is None or
+            spot.quote_time.utcoffset() is None or spot.quote_time > now):
+        return False
+    if spot.research_only:
+        return bool(allow_closing and spot.quote_status in CLOSING_STATUSES)
+    return spot.quote_status in {"REALTIME", "DELAYED"} and _freshness(spot.quote_time, now, spot.quote_status) is None
+
+
+def fetch_spot_batch(client: Any, symbols: list[str], *, now: datetime | None = None,
+                     force_refresh: bool = True, allow_closing: bool = False) -> dict[str, SpotQuote]:
+    """Read up to 25 underlyings sequentially, with exact response-symbol mapping.
+
+    A failed/unverifiable batch raises so the job can fall back to single reads.
+    Missing or duplicate individual records remain explicitly invalid quotes.
+    """
+    now = _now(now) if now is not None else None
+    if isinstance(symbols, (str, bytes)):
+        raise ValueError("Quote batch requires a sequence of individual symbols")
+    requested = list(dict.fromkeys(str(symbol or "").strip().upper() for symbol in symbols))
+    if not 1 <= len(requested) <= 25 or any(not re.fullmatch(r"[A-Z0-9][A-Z0-9.-]*", symbol) for symbol in requested):
+        raise ValueError("Quote batch requires 1 to 25 valid underlying symbols")
+    if client is None or getattr(client, "is_offline", False):
+        raise ValueError("Connect E*TRADE to read a quote batch")
+    payload = _market_read(client.get_quote, ",".join(requested), force_refresh=force_refresh)
+    if _cached_source_invalid(client):
+        raise ValueError("INCOMPLETE SCAN: quote batch was a cached/offline fallback")
+    now = _now(now)
+    response = payload.get("QuoteResponse", payload) if isinstance(payload, dict) else {}
+    records = response.get("QuoteData") if isinstance(response, dict) else None
+    matched: dict[str, list[dict[str, Any]]] = {symbol: [] for symbol in requested}
+    for record in _as_list(records):
+        if not isinstance(record, dict):
+            continue
+        product = record.get("Product") or record.get("product") or {}
+        symbol = str(product.get("symbol") or "").strip().upper() if isinstance(product, dict) else ""
+        if symbol in matched:
+            matched[symbol].append(record)
+    if not any(matched.values()):
+        raise ValueError("E*TRADE quote batch returned no recognized requested symbols")
+    result = {}
+    for symbol, records in matched.items():
+        if not records:
+            result[symbol] = SpotQuote(symbol, None, None, None, None, None, None,
+                                      issues=("underlying symbol missing from batch response",))
+            continue
+        spot = normalize_spot({"QuoteResponse": {"QuoteData": [records[0]]}}, symbol,
+                              now=now, allow_closing=allow_closing)
+        if len(records) != 1:
+            spot = replace(spot, price=None, price_basis=None,
+                           issues=(*spot.issues, "duplicate underlying symbol in batch response"))
+        if spot.quote_time is not None and spot.quote_time > now and "quote timestamp is in the future" not in spot.issues:
+            spot = replace(spot, issues=(*spot.issues, "quote timestamp is in the future"))
+        result[symbol] = spot
+    return result
+
+
 def verify_contract(client: Any, row: OptionQuote, *, now: datetime | None = None) -> OptionQuote:
     """Requote an exact selected leg before preview; reject changed/ambiguous terms.
 
@@ -511,8 +574,10 @@ def verify_contract(client: Any, row: OptionQuote, *, now: datetime | None = Non
 
 
 def prepare_symbol(client: Any, symbol: str, min_dte: int, max_dte: int, *, now: datetime | None = None,
-                   force_refresh: bool = False, allow_closing: bool = False) -> LoadedSymbol:
+                   force_refresh: bool = False, allow_closing: bool = False,
+                   prepared_spot: SpotQuote | None = None, refresh_expirations: bool | None = None) -> LoadedSymbol:
     """Read one underlying and its eligible expiry inventory, without chains."""
+    requested_now = now
     now = _now(now)
     symbol = str(symbol or "").strip().upper()
     if not symbol or client is None or getattr(client, "is_offline", False):
@@ -520,23 +585,29 @@ def prepare_symbol(client: Any, symbol: str, min_dte: int, max_dte: int, *, now:
     warnings: list[str] = []
     spot = None
     try:
-        quote_payload = _market_read(client.get_quote, symbol, force_refresh=force_refresh)
-        if _cached_source_invalid(client):
-            return LoadedSymbol(symbol, None, (), (), ("INCOMPLETE SCAN: underlying quote was a cached/offline fallback",), None, None, ())
-        spot = normalize_spot(quote_payload, symbol, now=now, allow_closing=allow_closing)
-        product = _record(quote_payload).get("Product") or _record(quote_payload).get("product") or {}
-        returned_symbol = str(product.get("symbol") or "").strip().upper() if isinstance(product, dict) else ""
-        if returned_symbol and returned_symbol != symbol:
-            spot = replace(spot, issues=(*spot.issues, "underlying symbol differs from request"))
+        if prepared_spot_is_current(prepared_spot, symbol, now, allow_closing):
+            spot = prepared_spot
+        else:
+            quote_payload = _market_read(client.get_quote, symbol, force_refresh=force_refresh)
+            if _cached_source_invalid(client):
+                return LoadedSymbol(symbol, None, (), (), ("INCOMPLETE SCAN: underlying quote was a cached/offline fallback",), None, None, ())
+            now = _now(requested_now)
+            spot = normalize_spot(quote_payload, symbol, now=now, allow_closing=allow_closing)
+            product = _record(quote_payload).get("Product") or _record(quote_payload).get("product") or {}
+            returned_symbol = str(product.get("symbol") or "").strip().upper() if isinstance(product, dict) else ""
+            if returned_symbol and returned_symbol != symbol:
+                spot = replace(spot, issues=(*spot.issues, "underlying symbol differs from request"))
         warnings.extend(f"underlying: {issue}" for issue in spot.issues)
         warnings.extend(f"underlying: {note}" for note in spot.quality_notes)
         if spot.issues:
             return LoadedSymbol(symbol, spot.price, (), (), tuple(warnings), spot.quote_time, spot, (),
                                 research_only=spot.research_only)
-        expirations = _market_read(client.get_option_expirations, symbol, force_refresh=force_refresh)
+        expirations = _market_read(client.get_option_expirations, symbol,
+                                   force_refresh=force_refresh if refresh_expirations is None else refresh_expirations)
         if _cached_source_invalid(client):
             return LoadedSymbol(symbol, spot.price, (), (), ("INCOMPLETE SCAN: expirations were a cached/offline fallback",), spot.quote_time, spot, (),
                                 research_only=spot.research_only)
+        now = _now(requested_now)
         today = now.astimezone(ET).date()
         eligible = tuple(day for day in _expiration_dates(expirations)
                          if min_dte <= (day - today).days <= max_dte)
@@ -554,6 +625,7 @@ def prepare_symbol(client: Any, symbol: str, min_dte: int, max_dte: int, *, now:
 def load_expiration(client: Any, prepared: LoadedSymbol, expiry: date, *, now: datetime | None = None,
                     force_refresh: bool = False) -> LoadedSymbol:
     """Read exactly one requested expiry using a still-valid prepared spot."""
+    requested_now = now
     now = _now(now)
     if type(expiry) is not date or expiry not in prepared.expiries:
         raise ValueError("Expiration must be one of the prepared broker dates")
@@ -579,6 +651,7 @@ def load_expiration(client: Any, prepared: LoadedSymbol, expiry: date, *, now: d
         payload = _market_read(client.get_option_chain, prepared.symbol, expiry.year, expiry.month, expiry.day,
                                no_of_strikes=None, chain_type="CALLPUT", force_refresh=force_refresh)
         fallback = _cached_source_invalid(client)
+        now = _now(requested_now)
         snapshot = normalize_chain(payload, prepared.symbol, expiry, now=now,
                                    security_type=spot.security_type, spot_time=spot.quote_time,
                                    research_only=spot.research_only)

@@ -38,9 +38,9 @@ class ClosingResearchClient:
         self.calls.append(("quote", symbol))
         return {"QuoteResponse": {"QuoteData": [{
             "dateTimeUTC": int(self.asof.timestamp()), "quoteStatus": "CLOSING",
-            "Product": {"symbol": symbol, "securityType": "INDX"},
+            "Product": {"symbol": name, "securityType": "INDX"},
             "All": {"lastTrade": 100.0},
-        }]}}
+        } for name in reversed(symbol.split(","))]}}
 
     def get_option_expirations(self, symbol, force_refresh=False):
         self.calls.append(("expirations", symbol))
@@ -83,6 +83,34 @@ class MultiCombinationClosingClient(ClosingResearchClient):
             row.update(strikePrice=strike, bid=.25, ask=.30,
                        osiKey=f"{symbol:<6}{self.expiry:%y%m%d}{kind[0]}{round(strike*1000):08d}")
             pairs.append({kind.title(): row})
+        return payload
+
+
+class QuickDepthClosingClient(ClosingResearchClient):
+    """Two listed dates and enough actual-shaped contracts to leave saved work."""
+
+    def get_option_expirations(self, symbol, force_refresh=False):
+        payload = super().get_option_expirations(symbol, force_refresh)
+        dates = (self.expiry + timedelta(days=7), self.expiry)
+        payload["OptionExpireDateResponse"]["ExpirationDate"] = [
+            {"year": expiry.year, "month": expiry.month, "day": expiry.day} for expiry in dates]
+        return payload
+
+    def get_option_chain(self, symbol, year, month, day, **kwargs):
+        payload = super().get_option_chain(symbol, year, month, day, **kwargs)
+        expiry = date(year, month, day)
+        self.calls[-1] = ("chain", symbol, expiry)
+        templates = {kind: next(pair[kind.title()] for pair in payload["OptionChainResponse"]["OptionPair"]
+                               if kind.title() in pair) for kind in ("PUT", "CALL")}
+        pairs = []
+        for kind in ("PUT", "CALL"):
+            for strike in range(80, 121, 5):
+                bid = max(100 - strike if kind == "CALL" else strike - 100, 0) + 2
+                row = copy.deepcopy(templates[kind])
+                row.update(strikePrice=strike, bid=bid, ask=bid + .05,
+                           osiKey=f"{symbol:<6}{expiry:%y%m%d}{kind[0]}{strike*1000:08d}")
+                pairs.append({kind.title(): row})
+        payload["OptionChainResponse"]["OptionPair"] = pairs
         return payload
 
 
@@ -137,7 +165,10 @@ class PopLabUiTests(unittest.TestCase):
         for _ in range(limit):
             self.assertFalse(app.exception, [repr(x) for x in app.exception])
             job = app.session_state["_pop_job"]
-            if job.summary()["state"].startswith("COMPLETE"):
+            summary = job.summary()
+            if summary["state"].startswith(("COMPLETE", "QUICK COMPLETE")):
+                self.assertEqual(summary["pending"] + summary["active"], 0)
+                self.assertEqual(summary["tickers_done"], summary["requested"])
                 return job
             app.run(timeout=30)
         self.fail(f"UI job did not complete: {job.summary()}")
@@ -194,7 +225,7 @@ class PopLabUiTests(unittest.TestCase):
         initial = ui._clean_state({"watchlists": {"Cash-Settled Indexes": ["XSP"]}, "selected": ["XSP"]})
         def restored(vault):
             return ui._clean_state(ui.st.session_state.get("_pop_state_"+ui._memory_key(vault), initial)), True
-        fixture = {"ticks":0}
+        fixture = {"ticks":0, "budgets":[]}
         def fragment(*, run_every=None):
             fixture["interval"] = run_every
             def capture(function):
@@ -203,6 +234,7 @@ class PopLabUiTests(unittest.TestCase):
             return capture
         def advance(job, client, **kwargs):
             fixture["ticks"] += 1
+            fixture["budgets"].append(kwargs)
             summary = job.summary()
             return {**summary, "activity":f"Checking page {fixture['ticks']}"}
         globals()["_progress_worker_fixture"] = fixture
@@ -220,7 +252,10 @@ class PopLabUiTests(unittest.TestCase):
                                           "    render_pop_lab(None,vault_key='stable-table')\n").run(timeout=20)
                 app.button(key="pop_run").click().run(timeout=20)
                 self.assertFalse(app.exception, [repr(x) for x in app.exception])
-                self.assertEqual(fixture["interval"], timedelta(seconds=3))
+                self.assertEqual(fixture["interval"], timedelta(seconds=1))
+                self.assertTrue(fixture["budgets"])
+                self.assertTrue(all(budget == {"max_reads":3,"max_models":256,"seconds":1.2}
+                                    for budget in fixture["budgets"]))
                 snapshot = app.session_state["_pop_result_snapshot"]
                 saved = copy.deepcopy(snapshot)
                 captures, renders, ticks = capture.call_count, show.call_count, fixture["ticks"]
@@ -243,6 +278,100 @@ class PopLabUiTests(unittest.TestCase):
                 self.assertIsNot(app.session_state["_pop_result_snapshot"], snapshot)
         finally:
             del globals()["_progress_worker_fixture"]
+
+    def test_deep_scan_retains_three_second_timer_and_full_work_quantum(self) -> None:
+        initial = ui._clean_state({"watchlists":{"Cash-Settled Indexes":["XSP"]},
+                                  "selected":["XSP"], "settings":{"scan_depth":"Deep"}})
+        def restored(vault):
+            return ui._clean_state(ui.st.session_state.get("_pop_state_"+ui._memory_key(vault), initial)), True
+        intervals, budgets = [], []
+        def fragment(*, run_every=None):
+            intervals.append(run_every)
+            return lambda function: function
+        def advance(job, client, **kwargs):
+            budgets.append(kwargs)
+            return job.summary()
+        with patch.object(ui,"_load",side_effect=restored), patch.object(ui,"_MEMORY",return_value=None), \
+             patch.object(ui.st,"fragment",side_effect=fragment), patch.object(ui.ScanJob,"advance",new=advance):
+            app = AppTest.from_string("from src.pop_lab_ui import render_pop_lab\n"
+                                      "render_pop_lab(None,vault_key='deep-worker-policy')\n").run(timeout=20)
+            app.button(key="pop_run").click().run(timeout=20)
+            self.assertFalse(app.exception,[repr(x) for x in app.exception])
+            self.assertEqual(intervals[-1],timedelta(seconds=3))
+            self.assertTrue(budgets)
+            self.assertTrue(all(budget == {"max_reads":2,"max_models":2000,"seconds":1.2}
+                                for budget in budgets))
+
+    def test_search_depth_choice_is_visible_persisted_and_reset_to_quick(self) -> None:
+        def restored(vault):
+            return ui._clean_state(ui.st.session_state.get("_pop_state_"+ui._memory_key(vault))), True
+        with patch.object(ui,"_load",side_effect=restored), patch.object(ui,"_MEMORY",return_value=None):
+            app = AppTest.from_string("from src.pop_lab_ui import render_pop_lab\n"
+                                      "render_pop_lab(None,vault_key='depth-choice')\n").run(timeout=20)
+            self.assertFalse(app.exception,[repr(x) for x in app.exception])
+            self.assertEqual(app.radio(key="pop_scan_depth_0").value,"Quick")
+            settings = next(box for box in app.expander if box.label == "SCANNER SETTINGS")
+            self.assertFalse(settings.proto.expanded)
+            self.assertFalse(any(radio.key == "pop_scan_depth_0" for radio in settings.get("radio")))
+            app.radio(key="pop_scan_depth_0").set_value("Deep").run(timeout=20)
+            app.run(timeout=20)
+            state_key = "_pop_state_" + ui._memory_key("depth-choice")
+            self.assertEqual(app.session_state[state_key]["settings"]["scan_depth"],"Deep")
+            self.assertEqual(app.radio(key="pop_scan_depth_0").value,"Deep")
+            self.assertNotIn("_pop_job",app.session_state)
+            app.button(key="pop_reset").click().run(timeout=20)
+            self.assertFalse(app.exception,[repr(x) for x in app.exception])
+            self.assertEqual(app.radio(key="pop_scan_depth_1").value,"Quick")
+            self.assertEqual(app.session_state[state_key]["settings"]["scan_depth"],"Quick")
+
+    def test_quick_then_deep_resumes_saved_models_and_reads_only_deferred_chains(self) -> None:
+        initial = ui._clean_state({"watchlists":{"Cash-Settled Indexes":["XSP","MRUT"]},
+            "selected":["XSP","MRUT"], "settings":{"min_pop":1,"min_rr":0,"max_risk":1000}})
+        def restored(vault):
+            return ui._clean_state(ui.st.session_state.get("_pop_state_"+ui._memory_key(vault), initial)), True
+        client = QuickDepthClosingClient()
+        globals()["_quick_depth_client"] = client
+        try:
+            with patch.object(ui,"_load",side_effect=restored), patch.object(ui,"_MEMORY",return_value=None):
+                app = AppTest.from_string("from src.pop_lab_ui import render_pop_lab\n"
+                    "from tests.test_pop_lab_ui import _quick_depth_client\n"
+                    "render_pop_lab(_quick_depth_client,vault_key='quick-deep-resume')\n").run(timeout=30)
+                app.button(key="pop_run").click().run(timeout=30)
+                quick = self._complete_job(app)
+                summary = quick.summary()
+                self.assertEqual(summary["state"],"QUICK COMPLETE // LIMITED COVERAGE")
+                self.assertEqual((summary["tickers_done"],summary["limited"],summary["deferred"],summary["attempted"]),
+                                 (2,2,2,256))
+                self.assertEqual(summary["done"],0)
+                self.assertEqual(sum(call[0] == "quote" for call in client.calls),1)
+                self.assertEqual(next(call[1] for call in client.calls if call[0] == "quote"),"XSP,MRUT")
+                self.assertEqual([call[2] for call in client.calls if call[0] == "chain"],[client.expiry]*2)
+                self.assertTrue(any("QUICK //" in item.value and "Limited coverage" in item.value for item in app.caption))
+                details = next(box for box in app.expander if box.label == "DATA DETAILS / SCAN COVERAGE")
+                audit_text = " ".join(item.value for item in details.get("caption"))
+                self.assertIn("2 date cursors have remaining combinations; 2 dates deferred to Deep",audit_text)
+                self.assertIn("not an exhaustive search",audit_text)
+                saved = {ui._result_key(candidate):candidate.analysis
+                         for offset in range(0,quick.result_count(),100) for candidate in quick.query(offset=offset)}
+                self.assertTrue(saved)
+                before = list(client.calls)
+                app.radio(key="pop_scan_depth_0").set_value("Deep").run(timeout=30)
+                deep = self._complete_job(app)
+                self.assertFalse(quick.valid())
+                self.assertEqual(deep.summary()["depth"],"Deep")
+                self.assertEqual((deep.summary()["done"],deep.summary()["limited"],deep.summary()["deferred"]),(4,0,0))
+                self.assertGreater(deep.summary()["attempted"],summary["attempted"])
+                additional = client.calls[len(before):]
+                self.assertEqual({call[0] for call in additional},{"chain"})
+                self.assertEqual({(call[1],call[2]) for call in additional},
+                    {(symbol,client.expiry+timedelta(days=7)) for symbol in ("XSP","MRUT")})
+                self.assertEqual(len(additional),2)
+                completed = {ui._result_key(candidate):candidate.analysis
+                    for offset in range(0,deep.result_count(),100) for candidate in deep.query(offset=offset)}
+                self.assertTrue(all(completed[key] == analysis for key,analysis in saved.items()))
+                self.assertFalse(any(button.key == "pop_preview_order" for button in app.button))
+        finally:
+            del globals()["_quick_depth_client"]
 
     def test_selected_exact_legs_survive_new_ranked_match_and_falling_off_page(self) -> None:
         base, _ = _render_fixture()
@@ -308,6 +437,28 @@ class PopLabUiTests(unittest.TestCase):
         done = {**summary,"state":"COMPLETE WITH DATA GAPS","tickers_done":550,"prepared":550}
         self.assertEqual(ui._progress_status(done)[0], 1)
         self.assertIn("COMPLETE WITH DATA GAPS",ui._progress_status(done)[1])
+
+    def test_quick_completion_progress_and_no_matches_disclose_limited_coverage(self) -> None:
+        summary = dict(state="QUICK COMPLETE // LIMITED COVERAGE",depth="Quick",requested=550,
+            tickers_done=550,prepared=550,done=0,n=1100,limited=550,deferred=550,
+            evaluated=12000,qualified=0,activity="Quick check finished")
+        fraction,text = ui._progress_status(summary)
+        self.assertEqual(fraction,1)
+        self.assertIn("QUICK COMPLETE // LIMITED COVERAGE",text)
+        self.assertIn("550/550 tickers checked",text)
+        self.assertNotIn("dates complete",text)
+        app = AppTest.from_string("from src.pop_lab_ui import _show_results,_clean_state\n"
+            "from src.pop_lab_scan import ScanResult\n"
+            "coverage=dict(state='QUICK COMPLETE // LIMITED COVERAGE',depth='Quick',requested=2,tickers_done=2,prepared=2,qualified=0,evaluated=128,contracts=18,limited=2,deferred=3)\n"
+            "_show_results(None,_clean_state(None),[ScanResult((),128,18,(),symbol='UNIVERSE')],None,coverage=coverage)\n").run(timeout=20)
+        self.assertFalse(app.exception,[repr(x) for x in app.exception])
+        self.assertTrue(any("NO MATCHES IN QUICK COVERAGE" in item.value and "Deep" in item.value for item in app.info))
+        details = next(box for box in app.expander if box.label == "DATA DETAILS / SCAN COVERAGE")
+        self.assertFalse(details.proto.expanded)
+        audit = " ".join(item.value for item in details.get("caption"))
+        self.assertIn("128 prioritized combinations per ticker",audit)
+        self.assertIn("2 date cursors have remaining combinations; 3 dates deferred to Deep",audit)
+        self.assertIn("not an exhaustive search",audit)
 
     def test_compact_results_keep_numeric_precision_exact_legs_and_source_modes(self) -> None:
         base, _ = _render_fixture()
@@ -597,12 +748,13 @@ class PopLabUiTests(unittest.TestCase):
         self.assertEqual(state["selected_list"], "Cash-Settled Indexes")
         self.assertEqual(state["watchlists"]["Cash-Settled Indexes"][0], "XSP")
         self.assertTrue(state["settings"]["allow_closing"])
+        self.assertEqual(state["settings"]["scan_depth"], "Quick")
         self.assertEqual(ui._tickers("xsp,spy\nQQQ\nXSP; BAD!, RUT"), ["XSP", "SPY", "QQQ", "RUT"])
 
     def test_clean_state_clamps_inputs_and_keeps_custom_watchlists(self) -> None:
         restored = ui._clean_state({
             "settings": {"min_pop": 105, "min_rr": float("nan"), "max_dte": -2,
-                         "max_contracts": 200, "mode": "unknown", "auto_refresh": True},
+                         "max_contracts": 200, "mode": "unknown", "auto_refresh": True, "scan_depth":"invalid"},
             "watchlists": {"My symbols": ["aapl", "msft", "aapl", "bad!", "XSP"]},
             "selected_list": "My symbols", "selected": ["msft", "aapl"],
             "revision": 7,
@@ -611,6 +763,7 @@ class PopLabUiTests(unittest.TestCase):
         self.assertEqual(restored["settings"]["max_contracts"], 100)
         self.assertEqual(restored["settings"]["min_rr"], 2.0)
         self.assertEqual(restored["settings"]["mode"], "Strict Mode")
+        self.assertEqual(restored["settings"]["scan_depth"], "Quick")
         self.assertEqual(restored["watchlists"]["My symbols"], ["AAPL", "MSFT", "XSP"])
         self.assertEqual(restored["selected"], ["MSFT", "AAPL"])
 
@@ -675,7 +828,7 @@ class PopLabUiTests(unittest.TestCase):
     def test_scan_distinguishes_no_scan_from_rejected_closing_quotes(self) -> None:
         def browser_loaded(vault: str):
             key = "_pop_state_" + ui._memory_key(vault)
-            return ui._clean_state(ui.st.session_state.get(key, {"settings": {"allow_closing": False}})), True
+            return ui._clean_state(ui.st.session_state.get(key, {"settings": {"allow_closing": False,"scan_depth":"Deep"}})), True
 
         client = ClosingResearchClient()
         globals()["_closing_client"] = client
@@ -850,7 +1003,7 @@ class PopLabUiTests(unittest.TestCase):
 
     def test_pause_button_stops_all_reads_and_resume_keeps_the_same_job(self) -> None:
         initial = ui._clean_state({"watchlists": {"Cash-Settled Indexes": ["XSP", "MRUT"]},
-                                  "selected": ["XSP", "MRUT"], "settings": {"min_pop":60, "min_rr":0}})
+                                  "selected": ["XSP", "MRUT"], "settings": {"min_pop":60, "min_rr":0,"scan_depth":"Deep"}})
         def restored(vault):
             return ui._clean_state(ui.st.session_state.get("_pop_state_" + ui._memory_key(vault), initial)), True
         globals()["_paused_research_client"] = ClosingResearchClient()
