@@ -2255,6 +2255,38 @@ def test() -> None:
                     row["values"][0] == "LIVEQ" for row in page["rows"]
                 ) else False
             wait.until(live_rows_ready)
+            # Rows can arrive before the final auto-scan rerun and its quote
+            # bridge have settled. Polling also requires the outer iframe to
+            # intersect the page viewport, not just a mounted child table.
+            wait.until(ready_scanner_form)
+            def live_frame_in_view(_):
+                driver.switch_to.default_content()
+                for frame in driver.find_elements(By.CSS_SELECTOR, 'iframe[src*="raj_vo_spread_scroller_v1"]'):
+                    try:
+                        if not frame.is_displayed():
+                            continue
+                        driver.switch_to.frame(frame)
+                        tickers = driver.find_elements(By.CSS_SELECTOR, '.row [data-field="ticker"]')
+                        if not tickers or any(item.text != "LIVEQ" for item in tickers):
+                            continue
+                        driver.switch_to.default_content()
+                        geometry = driver.execute_script("""
+                            const frame=arguments[0];
+                            frame.scrollIntoView({block:'center',inline:'nearest'});
+                            const box=frame.getBoundingClientRect();
+                            return {box:box.toJSON(),viewport:{width:innerWidth,height:innerHeight},
+                              visibleWidth:Math.max(0,Math.min(box.right,innerWidth)-Math.max(box.left,0)),
+                              visibleHeight:Math.max(0,Math.min(box.bottom,innerHeight)-Math.max(box.top,0))};
+                        """, frame)
+                        if geometry["visibleWidth"] > 0 and geometry["visibleHeight"] > 0:
+                            return geometry
+                    except (StaleElementReferenceException, NoSuchElementException):
+                        pass
+                    finally:
+                        driver.switch_to.default_content()
+                return False
+            live_geometry = wait.until(live_frame_in_view)
+            print("LIVEQ settled render and outer iframe viewport readiness PASS", live_geometry, flush=True)
             in_grid(driver, lambda: driver.execute_script(
                 "document.getElementById('scroll').scrollIntoView({block:'center'});"))
             live_initial = grid_snapshot(driver)
@@ -2414,6 +2446,12 @@ def test() -> None:
             print("Recent synthetic broker/quote events:", events(event_path)[-25:], file=sys.stderr)
             if driver is not None:
                 print("Browser errors:", driver.get_log("browser")[-15:], file=sys.stderr)
+                driver.switch_to.default_content()
+                print("Outer quote-grid geometry:", driver.execute_script("""
+                    return [...document.querySelectorAll('iframe[src*="raj_vo_spread_scroller_v1"]')].map(frame=>({
+                      box:frame.getBoundingClientRect().toJSON(),viewport:{width:innerWidth,height:innerHeight},
+                      stale:frame.closest('[data-stale]')?.getAttribute('data-stale')}));
+                """), file=sys.stderr)
                 if grid_is_mounted(driver):
                     print("Quote UI:", in_grid(driver, lambda: driver.execute_script("""
                         const panel=document.getElementById('filter-panel'),scroll=document.getElementById('scroll');
