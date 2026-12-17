@@ -1,0 +1,308 @@
+"""GitHub-hosted, read-only P.O.P worker; never imports terminal UI or orders."""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+from urllib.parse import quote, unquote
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from src.etrade_client import ETradeClient, ETradeError
+from src.pop_lab_background import (BackgroundConfig, BackgroundError, BackgroundStore,
+                                    RawMarketRecorder, _check_version, _now, criteria_signature)
+from src.pop_lab_jobs import _encode, start_job
+from src.pop_lab_universe import resolve_scan_universe
+
+
+class MarketOnlyClient:
+    """Only market reads are exposed, paced sequentially without browser ticks."""
+    is_offline = False
+
+    def __init__(self, raw, *, interval=.4, clock=time.monotonic, sleep=time.sleep,
+                 guard=lambda: None, source_sink=lambda *a, **k: None):
+        self.raw, self.interval, self.clock, self.sleep = raw, max(.35, float(interval)), clock, sleep
+        self.previous = None
+        self.guard = guard
+        self.source_sink = source_sink
+
+    def _call(self, method, *args, record_operation=None, record_arguments=None, **kwargs):
+        self.guard()
+        now = self.clock()
+        if self.previous is not None:
+            self.sleep(max(0, self.interval-(now-self.previous)))
+        self.previous = self.clock()
+        try:
+            response = method(*args, **kwargs)
+        except Exception as exc:
+            self.source_sink(record_operation, record_arguments, None, _now().isoformat(), error_type=type(exc).__name__)
+            response = getattr(exc, "response", None)
+            status = getattr(response, "status_code", None)
+            message = str(exc) if isinstance(exc, ETradeError) else ""
+            if status in {401, 403} or message.startswith(("E*TRADE rejected the token.", "E*TRADE returned HTTP 401:", "E*TRADE returned HTTP 403:")):
+                raise WorkerStop("partial", "E*TRADE authorization rejected; reconnect and submit a new scan. Saved coverage is retained.") from None
+            if status == 429 or message.startswith("E*TRADE returned HTTP 429:"):
+                raise WorkerStop("partial", "Broker rate limit reached; resume the saved checkpoint later.") from None
+            raise
+        self.source_sink(record_operation, record_arguments, response, _now().isoformat())
+        return response
+
+    def get_quote(self, symbol, force_refresh=False):
+        symbols = str(symbol).strip().upper().split(",")
+        if not 1 <= len(symbols) <= 25 or any(not re.fullmatch(r"[A-Z][A-Z0-9.-]{0,11}", name) for name in symbols):
+            raise BackgroundError("Market quote requires 1 to 25 valid symbols.")
+        if callable(getattr(self.raw, "_get", None)):
+            return self._get("/v1/market/quote/" + quote(",".join(symbols), safe=","),
+                             {"detailFlag": "ALL", "requireEarningsDate": "true"})
+        return self._call(self.raw.get_quote, symbol, record_operation="quote",
+                          record_arguments={"args": [symbol], "kwargs": {}})
+
+    def get_option_expirations(self, symbol, force_refresh=False):
+        return self._call(self.raw.get_option_expirations, symbol, record_operation="expirations",
+                          record_arguments={"args": [symbol], "kwargs": {}})
+
+    def get_option_chain(self, symbol, year, month, day, *, no_of_strikes=None, chain_type="CALLPUT", force_refresh=False):
+        return self._call(self.raw.get_option_chain, symbol, year, month, day,
+                          no_of_strikes=no_of_strikes, chain_type=chain_type, record_operation="chain",
+                          record_arguments={"args": [symbol, year, month, day],
+                              "kwargs": {"no_of_strikes": no_of_strikes, "chain_type": chain_type}})
+
+    def _get(self, path, params=None):
+        if not path.startswith("/v1/market/quote/"):
+            raise BackgroundError("Background worker permits quote discovery only.")
+        symbols = unquote(path[len("/v1/market/quote/"):]).split(",")
+        if not 1 <= len(symbols) <= 25 or any(not re.fullmatch(r"[A-Z][A-Z0-9.-]{0,11}", symbol) for symbol in symbols):
+            raise BackgroundError("Invalid market-only discovery path.")
+        return self._call(self.raw._get, path, params, record_operation="quote",
+                          record_arguments={"args": [path, params], "kwargs": {}})
+
+
+class ScanLog:
+    def __init__(self, path, secrets):
+        self.path, self.secrets = Path(path), tuple(str(s) for s in secrets if s)
+
+    def event(self, stage, **values):
+        text = json.dumps({"time": _now().isoformat(), "stage": stage, **values}, default=str)
+        text = self.clean(text)
+        with self.path.open("a", encoding="utf-8") as stream:
+            stream.write(text + "\n")
+
+    def clean(self, text):
+        for secret in self.secrets:
+            text = text.replace(secret, "[REDACTED]")
+        return text
+
+    def text(self):
+        return self.path.read_text(encoding="utf-8") if self.path.exists() else ""
+
+
+class WorkerStop(BaseException):
+    def __init__(self, status, message):
+        self.status = status
+        super().__init__(message)
+
+
+def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=5400,
+            client_factory=ETradeClient, clock=time.monotonic, checkpoint_seconds=60):
+    directory = Path(output_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    manifest = store.get_manifest(job_id)
+    request = store.load_document(store._job_path(job_id, (manifest or {}).get("request", "request")))
+    if (not request or not manifest or request.get("schema") != 1 or request.get("job_id") != job_id
+            or request.get("scope") != manifest.get("scope")
+            or criteria_signature(request["symbols"], request["settings"]) != request.get("signature")
+            or request.get("signature") != manifest.get("signature")):
+        raise BackgroundError("Background request failed signature validation.")
+    _check_version(request)
+    _check_version(manifest)
+    secrets = [*request["credentials"].values(), store.config.github_token, store.config.runner_key]
+    log = ScanLog(directory / "scan.log.txt", secrets)
+    previous_log = store.log_text(manifest)
+    if previous_log:
+        log.path.write_text(log.clean(previous_log), encoding="utf-8")
+    if manifest.get("status") != "queued" or manifest.get("cancel_requested"):
+        log.event("SKIPPED", reason="Job is not queued")
+        return manifest
+    owner = os.environ.get("GITHUB_RUN_ID") or "local-" + str(os.getpid())
+    if owner.isdigit():
+        # An older queued workflow receives the same opaque job ID. It must
+        # never claim a later resumed generation while waiting in the queue.
+        for _ in range(20):
+            if not manifest.get("dispatch_pending"):
+                break
+            time.sleep(.25)
+            manifest = store.get_manifest(job_id)
+        expected_run = re.search(r"/actions/runs/(\d+)$", manifest.get("run_url", ""))
+        if (manifest.get("dispatch_pending") or owner in manifest.get("previous_run_ids", [])
+                or expected_run and expected_run[1] != owner):
+            log.event("SKIPPED", reason="Actions run does not own this dispatch generation")
+            return manifest
+        if not expected_run and manifest["generation"] > 1:
+            response = store._api("GET", "/actions/runs/" + owner)
+            run = store._json(response) if response.status_code == 200 else {}
+            created = datetime.fromisoformat(str(run.get("created_at", "1970-01-01T00:00:00Z")).replace("Z", "+00:00"))
+            dispatched = datetime.fromisoformat(manifest["dispatched_at"])
+            if created <= dispatched:
+                log.event("SKIPPED", reason="Legacy dispatch receipt is ambiguous for this generation")
+                return manifest
+    def claim(current):
+        store._same_job(current, manifest)
+        if current["status"] != "queued" or current.get("cancel_requested"):
+            raise BackgroundError("Background job was already claimed or cancelled.")
+        return {**current, "status": "discovering", "lease": owner,
+                "run_url": ("https://github.com/" + store.config.repository + "/actions/runs/" + owner)
+                            if owner.isdigit() else ""}
+    manifest = store._mutate_manifest(job_id, claim)
+    recorder = RawMarketRecorder(store, manifest, secrets)
+    job = None
+    started = saved = clock()
+    control_checked = started-10
+    def owned(current, **updates):
+        store._same_job(current, manifest)
+        if current.get("lease") != owner:
+            raise BackgroundError("Background worker lease was replaced.")
+        return {**current, **updates}
+    def guard():
+        nonlocal control_checked
+        if clock()-started >= budget_seconds:
+            raise WorkerStop("partial", "Worker time budget reached; resume the verified checkpoint to continue.")
+        if datetime.fromisoformat(request["expires_at"]) <= _now():
+            raise WorkerStop("partial", "E*TRADE authorization expired; saved coverage is retained.")
+        if clock()-control_checked >= 5:
+            current = store.get_manifest(job_id, revalidate=True)
+            owned(current)
+            control_checked = clock()
+            if current.get("cancel_requested"):
+                raise WorkerStop("cancelled", "Cancellation requested; saved coverage is retained.")
+    final_status, error = "failed", ""
+    try:
+        if datetime.fromisoformat(request["expires_at"]) <= _now():
+            raise BackgroundError("E*TRADE authorization expired; reconnect and submit a new scan.")
+        credentials = request["credentials"]
+        raw = client_factory(credentials["consumer_key"], credentials["consumer_secret"],
+                             credentials["oauth_token"], credentials["oauth_token_secret"], request["environment"])
+        client = MarketOnlyClient(raw, interval=float(os.environ.get("POP_LAB_MIN_REQUEST_INTERVAL_SECONDS", ".4")),
+                                  guard=guard, source_sink=recorder.record)
+        job = store.restore_job(manifest)
+        settings = dict(request["settings"])
+        universe_mode = settings.pop("universe_mode", "Selected watchlist")
+        log.event("START", job_id=job_id, generation=manifest["generation"], depth=settings.get("scan_depth", "Deep"),
+                  requested=len(request["symbols"]), signature=request["signature"])
+        if job is None:
+            discovery = resolve_scan_universe(client, request["symbols"], universe_mode,
+                                              allow_closing=bool(settings.get("allow_closing", True)))
+            guard()
+            if not discovery["symbols"]:
+                raise BackgroundError("No verified symbols matched the requested universe; review discovery coverage.")
+            manifest = store._mutate_manifest(job_id, lambda m: owned(m, discovery=discovery,
+                                                resolved_symbols=discovery["symbols"], status="running"))
+            job = start_job(discovery["symbols"], settings)
+        else:
+            job.set_paused(False)
+            if manifest.get("promotion"):
+                job = start_job(manifest.get("resolved_symbols", request["symbols"]), settings, previous=job)
+        while True:
+            guard()
+            summary = job.advance(client, max_reads=3, max_models=256 if settings.get("scan_depth") == "Quick" else 2000, seconds=1.2)
+            log.event("SCAN", **{key: summary.get(key) for key in
+                      ("state", "requested", "prepared", "quick_checked", "done", "n", "limited", "deferred",
+                       "attempted", "evaluated", "qualified", "failed", "tickers_failed", "activity")})
+            if summary["state"] not in {"RUNNING", "PAUSED"}:
+                final_status = "complete"
+                break
+            if clock()-saved >= checkpoint_seconds:
+                try:
+                    manifest = recorder.flush(manifest)
+                except BackgroundError:
+                    raise WorkerStop("partial", "Raw source cache publication failed; prior verified source data is retained.") from None
+                manifest = store.checkpoint(manifest, job, log.text(), status="running", lease=owner)
+                saved = clock()
+    except WorkerStop as exc:
+        final_status, error = exc.status, str(exc)
+        log.event("STOP", reason=error)
+    except BackgroundError as exc:
+        error = str(exc)
+        log.event("FAILED", reason=error)
+    except Exception as exc:
+        error = "Worker failed (" + type(exc).__name__ + "); the last verified checkpoint remains available."
+        log.event("FAILED", reason=error)
+    finally:
+        log.event("FINISH", status=final_status, error=error)
+        cache_updates = {}
+        try:
+            manifest = recorder.flush(manifest)
+        except BackgroundError:
+            pending = recorder.pending_count
+            final_status = "partial" if final_status == "complete" else final_status
+            error = (error+" " if error else "")+"Some raw source receipts could not be cached; prior verified source data is retained."
+            cache_updates = {"raw_cache_uncached_reads": manifest.get("raw_cache_uncached_reads", 0)+pending,
+                             "raw_cache_count": manifest.get("raw_cache_count", 0)+pending,
+                             "raw_cache_gaps": manifest.get("raw_cache_gaps", 0)+pending, "raw_cache_pending": 0}
+            log.event("RAW CACHE GAP", uncached_reads=pending)
+        if job is not None:
+            try:
+                manifest = store.checkpoint(manifest, job, log.text(), status=final_status, error=error, lease="", **cache_updates)
+            except BackgroundError:
+                log.event("CHECKPOINT FAILED", reason="Last verified remote checkpoint preserved; local artifact retains completed work.")
+                manifest = {**manifest, "status": "partial", "publication_failed": True,
+                            "error": "Final checkpoint publication failed; inspect artifacts and resume the last verified checkpoint if available."}
+                try:
+                    store._mutate_manifest(job_id, lambda m: owned(m, status="partial", error=manifest["error"], lease=""))
+                except BackgroundError:
+                    pass
+            with (directory / "results.jsonl").open("w", encoding="utf-8") as stream:
+                offset = 0
+                while True:
+                    rows = job.query(offset=offset)
+                    if not rows:
+                        break
+                    for candidate in rows:
+                        stream.write(log.clean(json.dumps(_encode(candidate), allow_nan=False)) + "\n")
+                    offset += len(rows)
+        else:
+            import uuid
+            name = "log-" + uuid.uuid4().hex
+            try:
+                store.save_document(store._job_path(job_id, name), {"text": log.text()})
+                manifest = store._mutate_manifest(job_id, lambda m: owned(m, status=final_status, error=error,
+                                                        lease="", log=name, **cache_updates))
+            except BackgroundError:
+                log.event("PUBLICATION FAILED", reason="Last verified remote state preserved.")
+                manifest = {**manifest, "status": "partial", "publication_failed": True,
+                            "error": "Final publication failed; inspect artifacts and reload the last verified remote state."}
+        (directory / "summary.json").write_text(log.clean(json.dumps({k: manifest.get(k) for k in
+            ("job_id", "generation", "status", "signature", "summary", "discovery", "error", "raw_cache_count",
+             "raw_cache_bytes", "raw_cache_gaps", "raw_cache_uncached_reads")}, default=str, indent=2)), encoding="utf-8")
+        recorder.close()
+    return manifest
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--job-id", required=True)
+    args = parser.parse_args()
+    try:
+        config = BackgroundConfig.from_runtime({})
+        if config is None:
+            raise BackgroundError("Configure the dedicated P.O.P Actions secrets first.")
+        manifest = run_job(BackgroundStore(config), args.job_id)
+        print("P.O.P background scan: " + manifest["status"] + ". See sanitized scan.log.txt artifact.")
+        return 1 if manifest["status"] == "failed" or manifest.get("publication_failed") else 0
+    except Exception as exc:
+        directory = Path("pop-output")
+        directory.mkdir(parents=True, exist_ok=True)
+        ScanLog(directory / "scan.log.txt", ()).event("STARTUP OR PUBLICATION FAILURE", error_type=type(exc).__name__)
+        if not (directory / "summary.json").exists():
+            (directory / "summary.json").write_text(json.dumps({"status": "failed", "error_type": type(exc).__name__,
+                "error": "Configuration or validation failed; no credential details are logged."}), encoding="utf-8")
+        print("P.O.P background worker could not start (" + type(exc).__name__ + "). Review dedicated configuration.", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

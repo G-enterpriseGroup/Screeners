@@ -1,0 +1,191 @@
+"""Background UI restores checkpoints without owning or advancing a browser job."""
+
+import copy
+import hashlib
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from streamlit.testing.v1 import AppTest
+
+from src import pop_lab_background_ui as ui
+from src.pop_lab_jobs import ScanJob, start_job
+from tests.test_pop_lab_jobs import BatchClosingClient, NOW, SETTINGS
+
+
+class FakeStore:
+    def __init__(self, job, status="complete"):
+        self.job = job
+        self.manifest = dict(job_id="a"*32, scope="owner", generation=1, status=status,
+            checkpoint="cp1" if status == "complete" else None, summary=job.summary(),
+            settings=job.settings(), created_at="2026-12-16T12:00:00Z", error="", discovery=None)
+        self.restores, self.latest_reads, self.resumes = 0, 0, []
+        self.publish_on_poll = False
+        self.history = [copy.deepcopy(self.manifest)]
+        self.history_reads, self.count_reads, self.manifest_reads = [], 0, []
+
+    def latest(self, owner):
+        self.latest_reads += 1
+        return copy.deepcopy(self.manifest)
+
+    def poll(self, manifest):
+        if manifest["job_id"] != self.manifest["job_id"]:
+            return copy.deepcopy(next(item for item in self.history if item["job_id"] == manifest["job_id"]))
+        if self.publish_on_poll:
+            self.manifest = {**self.manifest, "status":"running", "checkpoint":"cp1"}
+        return copy.deepcopy(self.manifest)
+
+    def restore_job(self, manifest):
+        self.restores += 1
+        return self.job
+
+    def list_history(self, owner, limit=30, offset=0):
+        self.history_reads.append((limit, offset))
+        return copy.deepcopy(self.history[offset:offset+limit])
+
+    def history_count(self, owner):
+        self.count_reads += 1
+        return len(self.history)
+
+    def get_manifest(self, job_id, owner):
+        self.manifest_reads.append(job_id)
+        return copy.deepcopy(next(item for item in self.history if item["job_id"] == job_id))
+
+    def cancel(self, manifest):
+        self.manifest = {**self.manifest, "status":"cancelled", "cancel_requested":True}
+        return copy.deepcopy(self.manifest)
+
+    def resume(self, manifest, *, depth=None):
+        self.resumes.append(depth)
+        self.manifest = {**self.manifest, "status":"queued", "generation":2, "cancel_requested":False}
+        return copy.deepcopy(self.manifest)
+
+    def log_text(self, manifest):
+        return "XSP // modeled 128 combinations // closing quotes NOT LIVE\n"
+
+
+class PopBackgroundUiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.settings = {**SETTINGS,"scan_depth":"Quick"}
+        cls.job = start_job(["XSP"],cls.settings)
+        client = BatchClosingClient()
+        for _ in range(20):
+            result = cls.job.advance(client,max_reads=3,max_models=256,now=NOW)
+            if result["state"].startswith("QUICK COMPLETE"):
+                break
+        cls.browser = start_job(["MRUT"],cls.settings)
+
+    def setUp(self):
+        globals()["_background_ui_jobs"] = (self.job,self.browser,self.settings)
+
+    def tearDown(self):
+        del globals()["_background_ui_jobs"]
+
+    def _app(self, *, history=False):
+        return AppTest.from_string("import streamlit as st\n"
+            "from src.pop_lab_ui import _clean_state\n"
+            "from src.pop_lab_background_ui import render_background_scan\n"
+            "from tests.test_pop_lab_background_ui import _background_ui_jobs\n"
+            "job,browser,settings=_background_ui_jobs\n"
+            "st.session_state.setdefault('_pop_job',browser)\n"
+            f"render_background_scan(None,_clean_state({{'settings':settings}}),['XSP'],vault_key='owner',history_only={history!r})\n").run(timeout=30)
+
+    def _patches(self, store):
+        return (patch.object(ui.BackgroundConfig,"from_runtime",return_value=SimpleNamespace()),
+                patch.object(ui,"BackgroundStore",return_value=store),
+                patch.object(ui,"_credentials",return_value=None),
+                patch.object(ScanJob,"advance",side_effect=AssertionError("UI must never advance a background checkpoint")))
+
+    def test_new_browser_session_restores_durable_run_without_rescanning(self):
+        store = FakeStore(self.job)
+        a,b,c,d = self._patches(store)
+        with a,b,c,d:
+            first = self._app()
+            self.assertFalse(first.exception,[repr(item) for item in first.exception])
+            self.assertEqual(first.session_state["_pop_job"].generation,self.browser.generation)
+            self.assertEqual(first.session_state["_pop_display_job"].generation,self.job.generation)
+            self.assertTrue(any("SAVED CHECKPOINT" in item.value for item in first.caption))
+            self.assertFalse(any(button.key == "pop_preview_order" for button in first.button))
+            second = self._app()
+            self.assertFalse(second.exception)
+            self.assertEqual(store.latest_reads,2)
+            self.assertEqual(store.restores,2)
+            self.assertEqual(second.session_state["_pop_job"].generation,self.browser.generation)
+
+    def test_first_checkpoint_rerun_converges_and_cancel_controls_change_immediately(self):
+        store = FakeStore(self.job,"queued")
+        store.publish_on_poll = True
+        a,b,c,d = self._patches(store)
+        with a,b,c,d:
+            app = self._app()
+            self.assertFalse(app.exception,[repr(item) for item in app.exception])
+            self.assertEqual(store.restores,1)
+            store.publish_on_poll = False
+            app.button(key="pop_background_cancel").click().run(timeout=30)
+            self.assertFalse(app.exception)
+            self.assertTrue(any(button.key == "pop_background_resume" for button in app.button))
+            self.assertFalse(any(button.key == "pop_background_cancel" for button in app.button))
+            app.button(key="pop_background_resume").click().run(timeout=30)
+            self.assertTrue(any(button.key == "pop_background_cancel" for button in app.button))
+
+    def test_history_and_raw_txt_do_not_replace_the_browser_job(self):
+        store = FakeStore(self.job)
+        a,b,c,d = self._patches(store)
+        with a,b,c,d:
+            app = self._app(history=True)
+            self.assertFalse(app.exception)
+            app.button(key="pop_background_open").click().run(timeout=30)
+            app.button(key="pop_background_log").click().run(timeout=30)
+            self.assertFalse(app.exception)
+            self.assertEqual(app.session_state["_pop_job"].generation,self.browser.generation)
+            self.assertTrue(any("closing quotes NOT LIVE" in field.value for field in app.text_area))
+
+    def test_deep_promotion_requires_the_explicit_continue_button(self):
+        store = FakeStore(self.job)
+        a,b,c,d = self._patches(store)
+        with a,b,c,d:
+            app = self._app()
+            self.assertFalse(store.resumes)
+            app.button(key="pop_background_deepen").click().run(timeout=30)
+            self.assertEqual(store.resumes,["Deep"])
+            self.assertFalse(app.exception)
+
+    def test_saved_run_pages_load_only_30_and_keep_oldest_run_available(self):
+        store = FakeStore(self.job)
+        store.history += [{**copy.deepcopy(store.manifest), "job_id": format(n, "032x"),
+                           "created_at": f"2026-12-16T00:{n-1:02d}:00Z"} for n in range(1, 61)]
+        oldest = store.history[-1]["job_id"]
+        namespace = "_pop_background_"+hashlib.sha256(b"owner").hexdigest()[:24]
+        a,b,c,d = self._patches(store)
+        with a,b,c,d:
+            app = self._app(history=True)
+            self.assertFalse(app.exception)
+            self.assertEqual(store.history_reads, [(30, 0)])
+            self.assertTrue(app.button(key="pop_background_history_newer").disabled)
+            app.button(key="pop_background_history_older").click().run(timeout=30)
+            self.assertFalse(app.exception)
+            self.assertEqual(store.history_reads[-1], (30, 30))
+            app.button(key="pop_background_history_older").click().run(timeout=30)
+            self.assertFalse(app.exception)
+            self.assertEqual(store.history_reads[-1], (30, 60))
+            self.assertEqual(app.selectbox(key="pop_saved_run").value, oldest)
+            self.assertTrue(app.button(key="pop_background_history_older").disabled)
+            self.assertFalse(app.button(key="pop_background_history_newer").disabled)
+            self.assertTrue(any("RUNS 61–61 OF 61" in item.value for item in app.caption))
+            app.button(key="pop_background_open").click().run(timeout=30)
+            self.assertEqual(store.manifest_reads[-1], oldest)
+            self.assertEqual(app.session_state[namespace]["manifest"]["job_id"], oldest)
+            self.assertEqual(app.session_state["_pop_job"].generation, self.browser.generation)
+            reads = list(store.history_reads)
+            app.run(timeout=30)
+            self.assertEqual(store.history_reads, reads)
+            app.button(key="pop_background_history_newer").click().run(timeout=30)
+            self.assertFalse(app.exception)
+            self.assertEqual(store.history_reads[-1], (30, 30))
+            self.assertEqual(app.session_state[namespace]["manifest"]["job_id"], oldest)
+            self.assertEqual(len(store.history), 61)
+
+
+if __name__ == "__main__":
+    unittest.main()

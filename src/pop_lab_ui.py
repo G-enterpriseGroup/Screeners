@@ -29,7 +29,7 @@ from src.option_book import build_preview_payload, preview_details
 from src.pop_lab_data import load_symbol, normalize_spot, verify_contract
 from src.pop_lab_scan import ScanResult, qualification, rescore, scan_symbol
 from src.pop_lab_jobs import ScanJob, job_signature, start_job
-from src.pop_lab_universe import universe_metadata, universe_watchlists
+from src.pop_lab_universe import SCAN_UNIVERSE_MODES, resolve_scan_universe, universe_metadata, universe_watchlists
 from src.theme import install_native_switch_theme
 
 
@@ -43,7 +43,7 @@ DEFAULT_WATCHLISTS = {
     **universe_watchlists(),
 }
 DEFAULT_SETTINGS = {
-    "min_pop": 85, "min_rr": 2.0, "max_risk": 500.0, "max_contracts": 1,
+    "min_pop": 80, "min_rr": 2.0, "max_risk": 500.0, "max_contracts": 1,
     "min_dte": 1, "max_dte": 45, "min_oi": 100, "min_volume": 20,
     "max_spread": 0.25, "max_abs_delta": 0.5, "min_em_protection": 0.0,
     "credit_target": 50, "debit_target": 10, "assignment_free": True,
@@ -53,6 +53,7 @@ DEFAULT_SETTINGS = {
     "slippage_per_contract": 0.0,
     "allow_closing": True,
     "scan_depth": "Quick",
+    "universe_mode": "Selected watchlist",
 }
 STRATEGIES = (
     "Automatic", "Iron condor", "Iron butterfly", "Long straddle", "Long strangle",
@@ -118,6 +119,8 @@ def _clean_state(raw: Any) -> dict[str, Any]:
         settings["pricing"] = "Natural"
     if settings["scan_depth"] not in ("Quick", "Deep"):
         settings["scan_depth"] = "Quick"
+    if settings["universe_mode"] not in SCAN_UNIVERSE_MODES:
+        settings["universe_mode"] = "Selected watchlist"
     saved = raw.get("watchlists") if isinstance(raw.get("watchlists"), dict) else {}
     watchlists = {name: _tickers(saved.get(name, tickers)) for name, tickers in DEFAULT_WATCHLISTS.items()}
     old_etfs = ["SPY", "QQQ", "IWM", "DIA", "GLD", "TLT", "XLF"]
@@ -133,9 +136,13 @@ def _clean_state(raw: Any) -> dict[str, Any]:
     selected = _tickers(raw.get("selected", watchlists[selected_list]))
     if expand_etfs and selected_list == "Liquid ETFs" and selected == old_etfs:
         selected = list(watchlists[selected_list])
+    workspace = raw.get("workspace", "Scanner")
+    execution = raw.get("execution", "Auto")
     return {"revision": max(0, int(raw.get("revision") or 0)),
             "saved_at": float(raw.get("saved_at") or 0), "settings": settings,
-            "watchlists": watchlists, "selected_list": selected_list, "selected": selected}
+            "watchlists": watchlists, "selected_list": selected_list, "selected": selected,
+            "workspace": workspace if workspace in ("Scanner", "Earnings research", "Saved runs / logs") else "Scanner",
+            "execution": execution if execution in ("Auto", "GitHub Actions", "Browser session") else "Auto"}
 
 
 def _memory_key(vault_key: str) -> str:
@@ -163,7 +170,7 @@ def _load(vault_key: str) -> tuple[dict[str, Any], bool]:
 
 def _save(vault_key: str, state: dict[str, Any], candidate: dict[str, Any]) -> dict[str, Any]:
     saved = _clean_state(candidate)
-    if any(state[key] != saved[key] for key in ("settings", "watchlists", "selected_list", "selected")):
+    if any(state[key] != saved[key] for key in ("settings", "watchlists", "selected_list", "selected", "workspace", "execution")):
         saved["revision"] = state["revision"] + 1
         saved["saved_at"] = time.time()
     st.session_state["_pop_state_" + _memory_key(vault_key)] = saved
@@ -241,8 +248,8 @@ def _settings_controls(saved: dict[str, Any]) -> dict[str, Any]:
         def request_reset() -> None:
             st.session_state["_pop_reset_pending"] = True
             st.session_state["_pop_controls_generation"] = generation + 1
-            st.session_state["pop_lab_threshold"] = 85
-            st.session_state["pop_lab_slider"] = 85
+            st.session_state["pop_lab_threshold"] = DEFAULT_SETTINGS["min_pop"]
+            st.session_state["pop_lab_slider"] = DEFAULT_SETTINGS["min_pop"]
         st.button("RESET TO DEFAULTS", key="pop_reset", on_click=request_reset)
         if settings["mode"] == "High Probability Mode" and settings["relax_rr"]:
             st.warning("Reward:risk relaxation is ON. Its failure is shown on each trade.")
@@ -431,7 +438,7 @@ def _rows(candidates: list[Any]) -> pd.DataFrame:
                     "Entry Price": round(analysis.entry_debit, 3),
                     "Max Profit": round(analysis.max_profit, 2) if analysis.max_profit is not None else None,
                     "Expiration Max Loss": round(analysis.max_loss, 2),
-                    "Reward/Risk": ("UNBOUNDED" if math.isinf(getattr(candidate, "effective_reward_risk", 0))
+                    "Reward/Risk": (math.inf if math.isinf(getattr(candidate, "effective_reward_risk", 0))
                                      else round(analysis.reward_risk, 3) if analysis.reward_risk is not None else None),
                     "Expected Value": round(analysis.expected_value, 2),
                     "Lower BE": round(bes[0], 3) if bes else None,
@@ -441,7 +448,8 @@ def _rows(candidates: list[Any]) -> pd.DataFrame:
     return pd.DataFrame(out)
 
 
-def _compact_rows(candidates: list[Any]) -> pd.DataFrame:
+def _compact_rows(candidates: list[Any], *, earnings: dict[str, Any] | None = None,
+                  recorded: bool = False) -> pd.DataFrame:
     rows = []
     for candidate in candidates:
         grouped = []
@@ -456,9 +464,17 @@ def _compact_rows(candidates: list[Any]) -> pd.DataFrame:
                      "POP": round(candidate.analysis.pop * 100, 2),
                      "Exp. Risk $": round(candidate.analysis.max_loss, 2),
                      "Reward/Risk": candidate.effective_reward_risk,
-                     "Data": "NOT LIVE" if _closing_quotes(candidate) else "RESEARCH" if _research_only(candidate) else "LIVE/DELAYED"})
-    return pd.DataFrame(rows, columns=("Ticker", "Strategy", "Expiration", "Strikes", "POP",
-                                      "Exp. Risk $", "Reward/Risk", "Data"))
+                     "Data": "NOT LIVE" if _closing_quotes(candidate) else "RECORDED" if recorded else "RESEARCH" if _research_only(candidate) else "LIVE/DELAYED"})
+    frame = pd.DataFrame(rows, columns=("Ticker", "Strategy", "Expiration", "Strikes", "POP",
+                                       "Exp. Risk $", "Reward/Risk", "Data"))
+    if earnings is not None:
+        frame.insert(7, "Earnings", [str(earnings.get(candidate.symbol) or "Unknown") for candidate in candidates])
+    return frame
+
+
+def _qualified_table(frame: pd.DataFrame):
+    """Only call after exact qualification; source/research labels stay visible."""
+    return frame.style.set_properties(**{"background-color": "#a3ff12", "color": "#000000"})
 
 
 def _compact_columns() -> dict[str, Any]:
@@ -469,7 +485,8 @@ def _compact_columns() -> dict[str, Any]:
             "POP": st.column_config.NumberColumn(format="%.2f%%", width=75, help="Modeled expiration probability, not a historical win rate."),
             "Exp. Risk $": st.column_config.NumberColumn(format="$%.2f", width=95, help="Fee-included maximum expiration loss per position. American short assignment/interim exposure is not capped by this model."),
             "Reward/Risk": st.column_config.NumberColumn(format="%.2f", width=85, help="Maximum modeled expiration reward divided by expiration risk. Infinity means unbounded modeled upside."),
-            "Data": st.column_config.TextColumn(width=90, help="NOT LIVE = closing snapshot. RESEARCH = American-short expiration-only model; broker preview disabled.")}
+            "Earnings": st.column_config.TextColumn(width=100, help="Provider's next earnings date. Unknown means unavailable; announcement timing and confirmation are not supplied by E*TRADE."),
+            "Data": st.column_config.TextColumn(width=90, help="NOT LIVE = closing snapshot. RECORDED = saved checkpoint, not a streaming quote. RESEARCH = American-short expiration-only model; broker preview disabled.")}
 
 
 def _leg_line(leg: Any) -> str:
@@ -874,7 +891,7 @@ def _result_key(candidate: Any) -> str:
 
 
 def _skip_scan_step() -> None:
-    job = st.session_state.get("_pop_job")
+    job = st.session_state.get("_pop_display_job") or st.session_state.get("_pop_job")
     if isinstance(job, ScanJob) and job.valid():
         st.session_state["_pop_skip_advance"] = job.generation
 
@@ -901,7 +918,8 @@ def _select_compact_row(grid_key: str, candidates: list[Any], event: Any = None)
 
 
 def _show_results(client: Any, state: dict[str, Any], batches: list[Any], last_update: Any,
-                  vault_key: str = "", *, coverage: dict[str, Any] | None = None) -> None:
+                  vault_key: str = "", *, coverage: dict[str, Any] | None = None,
+                  recorded: bool = False) -> None:
     settings = state["settings"]
     warnings = tuple(st.session_state.get("_pop_load_warnings") or ())
     scanned = bool(st.session_state.get("_pop_last_run") or batches)
@@ -913,6 +931,8 @@ def _show_results(client: Any, state: dict[str, Any], batches: list[Any], last_u
     checked = [(c, failures(c)) for c in all_candidates]
     winners = [c for c, reasons in checked if not reasons]
     rejected = [(c, reasons) for c, reasons in checked if reasons]
+    if recorded:
+        st.caption("SAVED CHECKPOINT // Recorded quotes and model time; not live. Rows match the saved scan criteria. Broker preview is disabled.")
     st.session_state["_pop_current_max_risk"] = float(settings["max_risk"])
     research = [loaded for loaded in (st.session_state.get("_pop_loaded") or {}).values()
                 if getattr(loaded, "research_only", False)]
@@ -993,13 +1013,16 @@ def _show_results(client: Any, state: dict[str, Any], batches: list[Any], last_u
                 # Capture the displayed identities before a rerun queries newer rankings.
                 _select_compact_row(grid_key, winners)
                 _skip_scan_step()
-            event = st.dataframe(_compact_rows(winners), width="stretch", hide_index=True,
+            earnings = {symbol: getattr(observation.spot_quote, "earnings_date", None)
+                        for symbol, observation in (st.session_state.get("_pop_loaded") or {}).items()
+                        if getattr(observation, "spot_quote", None)}
+            event = st.dataframe(_qualified_table(_compact_rows(winners, earnings=earnings, recorded=recorded)), width="stretch", hide_index=True,
                 column_config=_compact_columns(), key=grid_key, on_select=select_visible_row, selection_mode="single-row")
             _select_compact_row(grid_key, winners, event)
-            st.caption("Click a row for exact legs, prices and payoff. B = buy; S = sell. NOT LIVE = closing snapshot.")
+            st.caption("Lime rows meet every selected filter and appear first. Click a row for exact legs and payoff. B = buy; S = sell. NOT LIVE = closing snapshot.")
         else:
             st.subheader("QUALIFYING MATCHES // CLOSING DATA NOT LIVE" if any(_closing_quotes(c) for c in winners) else "QUALIFYING MATCHES")
-            st.dataframe(_rows(winners), width="stretch", hide_index=True,
+            st.dataframe(_qualified_table(_rows(winners)), width="stretch", hide_index=True,
                          column_config={"Actions": st.column_config.LinkColumn("Actions", display_text="OPEN IN OPTIONSTRAT")})
     if rejected:
         with st.expander(f"NEAR MATCHES / REJECTED ({len(rejected)}{' SAMPLE' if coverage else ''})", expanded=False):
@@ -1083,7 +1106,9 @@ def _show_results(client: Any, state: dict[str, Any], batches: list[Any], last_u
         st.link_button("OPEN IN OPTIONSTRAT", link)
     else:
         st.caption("Exact OptionStrat prefill is unverified for this strategy/series; link withheld.")
-    if _research_only(chosen):
+    if recorded:
+        st.caption("SAVED RESEARCH // Start a fresh interactive scan to revalidate current quotes before broker preview.")
+    elif _research_only(chosen):
         st.caption("RESEARCH ONLY // Broker preview is disabled for closing snapshots and American-short expiration models.")
     elif _reasons(chosen, settings):
         st.warning("Preview is limited to trades meeting the selected filters.")
@@ -1124,6 +1149,45 @@ def _progress_status(summary: dict[str, Any]) -> tuple[float, str]:
     return fraction, text
 
 
+def _render_job_results(client: Any, state: dict[str, Any], current: ScanJob,
+                        summary: dict[str, Any], vault_key: str, *, recorded: bool = False) -> None:
+    """Present either an in-app job or an immutable background checkpoint."""
+    if st.session_state.get("_pop_display_generation") != current.generation:
+        for key in ("pop_selected_result", "_pop_selected_candidate", "pop_result_page",
+                    "_pop_result_snapshot", "_pop_last_row_choice"):
+            st.session_state.pop(key, None)
+        st.session_state["_pop_display_generation"] = current.generation
+    st.session_state["_pop_display_job"] = current
+    options = current.result_options()
+    views = st.columns((1, 1, 1))
+    view = views[0].radio("RESULT VIEW", ("Shortlist", "All matches"), horizontal=True,
+                          key="pop_result_view", on_change=_change_result_view)
+    ticker_options = ["All tickers", *options["symbols"]]
+    strategy_options = ["All strategies", *options["strategies"]]
+    for key, choices in (("pop_result_symbol", ticker_options), ("pop_result_strategy", strategy_options)):
+        if st.session_state.get(key, choices[0]) not in choices:
+            st.session_state[key] = choices[0]
+    symbol = views[1].selectbox("RESULT TICKER", ticker_options, key="pop_result_symbol", on_change=_change_result_view)
+    strategy = views[2].selectbox("RESULT STRATEGY", strategy_options, key="pop_result_strategy", on_change=_change_result_view)
+    grouped = view == "Shortlist"
+    symbol = "" if symbol == "All tickers" else symbol
+    strategy = "" if strategy == "All strategies" else strategy
+    st.caption("Shortlist: top-ranked match per ticker, strategy and expiration. All matches keeps every qualifying combination.")
+    pages = max(1, math.ceil(current.result_count(grouped=grouped, symbol=symbol, strategy=strategy) / 100))
+    if int(st.session_state.get("pop_result_page", 1)) > pages:
+        st.session_state["pop_result_page"] = pages
+    page = st.number_input("MATCH PAGE (100 per page)", 1, pages, key="pop_result_page", on_change=_skip_scan_step) if pages > 1 else 1
+    snapshot = _capture_results(current, summary, int(page), grouped=grouped, symbol=symbol, strategy=strategy)
+    st.session_state["_pop_result_snapshot"] = snapshot
+    st.session_state["_pop_loaded"] = snapshot["loaded"]
+    st.session_state["_pop_job_audit"] = snapshot["audit"]
+    st.session_state["_pop_load_warnings"] = []
+    st.caption("Results updated " + snapshot["saved_at"].strftime("%H:%M:%S %Z"))
+    batch = ScanResult(tuple(snapshot["candidates"]), summary["evaluated"], summary["contracts"], (),
+                       truncated=summary["state"] in ("RUNNING", "PAUSED"), symbol="UNIVERSE")
+    _show_results(client, state, [batch], summary.get("last_data"), vault_key, coverage=snapshot["summary"], recorded=recorded)
+
+
 def render_pop_lab(client: Any, *, vault_key: str = "") -> None:
     """Render the independent, preview-only P.O.P Lab top-level tab."""
     _style()
@@ -1132,6 +1196,45 @@ def render_pop_lab(client: Any, *, vault_key: str = "") -> None:
         if not ready:
             st.caption("Restoring P.O.P Lab preferences…")
             return
+        workspace = st.radio("WORKSPACE", ("Scanner", "Earnings research", "Saved runs / logs"), horizontal=True,
+            index=("Scanner", "Earnings research", "Saved runs / logs").index(state["workspace"]), key="pop_workspace")
+        if workspace != "Scanner":
+            state = _save(vault_key, state, {**state, "workspace": workspace})
+            if workspace == "Earnings research":
+                from src.pop_lab_earnings_ui import render_earnings_research
+                snapshot = st.session_state.get("_pop_result_snapshot") or {}
+                loaded = st.session_state.get("_pop_loaded") or {}
+                render_earnings_research(candidates=snapshot.get("candidates", []), earnings_dates={
+                    symbol: getattr(observation.spot_quote, "earnings_date", None) for symbol, observation in loaded.items()
+                    if getattr(observation, "spot_quote", None)}, vault_key=vault_key)
+            else:
+                from src.pop_lab_background_ui import render_background_scan
+                render_background_scan(client, state, state["selected"], vault_key=vault_key, history_only=True)
+            return
+        from src.pop_lab_background import BackgroundConfig, BackgroundError
+        try:
+            configured = BackgroundConfig.from_runtime() is not None
+            background_error = ""
+        except BackgroundError as exc:
+            configured, background_error = False, str(exc)
+        initial_execution = state["execution"] if state["execution"] != "Auto" else ("GitHub Actions" if configured else "Browser session")
+        execution = st.radio("RUN LOCATION", ("GitHub Actions", "Browser session"), horizontal=True,
+            index=0 if initial_execution == "GitHub Actions" else 1, key="pop_execution")
+        if execution == "Browser session":
+            st.caption("BROWSER SESSION // Work advances while this tab is connected. Choose GitHub Actions for scans that survive sleep or closing the browser.")
+            if background_error:
+                st.caption(background_error)
+        previous_execution = st.session_state.get("_pop_active_execution")
+        if previous_execution != execution:
+            if previous_execution == "Browser session":
+                st.session_state["_pop_browser_job"] = st.session_state.get("_pop_job")
+            if execution == "Browser session" and previous_execution is not None:
+                st.session_state["_pop_job"] = st.session_state.get("_pop_browser_job")
+            elif execution == "GitHub Actions":
+                if previous_execution is None:
+                    st.session_state["_pop_browser_job"] = st.session_state.get("_pop_job")
+                st.session_state.pop("_pop_job", None)
+            st.session_state["_pop_active_execution"] = execution
         settings = _settings_controls(state["settings"])
         depth_generation = int(st.session_state.get("_pop_controls_generation", 0))
         settings["scan_depth"] = st.radio("SEARCH DEPTH", ("Quick", "Deep"),
@@ -1141,11 +1244,23 @@ def render_pop_lab(client: Any, *, vault_key: str = "") -> None:
             st.caption("QUICK // One eligible expiration and up to 128 prioritized combination checks per ticker. Limited coverage; choose Deep for the remaining dates and combinations.")
         else:
             st.caption("DEEP // All eligible dates and supported combinations from returned strikes. Broad lists take longer; results appear while work continues.")
+        settings["universe_mode"] = st.selectbox("SCAN UNIVERSE", SCAN_UNIVERSE_MODES,
+            index=SCAN_UNIVERSE_MODES.index(settings["universe_mode"]), key=f"pop_universe_mode_{depth_generation}")
         rr = "relaxed R:R" if settings["mode"] == "High Probability Mode" and settings["relax_rr"] else f"R:R ≥ {settings['min_rr']:g}"
         st.caption(f"{settings['min_pop']}% minimum POP · expiration risk ≤ ${settings['max_risk']:,.0f} · "
                    f"{settings['pricing']} prices · {rr} · {settings['min_dte']}–{settings['max_dte']} DTE")
         watch, symbols = _watchlist_controls(state)
-        state = _save(vault_key, state, {**state, "settings": settings, **watch})
+        state = _save(vault_key, state, {**state, "settings": settings, **watch,
+                                       "workspace": workspace, "execution": execution})
+        if execution == "GitHub Actions":
+            from src.pop_lab_background_ui import render_background_scan
+            render_background_scan(client, state, symbols, vault_key=vault_key)
+            return
+        dynamic = st.session_state.get("_pop_dynamic_universe") or {}
+        discovery_key = (settings["universe_mode"], settings["allow_closing"], datetime.now(_ET).date().isoformat())
+        if settings["universe_mode"] != "Selected watchlist" and dynamic.get("key") == discovery_key:
+            symbols = dynamic["symbols"]
+            st.caption(f"{len(symbols):,} dynamically selected stocks // provider earnings dates and available market-cap ranking.")
         scope_text = "|".join(symbols) + ":" + str(settings["min_dte"]) + ":" + str(settings["max_dte"])
         if not settings["allow_closing"]:
             scope_text += ":live-only"
@@ -1209,6 +1324,16 @@ def render_pop_lab(client: Any, *, vault_key: str = "") -> None:
             if getattr(client, "is_offline", False) or st.session_state.get("_etrade_offline_mode"):
                 st.error("SCAN UNAVAILABLE // E*TRADE is offline. Existing results remain visible.")
             else:
+                if settings["universe_mode"] != "Selected watchlist":
+                    with st.spinner("Resolving the stock universe from batched underlying quotes…"):
+                        resolved = resolve_scan_universe(client, symbols, settings["universe_mode"],
+                                                         allow_closing=settings["allow_closing"])
+                    st.session_state["_pop_dynamic_universe"] = {**resolved, "key": discovery_key}
+                    if not resolved["symbols"]:
+                        st.warning("No tickers passed dynamic-universe discovery. Existing results remain saved.")
+                        return
+                    st.session_state["_pop_start_pending"] = True
+                    st.rerun()
                 st.session_state["_pop_start_pending"] = True
         active = bool(st.session_state.get("_pop_start_pending") or before and before["state"] == "RUNNING")
         quick = settings["scan_depth"] == "Quick"
@@ -1262,35 +1387,7 @@ def render_pop_lab(client: Any, *, vault_key: str = "") -> None:
         scan_progress_fragment()
         current = st.session_state.get("_pop_job")
         if isinstance(current, ScanJob) and current.valid():
-            summary = current.summary()
-            options = current.result_options()
-            views = st.columns((1, 1, 1))
-            view = views[0].radio("RESULT VIEW", ("Shortlist", "All matches"), horizontal=True,
-                                  key="pop_result_view", on_change=_change_result_view)
-            ticker_options = ["All tickers", *options["symbols"]]
-            strategy_options = ["All strategies", *options["strategies"]]
-            for key, choices in (("pop_result_symbol", ticker_options), ("pop_result_strategy", strategy_options)):
-                if st.session_state.get(key, choices[0]) not in choices:
-                    st.session_state[key] = choices[0]
-            symbol = views[1].selectbox("RESULT TICKER", ticker_options, key="pop_result_symbol", on_change=_change_result_view)
-            strategy = views[2].selectbox("RESULT STRATEGY", strategy_options, key="pop_result_strategy", on_change=_change_result_view)
-            grouped = view == "Shortlist"
-            symbol = "" if symbol == "All tickers" else symbol
-            strategy = "" if strategy == "All strategies" else strategy
-            st.caption("Shortlist: top-ranked match per ticker, strategy and expiration. All matches keeps every qualifying combination.")
-            pages = max(1, math.ceil(current.result_count(grouped=grouped, symbol=symbol, strategy=strategy) / 100))
-            if int(st.session_state.get("pop_result_page", 1)) > pages:
-                st.session_state["pop_result_page"] = pages
-            page = st.number_input("MATCH PAGE (100 per page)", 1, pages, key="pop_result_page", on_change=_skip_scan_step) if pages > 1 else 1
-            snapshot = _capture_results(current, summary, int(page), grouped=grouped, symbol=symbol, strategy=strategy)
-            st.session_state["_pop_result_snapshot"] = snapshot
-            st.session_state["_pop_loaded"] = snapshot["loaded"]
-            st.session_state["_pop_job_audit"] = snapshot["audit"]
-            st.session_state["_pop_load_warnings"] = []
-            st.caption("Results updated " + snapshot["saved_at"].strftime("%H:%M:%S %Z"))
-            batch = ScanResult(tuple(snapshot["candidates"]), summary["evaluated"], summary["contracts"], (),
-                               truncated=summary["state"] in ("RUNNING", "PAUSED"), symbol="UNIVERSE")
-            _show_results(client, state, [batch], summary.get("last_data"), vault_key, coverage=snapshot["summary"])
+            _render_job_results(client, state, current, current.summary(), vault_key)
         else:
             batches = st.session_state.get("_pop_batches") or []
             if batches:

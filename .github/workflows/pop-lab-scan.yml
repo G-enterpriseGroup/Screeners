@@ -1,0 +1,44 @@
+name: P.O.P durable market research
+run-name: P.O.P research ${{ inputs.job_id }}
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: Encrypted P.O.P job identity
+        required: true
+        type: string
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: pop-lab-market-research
+  cancel-in-progress: false
+  queue: max
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    env:
+      POP_LAB_GITHUB_TOKEN: ${{ github.token }}
+      POP_LAB_RUNNER_KEY: ${{ secrets.POP_LAB_RUNNER_KEY }}
+      POP_JOB_ID: ${{ inputs.job_id }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install headless market worker dependencies
+        run: python -m pip install 'requests>=2.32,<3' 'requests-oauthlib>=2,<3' 'cryptography>=43,<47' 'numpy>=2,<3'
+      - name: Run sequential research worker
+        run: python scripts/run_pop_lab_scan.py --job-id "$POP_JOB_ID"
+      - name: Retain sanitized TXT log and research results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pop-research-${{ github.run_id }}
+          path: |
+            pop-output/scan.log.txt
+            pop-output/summary.json
+            pop-output/results.jsonl
+          if-no-files-found: warn
+          retention-days: 14

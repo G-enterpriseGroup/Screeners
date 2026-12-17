@@ -11,9 +11,10 @@ request immediately after Raj's Terminal is unlocked. That lets the main
 CONNECT E*TRADE control be the actual E*TRADE login link, eliminating the old
 extra "OPEN E*TRADE LOGIN" click while preserving the verification-code step.
 
-Nothing is written to GitHub or browser storage. A Streamlit app restart or
-redeploy intentionally clears the in-memory OAuth vault and requires E*TRADE
-authorization again.
+With the separately authorized dedicated encrypted-store configuration, a
+still-valid authorization can also survive process replacement. Tokens remain
+server-side and encrypted remotely; no browser credential storage is used.
+Absent that optional configuration, recovery remains process-memory only.
 """
 
 from __future__ import annotations
@@ -62,6 +63,18 @@ def _etrade_secret(name: str, default: str = "") -> str:
         return str(value or default).strip()
     except Exception:
         return str(default or "").strip()
+
+
+def _resume_store(vault_key: str):
+    from src.session_resume_store import configured_store
+    return configured_store(vault_key, _etrade_secret("consumer_key"), _etrade_secret("consumer_secret"),
+                            _etrade_secret("environment", "live").lower() or "live")
+
+
+def _revoke_current(token) -> bool:
+    from src.session_resume_store import broker_authorization_check
+    return broker_authorization_check(token, _etrade_secret("consumer_key"), _etrade_secret("consumer_secret"),
+                                     _etrade_secret("environment", "live").lower() or "live", revoke=True)
 
 
 def _install_direct_connect_patch() -> None:
@@ -174,7 +187,7 @@ def save_etrade_session(
     timezone,
     accounts: list[dict[str, Any]] | None = None,
 ) -> bool:
-    """Save an active OAuth session in process memory without extending it."""
+    """Save active memory state and optionally checkpoint it without renewal."""
     if not token:
         return False
 
@@ -195,12 +208,22 @@ def save_etrade_session(
         vault.pop(str(vault_key), None)
         return False
 
+    previous = vault.get(str(vault_key)) or {}
     vault[str(vault_key)] = {
         "token": token_copy,
         "last_activity_at": activity,
         "accounts": [dict(account) for account in (accounts or [])],
         "saved_at": now,
+        "durable": bool(previous.get("durable") and previous.get("token") == token_copy),
     }
+    try:
+        durable = _resume_store(vault_key)
+        if durable is not None:
+            saved = durable.save(token_copy, activity, inactivity_seconds=inactivity_seconds, timezone=timezone)
+            vault[str(vault_key)]["durable"] = bool(saved or vault[str(vault_key)]["durable"])
+            st.session_state["_etrade_resume_saved"] = bool(saved)
+    except Exception:
+        st.session_state["_etrade_resume_saved"] = False
     return True
 
 
@@ -211,8 +234,23 @@ def restore_etrade_session(
     timezone,
 ) -> dict[str, Any] | None:
     """Restore a valid OAuth session, otherwise prime the one-click login flow."""
+    if not bool(st.session_state.get("etrade_access_unlocked", False)):
+        return None
     vault = _etrade_session_vault()
     saved = vault.get(str(vault_key))
+    try:
+        durable = _resume_store(vault_key)
+    except Exception:
+        _prepare_direct_etrade_login()
+        return None
+    if durable is not None:
+        saved = durable.restore(inactivity_seconds=inactivity_seconds, timezone=timezone)
+        if saved:
+            saved = {**saved, "saved_at": time.time(), "durable": True}
+            vault[str(vault_key)] = saved
+            st.session_state["_etrade_resume_saved"] = True
+        else:
+            vault.pop(str(vault_key), None)
     if not saved:
         _prepare_direct_etrade_login()
         return None
@@ -247,7 +285,24 @@ def restore_etrade_session(
 
 
 def clear_etrade_session(vault_key: str) -> None:
-    """Forget the cached OAuth session after an explicit disconnect."""
-    _etrade_session_vault().pop(str(vault_key), None)
+    """Confirm optional durable revocation before forgetting an authorization."""
+    from src.session_resume_store import SessionResumeError
+    vault = _etrade_session_vault()
+    saved = vault.get(str(vault_key)) or {}
+    token = st.session_state.get("etrade_access_token") or saved.get("token")
+    revoked = False
+    try:
+        durable = _resume_store(vault_key)
+    except Exception:
+        revoked = _revoke_current(token)
+        if not revoked:
+            raise SessionResumeError("Disconnect could not be confirmed. The authorization was not forgotten; retry Disconnect.") from None
+        durable = None
+    if durable is not None:
+        durable.clear(token)
+    elif saved.get("durable") and not revoked and not _revoke_current(token):
+        raise SessionResumeError("Disconnect could not be confirmed. The authorization was not forgotten; retry Disconnect.")
+    vault.pop(str(vault_key), None)
+    st.session_state.pop("_etrade_resume_saved", None)
     st.session_state.pop("_raj_direct_etrade_auth_ready", None)
     st.session_state.pop("_raj_direct_etrade_auth_error", None)

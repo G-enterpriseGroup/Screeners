@@ -1,0 +1,268 @@
+"""P.O.P-owned dashboard for independent Actions jobs and saved checkpoints."""
+
+from __future__ import annotations
+
+from datetime import timedelta
+import hashlib
+import io
+import json
+from pathlib import Path
+import shutil
+from typing import Any
+import zipfile
+
+import streamlit as st
+
+from src.pop_lab_background import BackgroundConfig, BackgroundError, BackgroundStore
+
+
+_ACTIVE = {"queued", "discovering", "running"}
+
+
+def _credentials(client: Any) -> dict[str, Any] | None:
+    if client is None or getattr(client, "is_offline", False) or st.session_state.get("_etrade_offline_mode"):
+        return None
+    token = st.session_state.get("etrade_access_token") or {}
+    try:
+        section = st.secrets.get("etrade", {})
+        credentials = {"consumer_key": section.get("consumer_key"), "consumer_secret": section.get("consumer_secret"),
+                       "oauth_token": token.get("oauth_token"), "oauth_token_secret": token.get("oauth_token_secret"),
+                       "environment": section.get("environment", "live"), "issued_at": token.get("issued_at")}
+    except Exception:
+        return None
+    return credentials if all(credentials.get(key) for key in
+        ("consumer_key", "consumer_secret", "oauth_token", "oauth_token_secret")) else None
+
+
+def _forget_checkpoint(state: dict, new_job=None) -> None:
+    previous = state.pop("restored", None)
+    if previous is not None and previous is not new_job:
+        directory = Path(previous.path).parent
+        if directory.name.startswith("pop-background-"):
+            shutil.rmtree(directory, ignore_errors=True)
+    state.pop("checkpoint", None)
+    state.pop("log", None)
+
+
+def render_background_scan(client: Any, state: dict, symbols: list[str], *, vault_key: str,
+                            history_only: bool = False) -> None:
+    from src import pop_lab_ui as ui
+
+    try:
+        config = BackgroundConfig.from_runtime()
+    except BackgroundError as exc:
+        st.error(str(exc))
+        return
+    if config is None:
+        st.warning("BACKGROUND NOT CONFIGURED // Add the dedicated GitHub token and worker encryption key before starting an Actions scan.")
+        st.caption("Setup: src/POP_LAB_SETUP.md. Browser-session scans depend on an open connection; they are not durable background jobs.")
+        st.button("SCAN NOW", key="pop_run", disabled=True)
+        return
+    namespace = "_pop_background_" + hashlib.sha256(vault_key.encode()).hexdigest()[:24]
+    local = st.session_state.setdefault(namespace, {})
+    if "store" not in local:
+        local["store"] = BackgroundStore(config)
+    store = local["store"]
+    if not local.get("hydrated"):
+        try:
+            local["manifest"] = store.latest(vault_key)
+            local["hydrated"] = True
+        except BackgroundError as exc:
+            st.error(str(exc))
+            return
+    manifest = local.get("manifest")
+    if history_only:
+        st.subheader("SAVED RUNS / RAW TXT LOGS")
+        def load_history(offset):
+            count = store.history_count(vault_key)
+            offset = min(max(0, offset), max(0, (count-1)//30*30))
+            history = store.list_history(vault_key, limit=30, offset=offset)
+            local.update(history=history, history_offset=offset, history_count=count)
+
+        if (st.button("LOAD RUN HISTORY", key="pop_background_history_load")
+                or "history" not in local or "history_count" not in local):
+            try:
+                load_history(local.get("history_offset", 0))
+            except BackgroundError as exc:
+                st.error(str(exc))
+        count, offset = local.get("history_count", 0), local.get("history_offset", 0)
+        pages = st.columns((1, 1, 3), gap="small")
+        newer = pages[0].button("NEWER", key="pop_background_history_newer", disabled=offset == 0)
+        older = pages[1].button("OLDER", key="pop_background_history_older", disabled=offset+30 >= count)
+        if newer or older:
+            try:
+                load_history(offset-30 if newer else offset+30)
+                st.rerun()
+            except BackgroundError as exc:
+                st.error(str(exc))
+            count, offset = local.get("history_count", 0), local.get("history_offset", 0)
+        pages[2].caption(f"RUNS {offset+1 if count else 0:,}–{min(offset+30, count):,} OF {count:,} // newest first")
+        history = {item["job_id"]: item for item in local.get("history", [])}
+        if history:
+            if st.session_state.get("pop_saved_run") not in history:
+                st.session_state.pop("pop_saved_run", None)
+            selected = st.selectbox("SAVED RUN", list(history), format_func=lambda key:
+                f"{history[key].get('created_at', '')} / {history[key]['status']} / {key[:8]}", key="pop_saved_run")
+            if st.button("OPEN SAVED RUN", key="pop_background_open"):
+                try:
+                    local["manifest"] = store.get_manifest(selected, vault_key)
+                    _forget_checkpoint(local)
+                    manifest = local["manifest"]
+                    for key in ("pop_selected_result", "_pop_selected_candidate", "_pop_result_snapshot"):
+                        st.session_state.pop(key, None)
+                except BackgroundError as exc:
+                    st.error(str(exc))
+        else:
+            st.info("No saved manifests are available on this page. Load history again or choose a newer page."
+                    if count else "No durable runs have been saved for this terminal yet.")
+    credentials = _credentials(client)
+    active = bool(manifest and manifest.get("status") in _ACTIVE)
+    controls = st.columns((1, 1, 1, 2), gap="small")
+    start = (controls[0].button("SCAN NOW", type="primary", key="pop_run",
+                              disabled=active or not symbols or credentials is None) if not history_only else False)
+    if start:
+        try:
+            with st.spinner("Saving the encrypted job and starting GitHub Actions…"):
+                manifest = store.submit(symbols, state["settings"], credentials, vault_key)
+            _forget_checkpoint(local)
+            local["manifest"] = manifest
+            for key in ("pop_selected_result", "_pop_selected_candidate", "_pop_result_snapshot", "pop_result_page"):
+                st.session_state.pop(key, None)
+            active = True
+            st.rerun()
+        except BackgroundError as exc:
+            st.error(str(exc))
+    if manifest and active:
+        if controls[1].button("STOP & SAVE", key="pop_background_cancel"):
+            try:
+                manifest = local["manifest"] = store.cancel(manifest)
+                st.rerun()
+            except BackgroundError as exc:
+                st.error(str(exc))
+    elif manifest and manifest.get("status") in {"partial", "cancelled", "failed"}:
+        if controls[1].button("RESUME SAVED JOB", key="pop_background_resume"):
+            try:
+                manifest = local["manifest"] = store.resume(manifest)
+                local.pop("log", None)
+                active = True
+                st.rerun()
+            except BackgroundError as exc:
+                st.error(str(exc))
+    elif manifest and manifest.get("status") == "complete" and (manifest.get("summary") or {}).get("depth") == "Quick":
+        if controls[1].button("CONTINUE IN DEEP", key="pop_background_deepen"):
+            try:
+                manifest = local["manifest"] = store.resume(manifest, depth="Deep")
+                local.pop("log", None)
+                st.rerun()
+            except BackgroundError as exc:
+                st.error(str(exc))
+    update = bool(manifest and controls[2].button("UPDATE RESULTS", key="pop_background_update"))
+    controls[3].caption("GitHub Actions continues when this browser closes or your Mac sleeps. Saved checkpoints and TXT logs restore when you return.")
+    if credentials is None and not history_only:
+        st.caption("Connect E*TRADE to start a new job. Saved results and logs can still be viewed.")
+    if not manifest:
+        st.info("Choose a universe, criteria and search depth, then start an independent background scan.")
+        return
+
+    @st.fragment(run_every=timedelta(seconds=5) if active else None)
+    def progress():
+        prior = local["manifest"]
+        try:
+            latest = store.poll(prior)
+            local["manifest"] = latest
+        except BackgroundError as exc:
+            st.warning(str(exc))
+            latest = prior
+        summary = latest.get("summary") or {}
+        fraction = summary.get("tickers_done", 0) / max(summary.get("requested", len(symbols)), 1)
+        status = latest["status"].upper()
+        if summary.get("depth") == "Quick":
+            status = ("QUICK COMPLETE // LIMITED COVERAGE" if latest["status"] == "complete" else "QUICK // " + status)
+        text = (f"{status} // {summary.get('tickers_done', 0):,}/{summary.get('requested', len(symbols)):,} tickers"
+                f" // {summary.get('evaluated', 0):,} modeled // {summary.get('qualified', 0):,} matches")
+        st.progress(min(1., max(0., fraction)), text=text)
+        if latest.get("cancel_requested") and latest.get("status") in _ACTIVE:
+            st.caption("Stop requested. The worker will finish its current bounded step and preserve the checkpoint.")
+        if latest.get("error"):
+            st.warning(str(latest["error"]))
+        needs_first = latest.get("checkpoint") and not prior.get("checkpoint")
+        completed = prior.get("status") in _ACTIVE and latest.get("status") not in _ACTIVE
+        if needs_first or completed:
+            st.rerun()
+
+    progress()
+    manifest = local["manifest"]
+    if manifest.get("run_url"):
+        st.link_button("OPEN ACTIONS RUN", manifest["run_url"])
+    checkpoint = manifest.get("checkpoint")
+    if checkpoint and (update or local.get("restored") is None or manifest["status"] not in _ACTIVE
+                       and checkpoint != local.get("checkpoint")):
+        try:
+            restored = store.restore_job(manifest)
+            _forget_checkpoint(local, restored)
+            local.update(restored=restored, checkpoint=checkpoint)
+        except BackgroundError as exc:
+            st.error(str(exc))
+    if manifest.get("settings") and manifest["settings"] != state["settings"]:
+        st.caption("Showing the saved run's criteria. Current control changes apply to the next scan.")
+    discovery = manifest.get("discovery") or {}
+    if discovery:
+        with st.expander("UNIVERSE / EARNINGS DATE COVERAGE", expanded=False):
+            import pandas as pd
+            st.caption(f"{discovery.get('mode', '')} // {len(discovery.get('symbols', [])):,} selected from {discovery.get('scope_size', 0):,} discovery tickers.")
+            if discovery.get("rows"):
+                st.dataframe(pd.DataFrame(discovery["rows"]), hide_index=True, width="stretch")
+            for warning in discovery.get("warnings", []):
+                st.caption(str(warning))
+    restored = local.get("restored")
+    if restored is not None:
+        settings = {**state["settings"], **restored.settings(),
+                    "scan_depth": restored.summary().get("depth", state["settings"]["scan_depth"])}
+        summary = restored.summary()
+        if manifest["status"] in {"failed", "partial", "cancelled"} and summary["state"] == "RUNNING":
+            summary = {**summary, "state": "PAUSED"}
+        ui._render_job_results(client, {**state, "settings": settings}, restored, summary, vault_key, recorded=True)
+    else:
+        st.info("The worker has not published its first model checkpoint yet. This page does not need to stay open.")
+    with st.expander("RAW TXT LOG", expanded=history_only):
+        if st.button("LOAD TXT LOG", key="pop_background_log"):
+            try:
+                local["log"] = store.log_text(manifest)
+            except BackgroundError as exc:
+                st.error(str(exc))
+        if local.get("log"):
+            st.download_button("DOWNLOAD RAW TXT", local["log"],
+                file_name=f"pop-{manifest['job_id']}.txt", mime="text/plain")
+            log_key = "pop_background_log_" + hashlib.sha256(local["log"].encode()).hexdigest()[:16]
+            st.text_area("SCAN LOG", local["log"], height=180, disabled=True, key=log_key)
+    if manifest.get("raw_cache_count") or manifest.get("raw_cache_gaps"):
+        with st.expander("ORIGINAL MARKET DATA / GITHUB BACKLOG", expanded=False):
+            captured = max(0, manifest.get("raw_cache_count", 0) - manifest.get("raw_cache_gaps", 0))
+            st.caption(f"{captured:,} fully captured market reads // {manifest.get('raw_cache_gaps', 0):,} explicit cache gaps. Original responses and timestamps are encrypted on GitHub; this download never refreshes or reprices them.")
+            cached_symbols = sorted(set(manifest.get("resolved_symbols") or manifest.get("symbols") or symbols))
+            if cached_symbols:
+                if st.session_state.get("pop_cached_ticker") not in cached_symbols:
+                    st.session_state.pop("pop_cached_ticker", None)
+                selected = st.selectbox("CACHED SOURCE TICKER", cached_symbols, key="pop_cached_ticker")
+                archive_key = (manifest["job_id"],manifest.get("generation"),selected,
+                    hashlib.sha256(json.dumps(manifest.get("raw_cache",[]),sort_keys=True,default=str).encode()).hexdigest())
+                if st.button("PREPARE TICKER DATA ZIP", key="pop_background_sources"):
+                    try:
+                        buffer, count = io.BytesIO(), 0
+                        with zipfile.ZipFile(buffer,"w",compression=zipfile.ZIP_DEFLATED) as archive:
+                            for count, receipt in enumerate(store.source_backlog(manifest,symbol=selected),1):
+                                if count > 5000 or buffer.tell() > 64_000_000:
+                                    raise BackgroundError("Source download exceeds its size budget; saved GitHub data remains intact.")
+                                archive.writestr(f"{count:05d}-market-response.json",json.dumps(receipt,indent=2,default=str))
+                        if buffer.tell() > 64_000_000:
+                            raise BackgroundError("Source download exceeds its size budget; saved GitHub data remains intact.")
+                        if count:
+                            local["source_zip"] = (*archive_key,buffer.getvalue())
+                        else:
+                            st.info("No original response was captured for this ticker; inspect the cache-gap count.")
+                    except (BackgroundError, ValueError) as exc:
+                        st.error(str(exc))
+                saved = local.get("source_zip")
+                if saved and saved[:4] == archive_key:
+                    st.download_button("DOWNLOAD ORIGINAL SOURCE DATA",saved[4],
+                        file_name=f"pop-{manifest['job_id']}-{selected}-sources.zip",mime="application/zip")

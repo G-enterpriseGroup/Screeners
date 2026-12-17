@@ -1,0 +1,238 @@
+"""Headless P.O.P worker tests with genuine broker-shaped synthetic quotes."""
+from pathlib import Path
+from datetime import datetime, timedelta, timezone
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from scripts.run_pop_lab_scan import MarketOnlyClient, ScanLog, WorkerStop, run_job
+from src.etrade_client import ETradeError
+from src.pop_lab_background import BackgroundError
+from tests.test_pop_lab_background import fixture, credentials
+from tests.test_pop_lab_jobs import BatchClosingClient, SETTINGS
+
+
+class WorkerTests(unittest.TestCase):
+    def setUp(self):
+        # Fixtures are local workers even when the suite itself runs in CI.
+        environment = patch.dict("os.environ", {"GITHUB_RUN_ID": "local-test-worker"})
+        environment.start()
+        self.addCleanup(environment.stop)
+        today = datetime.now(timezone.utc).date()
+        self.expiries = (today + timedelta(days=4), today + timedelta(days=11))
+
+    def test_market_wrapper_only_reads_and_paces_calls(self):
+        class Raw:
+            def get_quote(self, symbol):
+                return {"symbol": symbol}
+        sleeps = []
+        clock = iter((0, 0, .1, .4))
+        client = MarketOnlyClient(Raw(), clock=lambda: next(clock), sleep=sleeps.append, interval=.4)
+        self.assertEqual(client.get_quote("XSP"), {"symbol": "XSP"})
+        client.get_quote("MRUT")
+        self.assertAlmostEqual(sleeps[0], .3)
+        for method in ("preview_order", "place_order", "cancel_order", "list_accounts"):
+            self.assertFalse(hasattr(client, method))
+        with self.assertRaises(Exception):
+            client._get("/v1/accounts/list")
+        with self.assertRaises(Exception):
+            client.get_quote("XSP/../../accounts")
+
+    def test_worker_quote_requests_include_earnings_without_an_extra_read(self):
+        class Raw:
+            calls = []
+            def _get(self, path, params):
+                self.calls.append((path, params))
+                return {"quotes": True}
+        raw = Raw()
+        client = MarketOnlyClient(raw)
+        self.assertEqual(client.get_quote("AAPL,MSFT"), {"quotes": True})
+        self.assertEqual(raw.calls, [("/v1/market/quote/AAPL,MSFT",
+                                    {"detailFlag": "ALL", "requireEarningsDate": "true"})])
+
+    def test_rejected_authorization_stops_without_false_per_symbol_failures(self):
+        store, _ = fixture()
+        manifest = store.submit(["XSP", "MRUT"], {**SETTINGS, "scan_depth": "Quick"}, credentials(), "owner")
+        class Rejected(BatchClosingClient):
+            def get_quote(self, symbol, force_refresh=False):
+                self.calls.append(("rejected", symbol))
+                raise ETradeError("E*TRADE rejected the token. secret body must not escape")
+        raw = Rejected(expiries=self.expiries)
+        with tempfile.TemporaryDirectory() as directory:
+            done = run_job(store, manifest["job_id"], output_dir=directory, client_factory=lambda *a: raw)
+            self.assertEqual(done["status"], "partial")
+            self.assertEqual(done["summary"].get("failed", 0) + done["summary"].get("tickers_failed", 0), 0)
+            self.assertEqual(len(raw.calls), 1)
+            self.assertNotIn("secret body", (Path(directory)/"scan.log.txt").read_text())
+            receipts = list(store.source_backlog(done))
+            self.assertEqual((done["raw_cache_count"], done["raw_cache_gaps"]), (1, 1))
+            self.assertEqual(receipts[0]["error_type"], "ETradeError")
+            self.assertNotIn("response", receipts[0])
+            with self.assertRaisesRegex(BackgroundError, "Reconnect"):
+                store.resume(done)
+
+    def test_old_queued_actions_run_cannot_claim_new_generation(self):
+        store, http = fixture()
+        http.dispatch_status, http.dispatch_payload = 200, {"workflow_run_id": 123}
+        manifest = store.submit(["XSP"], {**SETTINGS, "scan_depth": "Quick"}, credentials(), "owner")
+        stopped = store.cancel(manifest)
+        http.dispatch_payload = {"workflow_run_id": 124}
+        resumed = store.resume(stopped)
+        raw = BatchClosingClient(expiries=self.expiries)
+        with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", {"GITHUB_RUN_ID": "123"}):
+            skipped = run_job(store, resumed["job_id"], output_dir=directory, client_factory=lambda *a: raw)
+        self.assertEqual((skipped["generation"], skipped["status"]), (2, "queued"))
+        self.assertEqual(raw.calls, [])
+        self.assertEqual(store.get_manifest(resumed["job_id"])["lease"], "")
+
+    def test_headless_completion_artifacts_source_labels_and_restore(self):
+        store, http = fixture()
+        secrets = credentials()
+        settings = {**SETTINGS, "scan_depth": "Quick", "universe_mode": "Selected watchlist"}
+        manifest = store.submit(["XSP", "MRUT"], settings, secrets, "owner")
+        raw = BatchClosingClient(expiries=self.expiries)
+        with tempfile.TemporaryDirectory() as directory, patch("scripts.run_pop_lab_scan.time.sleep"):
+            done = run_job(store, manifest["job_id"], output_dir=directory, client_factory=lambda *a: raw)
+            self.assertEqual(done["status"], "complete")
+            self.assertEqual(done["summary"]["quick_checked"], 2)
+            self.assertEqual(done["summary"]["deferred"], 2)
+            text = "".join(path.read_text() for path in Path(directory).iterdir())
+            for secret in (secrets["consumer_secret"], secrets["oauth_token"], store.config.runner_key, store.config.github_token):
+                self.assertNotIn(secret, text)
+            self.assertIn("research_only", text)
+            self.assertTrue((Path(directory)/"scan.log.txt").exists())
+            restored = store.restore_job(done)
+            self.assertTrue(all(c.research_only for c in restored.query()))
+            self.assertEqual(restored.result_count(), done["summary"]["qualified"])
+            receipts = list(store.source_backlog(done))
+            self.assertEqual(done["raw_cache_count"], len(raw.calls))
+            self.assertEqual(done["raw_cache_gaps"], 0)
+            self.assertEqual({r["operation"] for r in receipts}, {"quote", "expirations", "chain"})
+
+    def test_budget_and_cancellation_are_checked_before_discovery_reads(self):
+        store, _ = fixture()
+        manifest = store.submit(["XSP"], {**SETTINGS, "scan_depth": "Quick"}, credentials(), "owner")
+        raw = BatchClosingClient(expiries=self.expiries)
+        with tempfile.TemporaryDirectory() as directory:
+            stopped = run_job(store, manifest["job_id"], output_dir=directory, budget_seconds=0,
+                              client_factory=lambda *a: raw)
+            self.assertEqual(stopped["status"], "partial")
+            self.assertEqual(raw.calls, [])
+            self.assertTrue((Path(directory)/"scan.log.txt").exists())
+        cancelled = store.resume(stopped)
+        cancelled = store.cancel(cancelled)
+        with tempfile.TemporaryDirectory() as directory:
+            skipped = run_job(store, cancelled["job_id"], output_dir=directory, client_factory=lambda *a: raw)
+            self.assertEqual(skipped["status"], "cancelled")
+            self.assertEqual(raw.calls, [])
+
+    def test_log_redacts_known_secret_even_in_exception_text(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = ScanLog(Path(directory)/"scan.log.txt", ["private-oauth"])
+            log.event("failure", message="broker echoed private-oauth")
+            self.assertNotIn("private-oauth", log.text())
+            self.assertIn("[REDACTED]", log.text())
+
+    def test_cancellation_during_discovery_and_before_chain_is_not_source_failure(self):
+        for during in ("discovery", "chain"):
+            store, _ = fixture()
+            settings = {**SETTINGS, "scan_depth": "Quick"}
+            manifest = store.submit(["XSP"], settings, credentials(), "owner")
+            class CancellingClient(BatchClosingClient):
+                def get_option_expirations(self, symbol, force_refresh=False):
+                    value = super().get_option_expirations(symbol, force_refresh)
+                    if during == "chain":
+                        store.cancel(store.get_manifest(manifest["job_id"]))
+                    return value
+            raw = CancellingClient(expiries=self.expiries)
+            ticks = iter(range(0, 10000, 8))
+            original = MarketOnlyClient
+            def quick_client(client, **kwargs):
+                return original(client, sleep=lambda _: None, **kwargs)
+            def discovery(client, symbols, *args, **kwargs):
+                if during == "discovery":
+                    client.get_quote("XSP")
+                    store.cancel(store.get_manifest(manifest["job_id"]))
+                    client.get_quote("MRUT")
+                return {"symbols": symbols, "rows": [], "warnings": []}
+            with tempfile.TemporaryDirectory() as directory, \
+                 patch("scripts.run_pop_lab_scan.MarketOnlyClient", side_effect=quick_client), \
+                 patch("scripts.run_pop_lab_scan.resolve_scan_universe", side_effect=discovery):
+                done = run_job(store, manifest["job_id"], output_dir=directory,
+                               client_factory=lambda *a: raw, clock=lambda: next(ticks))
+            self.assertEqual(done["status"], "cancelled", during)
+            self.assertEqual(done["summary"].get("failed", 0), 0)
+            self.assertFalse(any(call[0] == "chain" for call in raw.calls))
+            self.assertEqual(done["raw_cache_count"], len(raw.calls))
+            self.assertEqual(len(list(store.source_backlog(done))), len(raw.calls))
+
+    def test_publication_failure_is_explicit_partial_and_artifacts_are_still_written(self):
+        store, _ = fixture()
+        manifest = store.submit(["XSP"], {**SETTINGS, "scan_depth": "Quick"}, credentials(), "owner")
+        raw = BatchClosingClient(expiries=self.expiries)
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(store, "checkpoint", side_effect=BackgroundError("storage size budget")):
+            done = run_job(store, manifest["job_id"], output_dir=directory, client_factory=lambda *a: raw)
+            self.assertEqual(done["status"], "partial")
+            self.assertTrue(done["publication_failed"])
+            self.assertTrue((Path(directory)/"scan.log.txt").exists())
+            self.assertTrue((Path(directory)/"summary.json").exists())
+            self.assertTrue((Path(directory)/"results.jsonl").exists())
+            self.assertEqual(store.get_manifest(manifest["job_id"])["status"], "partial")
+
+    def test_quick_to_deep_promotion_keeps_focused_results_and_only_loads_deferred_chain(self):
+        store, _ = fixture()
+        settings = {**SETTINGS, "scan_depth": "Quick", "universe_mode": "Selected watchlist"}
+        manifest = store.submit(["XSP", "MRUT"], settings, credentials(), "owner")
+        raw = BatchClosingClient(expiries=self.expiries)
+        original = MarketOnlyClient
+        with tempfile.TemporaryDirectory() as directory, patch("scripts.run_pop_lab_scan.MarketOnlyClient",
+                side_effect=lambda client, **kw: original(client, sleep=lambda _: None, **kw)):
+            quick = run_job(store, manifest["job_id"], output_dir=directory, client_factory=lambda *a: raw)
+            rows = store.restore_job(quick).query()
+            promoted = store.resume(quick, depth="Deep")
+            self.assertEqual(promoted["settings"]["scan_depth"], "Deep")
+            with self.assertRaisesRegex(BackgroundError, "matching scan"):
+                store.submit(["XSP", "MRUT"], {**settings, "scan_depth": "Deep"}, credentials(), "owner")
+            before = len(raw.calls)
+            deep = run_job(store, promoted["job_id"], output_dir=directory, client_factory=lambda *a: raw)
+            restored = store.restore_job(deep)
+            self.assertEqual(deep["status"], "complete")
+            self.assertEqual(deep["summary"]["depth"], "Deep")
+            self.assertEqual([call[0] for call in raw.calls[before:]], ["chain", "chain"])
+            self.assertTrue(all(row in restored.query() for row in rows))
+            self.assertIsNone(deep.get("promotion"))
+            self.assertEqual(deep["raw_cache_count"], quick["raw_cache_count"]+2)
+            self.assertEqual({r["generation"] for r in store.source_backlog(deep)}, {1, 2})
+
+    def test_raw_source_publication_gap_is_visible_without_changing_scan_results(self):
+        store, _ = fixture()
+        manifest = store.submit(["XSP"], {**SETTINGS, "scan_depth": "Quick"}, credentials(), "owner")
+        raw = BatchClosingClient(expiries=self.expiries)
+        with tempfile.TemporaryDirectory() as directory, patch("scripts.run_pop_lab_scan.time.sleep"), \
+             patch.object(store, "ensure_document", side_effect=BackgroundError("raw storage unavailable")):
+            done = run_job(store, manifest["job_id"], output_dir=directory, client_factory=lambda *a: raw)
+        self.assertEqual(done["status"], "partial")
+        self.assertEqual(done["summary"]["quick_checked"], 1)
+        self.assertEqual(done["summary"]["failed"], 0)
+        self.assertEqual((done["raw_cache_count"], done["raw_cache_gaps"], done["raw_cache_uncached_reads"]),
+                         (len(raw.calls), len(raw.calls), len(raw.calls)))
+        self.assertEqual(list(store.source_backlog(done)), [])
+
+    def test_new_scan_reads_fresh_sources_instead_of_reusing_backlog(self):
+        store, _ = fixture()
+        settings = {**SETTINGS, "scan_depth": "Quick"}
+        raw = BatchClosingClient(expiries=self.expiries)
+        with tempfile.TemporaryDirectory() as directory, patch("scripts.run_pop_lab_scan.time.sleep"):
+            first = store.submit(["XSP"], settings, credentials(), "owner")
+            first = run_job(store, first["job_id"], output_dir=directory, client_factory=lambda *a: raw)
+            reads = len(raw.calls)
+            second = store.submit(["XSP"], settings, credentials(), "owner")
+            second = run_job(store, second["job_id"], output_dir=directory, client_factory=lambda *a: raw)
+        self.assertNotEqual(first["job_id"], second["job_id"])
+        self.assertEqual(len(raw.calls), reads*2)
+        self.assertEqual(first["raw_cache_count"], second["raw_cache_count"])
+
+
+if __name__ == "__main__":
+    unittest.main()
