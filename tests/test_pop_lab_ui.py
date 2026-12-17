@@ -474,8 +474,8 @@ class PopLabUiTests(unittest.TestCase):
                            settlement_time=base.analysis.settlement_time)
         unbounded = replace(base, strategy="Long straddle", legs=long_legs, analysis=analysis)
         frame = ui._compact_rows([base, closing, american, ratio, unbounded])
-        self.assertEqual(list(frame.columns), ["Ticker", "Strategy", "Expiration", "Strikes", "POP",
-                                               "Exp. Risk $", "Reward/Risk", "Data"])
+        self.assertEqual(list(frame.columns), ["Ticker", "POP", "Exp. Risk $", "OptionStrat", "TradingView",
+                                               "Strategy", "Expiration", "Strikes", "Reward/Risk", "Data"])
         self.assertEqual(frame["Data"].tolist(), ["LIVE/DELAYED", "NOT LIVE", "RESEARCH",
                                                  "LIVE/DELAYED", "LIVE/DELAYED"])
         self.assertEqual(frame.loc[0, "Strikes"], "P:B660/S665 · C:S733/B738")
@@ -505,6 +505,35 @@ class PopLabUiTests(unittest.TestCase):
         self.assertTrue(styles)
         self.assertTrue(all(("background-color", "#a3ff12") in props and
                             ("color", "#000000") in props for props in styles.values()))
+
+    def test_table_links_follow_each_visible_candidate_and_keep_chart_identity(self) -> None:
+        first, _ = _render_fixture()
+        first = replace(first, quotes=tuple(SimpleNamespace(**{
+            **vars(q), "osi_key": f"XSP{q.expiration:%y%m%d}{q.kind[0]}{round(q.strike*1000):08d}"})
+            for q in first.quotes))
+        second = replace(first, symbol="TLT", quotes=tuple(SimpleNamespace(**{
+            **vars(q), "symbol": "TLT", "root_symbol": "TLT",
+            "osi_key": q.osi_key.replace("XSP", "TLT", 1)}) for q in first.quotes))
+        frame = ui._compact_rows([first, second], earnings={})
+        self.assertEqual(frame["TradingView"].tolist(), [
+            "https://www.tradingview.com/chart/?symbol=CBOE%3AXSP",
+            "https://www.tradingview.com/chart/?symbol=TLT"])
+        for index, candidate in enumerate((first, second)):
+            self.assertEqual(frame.loc[index, "OptionStrat"], ui._optionstrat_url(candidate))
+            self.assertTrue(frame.loc[index, "OptionStrat"])
+            self.assertEqual(ui._rows([candidate]).loc[0, "TradingView"], frame.loc[index, "TradingView"])
+        self.assertEqual(frame.columns[-2:].tolist(), ["Earnings", "Data"])
+        self.assertEqual(ui._tradingview_url(replace(first, symbol="BRK-B")),
+                         "https://www.tradingview.com/chart/?symbol=BRK.B")
+        for symbol in (None, "", "XND", "MRUT", "CVX&symbol=MSFT", "https://example.com", "NASDAQ:CVX"):
+            self.assertEqual(ui._tradingview_url(replace(first, symbol=symbol)), "")
+        for symbol, ticker in (("SPX", "SP%3ASPX"), ("NDX", "NASDAQ%3ANDX"), ("RUT", "CBOEFTSE%3ARUT")):
+            self.assertEqual(ui._tradingview_url(replace(first, symbol=symbol)),
+                             "https://www.tradingview.com/chart/?symbol=" + ticker)
+        columns = ui._compact_columns()
+        self.assertEqual(columns["OptionStrat"]["type_config"]["display_text"], "BUILD ↗")
+        self.assertEqual(columns["TradingView"]["type_config"]["display_text"], "CHART ↗")
+        self.assertIn("underlying ticker", columns["TradingView"]["help"])
 
     def test_shortlist_all_matches_and_global_view_filters_preserve_scan_and_reads(self) -> None:
         initial = ui._clean_state({"watchlists": {"Cash-Settled Indexes": ["XSP", "MRUT"]},
@@ -1362,11 +1391,11 @@ class PopLabUiTests(unittest.TestCase):
         for item, suffix in expected:
             with self.subTest(strategy=item.strategy):
                 self.assertEqual(ui._optionstrat_url(item), "https://optionstrat.com/build/" + suffix)
-                self.assertEqual(ui._rows([item]).loc[0, "Actions"], ui._optionstrat_url(item))
+                self.assertEqual(ui._rows([item]).loc[0, "OptionStrat"], ui._optionstrat_url(item))
 
         unsupported = replace(condor, strategy="Defined-risk calendar")
         self.assertEqual(ui._optionstrat_url(unsupported), "")
-        self.assertEqual(ui._rows([unsupported]).loc[0, "Actions"], "")
+        self.assertEqual(ui._rows([unsupported]).loc[0, "OptionStrat"], "")
         bad_identity = replace(condor, quotes=tuple(SimpleNamespace(**vars(q)) for q in condor.quotes))
         bad_identity.quotes[1].osi_key = "XSP261218P00670000"
         self.assertEqual(ui._optionstrat_url(bad_identity), "")

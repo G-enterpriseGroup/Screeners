@@ -444,7 +444,7 @@ def _rows(candidates: list[Any]) -> pd.DataFrame:
                     "Lower BE": round(bes[0], 3) if bes else None,
                     "Upper BE": round(bes[-1], 3) if len(bes) > 1 else None,
                     "Liquidity": round(candidate.liquidity_score, 1), "Score": round(candidate.score, 2),
-                    "Actions": _optionstrat_url(candidate)})
+                    "OptionStrat": _optionstrat_url(candidate), "TradingView": _tradingview_url(candidate)})
     return pd.DataFrame(out)
 
 
@@ -464,11 +464,12 @@ def _compact_rows(candidates: list[Any], *, earnings: dict[str, Any] | None = No
                      "POP": round(candidate.analysis.pop * 100, 2),
                      "Exp. Risk $": round(candidate.analysis.max_loss, 2),
                      "Reward/Risk": candidate.effective_reward_risk,
+                     "OptionStrat": _optionstrat_url(candidate), "TradingView": _tradingview_url(candidate),
                      "Data": "NOT LIVE" if _closing_quotes(candidate) else "RECORDED" if recorded else "RESEARCH" if _research_only(candidate) else "LIVE/DELAYED"})
-    frame = pd.DataFrame(rows, columns=("Ticker", "Strategy", "Expiration", "Strikes", "POP",
-                                       "Exp. Risk $", "Reward/Risk", "Data"))
+    frame = pd.DataFrame(rows, columns=("Ticker", "POP", "Exp. Risk $", "OptionStrat", "TradingView",
+                                       "Strategy", "Expiration", "Strikes", "Reward/Risk", "Data"))
     if earnings is not None:
-        frame.insert(7, "Earnings", [str(earnings.get(candidate.symbol) or "Unknown") for candidate in candidates])
+        frame.insert(frame.columns.get_loc("Data"), "Earnings", [str(earnings.get(candidate.symbol) or "Unknown") for candidate in candidates])
     return frame
 
 
@@ -479,6 +480,7 @@ def _qualified_table(frame: pd.DataFrame):
 
 def _compact_columns() -> dict[str, Any]:
     return {"Ticker": st.column_config.TextColumn(width=60),
+            **_table_link_columns(),
             "Strategy": st.column_config.TextColumn(width=200),
             "Expiration": st.column_config.TextColumn(width=95),
             "Strikes": st.column_config.TextColumn(width=200, help="B = buy, S = sell. A multiplier such as 2× is the number of contracts."),
@@ -487,6 +489,22 @@ def _compact_columns() -> dict[str, Any]:
             "Reward/Risk": st.column_config.NumberColumn(format="%.2f", width=85, help="Maximum modeled expiration reward divided by expiration risk. Infinity means unbounded modeled upside."),
             "Earnings": st.column_config.TextColumn(width=100, help="Provider's next earnings date. Unknown means unavailable; announcement timing and confirmation are not supplied by E*TRADE."),
             "Data": st.column_config.TextColumn(width=90, help="NOT LIVE = closing snapshot. RECORDED = saved checkpoint, not a streaming quote. RESEARCH = American-short expiration-only model; broker preview disabled.")}
+
+
+def _table_link_columns() -> dict[str, Any]:
+    return {"OptionStrat": st.column_config.LinkColumn("OptionStrat", display_text="BUILD ↗", width=100,
+                help="Open this row's exact validated option legs in OptionStrat. External prices can differ from the recorded scan."),
+            "TradingView": st.column_config.LinkColumn("TradingView", display_text="CHART ↗", width=105,
+                help="Open this row's underlying ticker chart in TradingView. Unverified chart mappings stay unavailable. External charts can show newer or delayed data.")}
+
+
+def _tradingview_url(candidate: Any) -> str:
+    symbol = str(getattr(candidate, "symbol", "") or "").upper()
+    if not _SYMBOL.fullmatch(symbol) or symbol in {"XND", "MRUT"}:
+        return ""
+    symbol = {"BRK-B": "BRK.B", "BF-B": "BF.B", "XSP": "CBOE:XSP",
+              "SPX": "SP:SPX", "NDX": "NASDAQ:NDX", "RUT": "CBOEFTSE:RUT"}.get(symbol, symbol)
+    return "https://www.tradingview.com/chart/?symbol=" + url_quote(symbol, safe="")
 
 
 def _leg_line(leg: Any) -> str:
@@ -1023,14 +1041,14 @@ def _show_results(client: Any, state: dict[str, Any], batches: list[Any], last_u
         else:
             st.subheader("QUALIFYING MATCHES // CLOSING DATA NOT LIVE" if any(_closing_quotes(c) for c in winners) else "QUALIFYING MATCHES")
             st.dataframe(_qualified_table(_rows(winners)), width="stretch", hide_index=True,
-                         column_config={"Actions": st.column_config.LinkColumn("Actions", display_text="OPEN IN OPTIONSTRAT")})
+                         column_config=_table_link_columns())
     if rejected:
         with st.expander(f"NEAR MATCHES / REJECTED ({len(rejected)}{' SAMPLE' if coverage else ''})", expanded=False):
             near = sorted(rejected, key=lambda pair: (len(pair[1]), -pair[0].score))[:100]
             table = _rows([c for c, _ in near])
             table["Failed requirements"] = ["; ".join(reasons) for _, reasons in near]
             st.dataframe(table, width="stretch", hide_index=True,
-                         column_config={"Actions": st.column_config.LinkColumn("Actions", display_text="OPEN IN OPTIONSTRAT")})
+                         column_config=_table_link_columns())
     previous = st.session_state.get("_pop_selected_candidate")
     if previous is not None:
         # Keep recreated widget state synchronized with the exact pinned selection.
