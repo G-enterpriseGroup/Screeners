@@ -367,6 +367,14 @@ def evaluate_payoff(
     if tail_slope < 0:
         raise ValueError("Unbounded high-price loss")
     values = [payoff(point) for point in points]
+    boundaries = [*points, math.inf]
+    # Payoff geometry is identical across volatility stresses and fee checks.
+    segments = tuple((low, high, left_payoff,
+        sum((1 if leg.action == "BUY" else -1) * leg.quantity
+            * (1 if leg.kind == "CALL" and low >= leg.strike else
+               -1 if leg.kind == "PUT" and low < leg.strike else 0)
+            for leg in legs) * multiplier)
+        for low, high, left_payoff in zip(boundaries, boundaries[1:], values))
     min_payoff = min(values)
     if tail_slope == 0:
         max_payoff = max(values)
@@ -390,15 +398,11 @@ def evaluate_payoff(
 
     def outcome(sigma: float, cash_adjustment: float = 0.0) -> tuple[float, float, float | None, float]:
         cdf, moment = _distribution(spot, sigma, years, carry)
-        boundaries = [*points, math.inf]
         pop = expected_value = max_profit_probability = max_loss_probability = 0.0
-        for low, high in zip(boundaries, boundaries[1:]):
-            left_payoff = payoff(low) + cash_adjustment
-            slope = sum((1 if leg.action == "BUY" else -1) * leg.quantity
-                        * (1 if leg.kind == "CALL" and low >= leg.strike else
-                           -1 if leg.kind == "PUT" and low < leg.strike else 0)
-                        for leg in legs) * multiplier
-            mass = cdf(high) - cdf(low)
+        for low, high, segment_payoff, slope in segments:
+            left_payoff = segment_payoff + cash_adjustment
+            low_mass, high_mass = cdf(low), cdf(high)
+            mass = high_mass - low_mass
             expected_value += slope * (moment(high) - moment(low)) + (left_payoff - slope * low) * mass
             if slope == 0:
                 if left_payoff > 0:
@@ -410,15 +414,32 @@ def evaluate_payoff(
             else:
                 zero = low - left_payoff / slope
                 if slope > 0:
-                    pop += cdf(high) - cdf(max(low, min(high, zero)))
+                    pop += high_mass - cdf(max(low, min(high, zero)))
                 else:
-                    pop += cdf(max(low, min(high, zero))) - cdf(low)
+                    pop += cdf(max(low, min(high, zero))) - low_mass
         return (max(0.0, min(1.0, pop)), expected_value,
                 None if max_payoff is None else max_profit_probability,
                 max_loss_probability)
 
+    def probability(sigma: float, cash_adjustment: float = 0.0) -> float:
+        # Stress/pre-cost callers need POP only, not five unused EV integrals.
+        cdf, _ = _distribution(spot, sigma, years, carry)
+        pop = 0.0
+        for low, high, segment_payoff, slope in segments:
+            left_payoff = segment_payoff + cash_adjustment
+            if slope == 0:
+                if left_payoff > 0:
+                    pop += cdf(high) - cdf(low)
+            else:
+                zero = low - left_payoff / slope
+                if slope > 0:
+                    pop += cdf(high) - cdf(max(low, min(high, zero)))
+                else:
+                    pop += cdf(max(low, min(high, zero))) - cdf(low)
+        return max(0.0, min(1.0, pop))
+
     pop, ev, p_max_profit, p_max_loss = outcome(atm_iv)
-    stress = tuple((label, outcome(atm_iv * factor)[0]) for label, factor in (
+    stress = tuple((label, probability(atm_iv * factor)) for label, factor in (
         ("IV -15%", .85), ("IV +15%", 1.15), ("IV +25%", 1.25), ("IV +50%", 1.5)
     ))
     short_strikes = sorted({(leg.kind, leg.strike) for leg in legs if leg.action == "SELL"})
@@ -439,7 +460,7 @@ def evaluate_payoff(
         entry_debit=entry_debit, natural_debit=natural_debit,
         midpoint_debit=midpoint_debit,
         max_profit=max_payoff, max_loss=max_loss, breakevens=tuple(breakevens),
-        pop=pop, pop_before_costs=outcome(atm_iv, fee + slip)[0],
+        pop=pop, pop_before_costs=probability(atm_iv, fee + slip),
         expected_value=ev, reward_risk=ratio,
         return_on_risk=None if max_payoff is None else max_payoff / max_loss,
         max_profit_probability=p_max_profit, max_loss_probability=p_max_loss,

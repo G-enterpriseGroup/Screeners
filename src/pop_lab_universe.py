@@ -12,17 +12,21 @@ The scanner still applies its actual quoted OI, volume and bid/ask requirements.
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from functools import lru_cache
 import json
+import math
 from pathlib import Path
 import re
 from typing import Any
+from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 
 SP500_WATCHLIST_NAME = "S&P 500 Companies"
 ETF_WATCHLIST_NAME = "Liquid ETFs"
 COMBINED_WATCHLIST_NAME = "S&P 500 + Liquid ETFs"
+SCAN_UNIVERSE_MODES = ("Selected watchlist", "Upcoming earnings · 30 days", "Top 15 S&P 500")
 _SNAPSHOT_PATH = Path(__file__).with_name("data") / "pop_lab_sp500.json"
 _SOURCE_SYMBOL = re.compile(r"^[A-Z][A-Z0-9]*(?:\.[A-Z])?$")
 _SYMBOL = re.compile(r"^[A-Z][A-Z0-9]*(?:[.\-][A-Z])?$")
@@ -133,3 +137,95 @@ def universe_watchlists() -> dict[str, list[str]]:
         ETF_WATCHLIST_NAME: list(MAJOR_ETFS),
         COMBINED_WATCHLIST_NAME: list(dict.fromkeys((*symbols, *MAJOR_ETFS))),
     }
+
+
+def resolve_scan_universe(client: Any, symbols: list[str], mode: str, *,
+                          now: datetime | None = None, allow_closing: bool = True) -> dict[str, Any]:
+    """Resolve a requested dynamic stock scope from exact broker quote records.
+
+    Discovery reads only underlying quotes, never option chains. Market-cap
+    ranking uses the broker's comparable values, with one share class per CIK.
+    Missing dates/caps stay excluded and visible; they are never guessed.
+    """
+    from src.pop_lab_data import normalize_spot
+
+    if mode not in SCAN_UNIVERSE_MODES:
+        raise ValueError("Unknown scan universe mode")
+    stamp = now or datetime.now(timezone.utc)
+    if stamp.tzinfo is None or stamp.utcoffset() is None:
+        raise ValueError("Universe discovery requires a timezone-aware clock")
+    result = dict(symbols=list(dict.fromkeys(filter(None, (normalize_symbol(s) for s in symbols)))),
+                  rows=[], warnings=[], mode=mode, discovered_at=stamp.isoformat(), scope_size=len(symbols))
+    if mode == "Selected watchlist":
+        return result
+    if client is None or getattr(client, "is_offline", False):
+        raise ValueError("Connect E*TRADE to resolve a dynamic universe")
+    members = json.loads(_SNAPSHOT_PATH.read_text(encoding="utf-8"))["members"]
+    issuers = {row["symbol"]: row["cik"] for row in members}
+    stock_symbols = list(sp500_symbols())
+    rows, warnings = [], []
+    for start in range(0, len(stock_symbols), 25):
+        batch = stock_symbols[start:start + 25]
+        try:
+            if callable(getattr(client, "_get", None)):
+                path = "/v1/market/quote/" + ",".join(quote(symbol, safe="") for symbol in batch)
+                payload = client._get(path, {"detailFlag": "ALL", "requireEarningsDate": "true"})
+            else:
+                payload = client.get_quote(",".join(batch), force_refresh=True)
+        except Exception:
+            warnings.append(f"Underlying discovery failed for {len(batch)} tickers; no dates or market caps inferred.")
+            continue
+        read_at = now or datetime.now(timezone.utc)
+        raw = payload.get("QuoteResponse", {}).get("QuoteData", []) if isinstance(payload, dict) else []
+        records = raw if isinstance(raw, list) else [raw]
+        for symbol in batch:
+            matches = [row for row in records if isinstance(row, dict)
+                       and isinstance(row.get("Product"), dict)
+                       and str(row["Product"].get("symbol", "")).upper() == symbol]
+            if len(matches) != 1:
+                warnings.append(f"{symbol}: no unique exact-symbol discovery quote.")
+                continue
+            record = matches[0]
+            spot = normalize_spot({"QuoteResponse": {"QuoteData": [record]}}, symbol,
+                                  now=read_at, allow_closing=allow_closing)
+            if spot.issues or spot.security_type != "EQ" or spot.quote_time is None or spot.quote_time > read_at:
+                warnings.append(f"{symbol}: discovery quote did not pass source/time checks.")
+                continue
+            fields = record.get("All") if isinstance(record.get("All"), dict) else {}
+            cap = fields.get("marketCap")
+            try:
+                cap = float(cap) if not isinstance(cap, bool) else None
+                if cap is not None and (not math.isfinite(cap) or cap <= 0):
+                    cap = None
+            except (TypeError, ValueError, OverflowError):
+                cap = None
+            event = spot.earnings_date
+            today = read_at.astimezone(ZoneInfo("America/New_York")).date()
+            days = (event - today).days if event else None
+            rows.append(dict(ticker=symbol, company=str(fields.get("companyName") or ""),
+                earnings_date=event.isoformat() if event else None, days_until=days,
+                market_cap=cap, quote_time=spot.quote_time.isoformat(),
+                source="E*TRADE", status="NOT LIVE" if spot.research_only else spot.quote_status,
+                timing="Unknown", confirmed=False))
+    if mode == "Upcoming earnings · 30 days":
+        selected = sorted((row for row in rows if row["days_until"] is not None
+                           and 0 <= row["days_until"] <= 30), key=lambda row: (row["days_until"], row["ticker"]))
+        missing = sum(row["earnings_date"] is None or row["days_until"] < 0 for row in rows)
+        if missing:
+            warnings.append(f"{missing} tickers have no verified upcoming date; excluded from the 30-day scope.")
+    else:
+        selected, seen = [], set()
+        for row in sorted((row for row in rows if row["market_cap"] is not None),
+                          key=lambda row: (-row["market_cap"], row["ticker"])):
+            issuer = issuers[row["ticker"]]
+            if issuer not in seen:
+                selected.append(row)
+                seen.add(issuer)
+            if len(selected) == 15:
+                break
+        missing = len(stock_symbols) - sum(row["market_cap"] is not None for row in rows)
+        if missing:
+            warnings.append(f"{missing} tickers lack a validated comparable market cap; ranking covers available quotes.")
+    return {**result, "symbols": [row["ticker"] for row in selected], "rows": rows,
+            "warnings": warnings, "scope_size": len(stock_symbols),
+            "discovered_at": (now or datetime.now(timezone.utc)).isoformat()}

@@ -1,0 +1,866 @@
+"""P.O.P-only encrypted durable jobs and GitHub Actions handoff.
+
+Credentials never enter workflow inputs, checkpoints, logs or artifacts.
+This module does not import Streamlit until configuration is requested.
+"""
+from __future__ import annotations
+
+import base64
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import tempfile
+import time
+from typing import Any
+from urllib.parse import unquote
+import uuid
+import zlib
+from zoneinfo import ZoneInfo
+
+from cryptography.fernet import Fernet, InvalidToken
+import requests
+
+from src.pop_lab_jobs import ScanJob, job_signature
+
+_ID = re.compile(r"[a-f0-9]{32}\Z")
+_MAX_DOCUMENT = 45_000_000
+_PREFIX = "pop-lab/v1/"
+_RAW_PREFIX = _PREFIX + "raw/"
+_RAW_LIMIT = 16 * 1024 * 1024
+ENGINE_SCHEMA = 2
+MODEL_VERSION = "atm-lognormal-act365-zero-carry-v1"
+
+
+class BackgroundError(RuntimeError):
+    """Safe, noncredential-bearing configuration or job failure."""
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _canonical(value) -> bytes:
+    def dates(item):
+        if isinstance(item, datetime):
+            return item.isoformat()
+        raise TypeError("Durable documents contain only JSON values and aware timestamps.")
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False, default=dates).encode()
+
+
+def _market_symbols(arguments):
+    args = arguments.get("args", []) if isinstance(arguments, dict) else []
+    first = args[0] if args and isinstance(args[0], str) else ""
+    prefix = "/v1/market/quote/"
+    names = unquote(first[len(prefix):] if first.startswith(prefix) else first).upper().split(",")
+    return list(dict.fromkeys(name for name in names if re.fullmatch(r"[A-Z][A-Z0-9.-]{0,11}", name)))
+
+
+def criteria_signature(symbols, settings) -> str:
+    return hashlib.sha256(_canonical([ENGINE_SCHEMA, MODEL_VERSION, symbols, settings])).hexdigest()
+
+
+def _check_version(document):
+    if document.get("engine_schema") != ENGINE_SCHEMA or document.get("model_version") != MODEL_VERSION:
+        raise BackgroundError("Saved scan engine/model version differs; start a new scan without reusing this checkpoint.")
+
+
+def _job_id(value) -> str:
+    if not isinstance(value, str) or not _ID.fullmatch(value):
+        raise BackgroundError("Invalid background job identity.")
+    return value
+
+
+@dataclass(frozen=True)
+class BackgroundConfig:
+    github_token: str = field(repr=False)
+    runner_key: str = field(repr=False)
+    repository: str = "G-enterpriseGroup/Screeners"
+    branch: str = "pop-lab-data"
+    workflow: str = "pop-lab-scan.yml"
+    ref: str = "main"
+
+    def __post_init__(self):
+        if not self.github_token or not self.runner_key:
+            raise BackgroundError("Configure dedicated POP_LAB_GITHUB_TOKEN and POP_LAB_RUNNER_KEY.")
+        try:
+            Fernet(self.runner_key.encode("ascii"))
+        except (ValueError, UnicodeError):
+            raise BackgroundError("POP_LAB_RUNNER_KEY must be a valid Fernet key.") from None
+        if not re.fullmatch(r"[\w.-]+/[\w.-]+", self.repository):
+            raise BackgroundError("Invalid P.O.P background repository.")
+        if self.branch in {"main", "master", self.ref} or not re.fullmatch(r"[\w./-]+", self.branch) or ".." in self.branch:
+            raise BackgroundError("Use a dedicated P.O.P data branch, never the application branch.")
+
+    @classmethod
+    def from_runtime(cls, secrets=None):
+        env_token = str(os.environ.get("POP_LAB_GITHUB_TOKEN") or "").strip()
+        env_key = str(os.environ.get("POP_LAB_RUNNER_KEY") or "").strip()
+        if env_token and env_key:
+            return cls(env_token, env_key)
+        if secrets is None:
+            try:
+                import streamlit as st
+                secrets = dict(st.secrets)
+            except Exception:
+                secrets = {}
+        try:
+            section = secrets.get("pop_lab", {})
+            token = str(env_token or secrets.get("POP_LAB_GITHUB_TOKEN") or section.get("github_token") or "").strip()
+            key = str(env_key or secrets.get("POP_LAB_RUNNER_KEY") or section.get("runner_key") or "").strip()
+        except Exception:
+            raise BackgroundError("Invalid P.O.P background configuration.") from None
+        if not token and not key:
+            return None
+        return cls(token, key)
+
+
+class BackgroundStore:
+    def __init__(self, config: BackgroundConfig, session=None):
+        self.config = config
+        self.http = session or requests.Session()
+        self.cipher = Fernet(config.runner_key.encode("ascii"))
+        self._cache: dict[str, tuple[float, dict]] = {}
+        self._conditional_reads = {}
+
+    def scope_for(self, vaultkey: str) -> str:
+        if not vaultkey or vaultkey == "default":
+            raise BackgroundError("Unlock the terminal before using durable scans.")
+        return hmac.new(base64.urlsafe_b64decode(self.config.runner_key),
+                        b"pop-owner-v1:" + str(vaultkey).encode(), hashlib.sha256).hexdigest()
+
+    def _api(self, method, suffix, *, conditional_etag=None, **kwargs):
+        headers = {"Authorization": "Bearer " + self.config.github_token,
+                   "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2026-03-10"}
+        if conditional_etag:
+            headers["If-None-Match"] = conditional_etag
+        try:
+            response = self.http.request(method, "https://api.github.com/repos/" + self.config.repository + suffix,
+                headers=headers, timeout=(5, 45), allow_redirects=False, **kwargs)
+        except requests.RequestException:
+            raise BackgroundError("GitHub background service is unavailable; previous checkpoints are preserved.") from None
+        if response.status_code not in {200, 201, 204, 304, 404, 409, 422}:
+            raise BackgroundError(f"GitHub background access failed (HTTP {response.status_code}); check dedicated token permissions.")
+        return response
+
+    def _path(self, path):
+        if not isinstance(path, str) or not path.startswith(_PREFIX) or ".." in path or not re.fullmatch(r"[a-zA-Z0-9/_.-]+", path):
+            raise BackgroundError("Invalid durable document path.")
+        return path
+
+    @staticmethod
+    def _json(response):
+        try:
+            value = response.json()
+            if not isinstance(value, dict):
+                raise ValueError
+            return value
+        except (ValueError, TypeError):
+            raise BackgroundError("GitHub returned an invalid background-service response.") from None
+
+    def _read(self, path, ref=None, *, conditional=False):
+        path = self._path(path)
+        cached = self._conditional_reads.get(path) if conditional and ref is None else None
+        result = self._api("GET", "/contents/" + path, params={"ref": ref or self.config.branch},
+                           conditional_etag=cached[0] if cached else None)
+        if result.status_code == 304:
+            if cached is None:
+                raise BackgroundError("Conditional scan state has no verified local value.")
+            return json.loads(_canonical(cached[1])), cached[2]
+        if result.status_code == 404:
+            return None, None
+        record = self._json(result)
+        if record.get("encoding") != "base64" or not record.get("content"):
+            record = self._json(self._api("GET", "/git/blobs/" + str(record.get("sha", ""))))
+        try:
+            encrypted = base64.b64decode(record["content"])
+            if len(encrypted) > _MAX_DOCUMENT:
+                raise ValueError
+            envelope = json.loads(self.cipher.decrypt(encrypted))
+            if envelope.get("format") != "pop-lab-fernet-v1" or envelope.get("path") != path:
+                raise ValueError
+            data, sha = envelope["data"], record.get("sha")
+            etag = getattr(result, "headers", {}).get("ETag")
+            if conditional and ref is None and etag:
+                self._conditional_reads[path] = (etag, json.loads(_canonical(data)), sha)
+            return data, sha
+        except (ValueError, KeyError, InvalidToken, TypeError):
+            raise BackgroundError("Durable scan document failed authentication or format validation.") from None
+
+    def load_document(self, path):
+        return self._read(path)[0]
+
+    def _write(self, path, data, sha=None):
+        path = self._path(path)
+        data = json.loads(_canonical(data))
+        payload = self.cipher.encrypt(_canonical({"format": "pop-lab-fernet-v1", "path": path, "data": data}))
+        if len(payload) > _MAX_DOCUMENT:
+            raise BackgroundError("Durable checkpoint reached its size budget; retain the last verified checkpoint.")
+        body = {"message": "Update encrypted P.O.P scan state", "branch": self.config.branch,
+                "content": base64.b64encode(payload).decode()}
+        if sha:
+            body["sha"] = sha
+        result = self._api("PUT", "/contents/" + path, json=body)
+        if result.status_code in {409, 422}:
+            return False
+        if result.status_code not in {200, 201}:
+            raise BackgroundError("Create the dedicated pop-lab-data branch before starting scans.")
+        commit = (self._json(result).get("commit") or {}).get("sha")
+        if not isinstance(commit, str) or not re.fullmatch(r"[a-f0-9]{40}", commit):
+            raise BackgroundError("GitHub did not verify the durable write commit.")
+        restored = self._read(path, ref=commit)[0]
+        if restored != data:
+            raise BackgroundError("Durable checkpoint read-back verification failed.")
+        return True
+
+    def save_document(self, path, data):
+        for _ in range(4):
+            _, sha = self._read(path)
+            if self._write(path, data, sha):
+                return data
+        raise BackgroundError("Durable state changed concurrently; retry safely.")
+
+    def ensure_document(self, path, data):
+        """Content-addressed source documents are immutable, including on retry."""
+        for _ in range(4):
+            current, _ = self._read(path)
+            if current is not None:
+                if current != data:
+                    raise BackgroundError("Immutable source object does not match its content address.")
+                return
+            if self._write(path, data):
+                return
+        raise BackgroundError("Raw source object publication conflicted; retry safely.")
+
+    def append_raw_cache(self, manifest, shards):
+        def append(m):
+            self._same_job(m, manifest)
+            if not manifest.get("lease") or m.get("lease") != manifest.get("lease"):
+                raise BackgroundError("Raw cache worker lease was replaced.")
+            pointers = list(m.get("raw_cache", []))
+            present = {item["path"] for item in pointers}
+            pointers.extend(item for item in shards if item["path"] not in present)
+            uncached = m.get("raw_cache_uncached_reads", 0)
+            return {**m, "raw_cache": pointers,
+                    "raw_cache_count": sum(p["reads"] for p in pointers)+uncached,
+                    "raw_cache_bytes": sum(p["bytes"] for p in pointers),
+                    "raw_cache_gaps": sum(p["gaps"] for p in pointers)+uncached, "raw_cache_pending": 0}
+        return self._mutate_manifest(manifest["job_id"], append)
+
+    def source_backlog(self, manifest, symbol=""):
+        """Yield verified original source reads for audit; never reprice from them."""
+        symbol = str(symbol).strip().upper()
+        if symbol and not re.fullmatch(r"[A-Z][A-Z0-9.-]{0,11}", symbol):
+            raise BackgroundError("Choose one exact ticker for the raw source archive.")
+        current = self.get_manifest(manifest["job_id"])
+        if not current or current.get("scope") != manifest.get("scope"):
+            raise BackgroundError("Raw source backlog belongs to another terminal scope.")
+        allowed = {p["path"]: p for p in current.get("raw_cache", [])}
+        for pointer in manifest.get("raw_cache", []):
+            if allowed.get(pointer.get("path")) != pointer:
+                raise BackgroundError("Raw receipt pointer is not part of the verified job history.")
+            if symbol and "symbols" in pointer and symbol not in pointer["symbols"]:
+                continue
+            try:
+                yield from self._source_shard(manifest, pointer, symbol)
+            except (KeyError, IndexError, AttributeError, TypeError, ValueError, OverflowError, zlib.error):
+                raise BackgroundError("Raw source backlog failed integrity validation.") from None
+
+    def _source_shard(self, manifest, pointer, symbol):
+        expected_path = self._job_path(manifest["job_id"], "raw-"+str(pointer["generation"])+"-"+pointer["sha256"])
+        if pointer["path"] != expected_path:
+            raise BackgroundError("Raw receipt path failed content-address validation.")
+        document = self.load_document(pointer["path"])
+        if (not isinstance(document, dict) or document.get("schema") not in {1, 2}
+                or hashlib.sha256(_canonical(document)).hexdigest() != pointer["sha256"]
+                or document.get("job_id") != manifest["job_id"] or document.get("scope") != manifest["scope"]
+                or document.get("generation") != pointer["generation"]
+                or document["generation"] > manifest["generation"]
+                or sum(r.get("read_count", 1) for r in document["receipts"]) != pointer["reads"]
+                or sum(r.get("response_bytes", 0) for r in document["receipts"]) != pointer["bytes"]
+                or sum(r.get("read_count", 1) for r in document["receipts"] if r["cache_status"] == "gap") != pointer["gaps"]):
+            raise BackgroundError("Raw source receipt shard failed integrity validation.")
+        payload_cache = {}
+        for receipt in document["receipts"]:
+            if (receipt["schema"] != 1 or receipt["provider"] != "E*TRADE" or receipt["api_version"] != "market-v1"
+                    or (receipt["operation"] not in {"quote", "expirations", "chain"}
+                        and not (receipt["cache_status"] == "gap" and receipt["operation"] == "unknown"))
+                    or receipt["cache_status"] not in {"captured", "gap"}):
+                raise BackgroundError("Raw source receipt has an unsupported schema or provider.")
+            if datetime.fromisoformat(receipt["read_completed_at"]).utcoffset() is None:
+                raise BackgroundError("Raw source receipt timestamp has no timezone.")
+            symbols = receipt.get("symbols", _market_symbols(receipt["arguments"]))
+            if symbol and symbol not in symbols:
+                continue
+            output = {**receipt, "job_id": manifest["job_id"], "generation": document["generation"],
+                      "signature": document["signature"]}
+            if receipt.get("cache_status") == "captured":
+                if not re.fullmatch(r"[a-f0-9]{64}", receipt["response_sha256"]):
+                    raise BackgroundError("Raw source response identity is invalid.")
+                if document["schema"] == 2:
+                    obj = document["objects"].get(receipt["response_sha256"])
+                else:
+                    obj = self.load_document(_RAW_PREFIX + "objects/" + receipt["response_sha256"] + ".enc")
+                if (not obj or obj.get("schema") != 1 or obj.get("response_sha256") != receipt["response_sha256"]
+                        or obj.get("provider") != "E*TRADE" or obj.get("api_version") != "market-v1"
+                        or obj.get("codec") != "zlib-json" or obj.get("uncompressed_bytes") != receipt.get("response_bytes")
+                        or not 0 <= obj.get("uncompressed_bytes", _RAW_LIMIT+1) <= _RAW_LIMIT):
+                    raise BackgroundError("Raw response object failed validation.")
+                compressed = bytearray()
+                for part in obj["chunks"]:
+                    if not re.fullmatch(r"[a-f0-9]{64}", part["sha256"]):
+                        raise BackgroundError("Raw source chunk identity is invalid.")
+                    if document["schema"] == 2:
+                        bundle_sha = part["bundle_sha256"]
+                        if (not re.fullmatch(r"[a-f0-9]{64}", bundle_sha)
+                                or part["path"] != _RAW_PREFIX+"bundles/"+bundle_sha+".enc"):
+                            raise BackgroundError("Raw payload bundle identity is invalid.")
+                        if part["path"] not in payload_cache:
+                            bundle = self.load_document(part["path"])
+                            if (bundle.get("schema") != 2 or bundle.get("kind") != "payload"
+                                    or bundle.get("provider") != "E*TRADE" or bundle.get("api_version") != "market-v1"
+                                    or len(_canonical(bundle)) > 3*1024*1024
+                                    or hashlib.sha256(_canonical(bundle)).hexdigest() != bundle_sha):
+                                raise BackgroundError("Raw payload bundle failed canonical integrity validation.")
+                            payload_cache.clear()
+                            payload_cache[part["path"]] = bundle
+                        chunk = {"schema": 1, "sha256": part["sha256"],
+                                 "data": payload_cache[part["path"]]["chunks"][part["sha256"]]}
+                    else:
+                        if part["path"] != _RAW_PREFIX+"chunks/"+part["sha256"]+".enc":
+                            raise BackgroundError("Raw source chunk path is invalid.")
+                        chunk = self.load_document(part["path"])
+                    raw = base64.b64decode(chunk["data"], validate=True)
+                    if (chunk.get("schema") != 1 or chunk.get("sha256") != part["sha256"]
+                            or hashlib.sha256(raw).hexdigest() != part["sha256"]):
+                        raise BackgroundError("Raw source chunk failed its canonical hash.")
+                    compressed.extend(raw)
+                    if len(compressed) > _RAW_LIMIT*2:
+                        raise BackgroundError("Compressed source object exceeds its bounded budget.")
+                decoder = zlib.decompressobj()
+                raw = decoder.decompress(bytes(compressed), _RAW_LIMIT+1)
+                if (not decoder.eof or decoder.unused_data or len(compressed) != obj["compressed_bytes"]
+                        or len(raw) != obj["uncompressed_bytes"]
+                        or hashlib.sha256(raw).hexdigest() != receipt["response_sha256"]):
+                    raise BackgroundError("Raw response failed canonical SHA256 validation.")
+                output["response"] = json.loads(raw)
+            yield output
+
+    def _update_document(self, path, callback, initial):
+        for _ in range(4):
+            current, sha = self._read(path)
+            updated = callback(current if current is not None else initial)
+            if self._write(path, updated, sha):
+                return updated
+        raise BackgroundError("Durable state changed concurrently; retry safely.")
+
+    def _mutate_manifest(self, job_id, callback):
+        path = self._job_path(job_id, "manifest")
+        for _ in range(4):
+            manifest, sha = self._read(path)
+            if not manifest:
+                raise BackgroundError("Background job was not found.")
+            updated = callback(dict(manifest))
+            updated["updated_at"] = _now().isoformat()
+            if self._write(path, updated, sha):
+                self._cache.pop(job_id, None)
+                return json.loads(_canonical(updated))
+        raise BackgroundError("Background job changed concurrently; retry safely.")
+
+    @staticmethod
+    def _job_path(job_id, name):
+        return _PREFIX + "jobs/" + _job_id(job_id) + "/" + name + ".enc"
+
+    def _dispatch(self, job_id):
+        result = self._api("POST", "/actions/workflows/" + self.config.workflow + "/dispatches",
+                           json={"ref": self.config.ref, "inputs": {"job_id": _job_id(job_id)}})
+        if result.status_code not in {200, 204}:
+            raise BackgroundError("P.O.P Actions workflow is unavailable on the configured application branch.")
+        if result.status_code == 200:
+            data = self._json(result)
+            run_id = data.get("workflow_run_id") or data.get("id")
+            if not run_id:
+                match = re.search(r"/actions/runs/(\d+)", str(data.get("run_url", "")))
+                run_id = match[1] if match else None
+            if run_id is not None and str(run_id).isdigit():
+                return "https://github.com/" + self.config.repository + "/actions/runs/" + str(run_id)
+        return ""
+
+    def _record_dispatch(self, manifest):
+        url = self._dispatch(manifest["job_id"])
+        def dispatched(m):
+            self._same_job(m, manifest)
+            return {**m, "run_url": url, "dispatch_pending": False}
+        return self._mutate_manifest(manifest["job_id"], dispatched)
+
+    def get_manifest(self, job_id, vaultkey=None, *, revalidate=False):
+        manifest = self._read(self._job_path(job_id, "manifest"), conditional=revalidate)[0]
+        if manifest and manifest.get("job_id") != job_id:
+            raise BackgroundError("Durable manifest identity does not match its encrypted path.")
+        if manifest and vaultkey is not None and manifest.get("scope") != self.scope_for(vaultkey):
+            raise BackgroundError("Background job belongs to a different terminal scope.")
+        return manifest
+
+    def submit(self, symbols, settings, credentials, vaultkey):
+        symbols = list(dict.fromkeys(str(s).strip().upper() for s in symbols))
+        if not 1 <= len(symbols) <= 1000 or any(not re.fullmatch(r"[A-Z][A-Z0-9.-]{0,11}", s) for s in symbols):
+            raise BackgroundError("Select 1 to 1,000 valid tickers for the background scan.")
+        required = ("consumer_key", "consumer_secret", "oauth_token", "oauth_token_secret")
+        if not isinstance(credentials, dict) or not all(isinstance(credentials.get(k), str) and credentials[k] for k in required):
+            raise BackgroundError("Connect E*TRADE before starting an Actions scan.")
+        if any(any(word in str(key).lower() for word in ("token", "secret", "password", "credential")) for key in settings):
+            raise BackgroundError("Scan settings must not contain credentials.")
+        try:
+            issued = float(credentials.get("issued_at") or time.time())
+            issued_et = datetime.fromtimestamp(issued, ZoneInfo("America/New_York"))
+        except (TypeError, ValueError, OverflowError):
+            raise BackgroundError("E*TRADE authorization issue time is invalid.") from None
+        expires = datetime.combine(issued_et.date()+timedelta(days=1), datetime.min.time(), ZoneInfo("America/New_York"))
+        if expires <= _now() or issued > time.time():
+            raise BackgroundError("E*TRADE authorization has expired; reconnect before starting a new job.")
+        scope, job_id = self.scope_for(vaultkey), uuid.uuid4().hex
+        signature = criteria_signature(symbols, settings)
+        request = {"schema": 1, "job_id": job_id, "scope": scope, "symbols": symbols, "settings": settings,
+                   "engine_schema": ENGINE_SCHEMA, "model_version": MODEL_VERSION,
+                   "credentials": {k: credentials[k] for k in required}, "environment": credentials.get("environment", "live"),
+                   "expires_at": expires.astimezone(timezone.utc).isoformat(), "signature": signature}
+        manifest = {"job_id": job_id, "scope": scope, "generation": 1, "signature": signature,
+                    "engine_schema": ENGINE_SCHEMA, "model_version": MODEL_VERSION,
+                    "settings": dict(settings), "symbols": list(symbols),
+                    "status": "queued", "summary": {}, "created_at": _now().isoformat(), "updated_at": _now().isoformat(),
+                    "run_url": "", "checkpoint": None, "discovery": None, "error": "", "cancel_requested": False,
+                    "expires_at": request["expires_at"]}
+        manifest.update(raw_cache=[], raw_cache_count=0, raw_cache_bytes=0, raw_cache_gaps=0, raw_cache_pending=0)
+        manifest["dispatch_pending"] = True
+        manifest["dispatched_at"] = datetime.fromtimestamp(int(time.time()), timezone.utc).isoformat()
+        index_path = _PREFIX + "owners/" + scope + ".enc"
+        def reserve(index):
+            index = dict(index)
+            active = dict(index.get("active", {}))
+            previous = active.get(signature)
+            if previous:
+                existing = self.get_manifest(previous["job_id"])
+                if ((existing is None and datetime.fromisoformat(previous["until"]) > _now())
+                        or (existing and existing.get("signature") == signature and existing["status"] in {"queued", "discovering", "running"}
+                            and datetime.fromisoformat(existing["expires_at"]) > _now())):
+                    raise BackgroundError("A matching scan is already queued or active; reload its saved status.")
+            active[signature] = {"job_id": job_id, "until": (_now()+timedelta(minutes=3)).isoformat()}
+            return {"jobs": [job_id, *[j for j in index.get("jobs", []) if j != job_id]], "active": active}
+        self._update_document(index_path, reserve, {"jobs": []})
+        try:
+            self.save_document(self._job_path(job_id, "request"), request)
+            self.save_document(self._job_path(job_id, "manifest"), manifest)
+        except BackgroundError:
+            def release(index):
+                active = dict(index.get("active", {}))
+                if (active.get(signature) or {}).get("job_id") == job_id:
+                    active.pop(signature, None)
+                return {**index, "active": active, "jobs": [j for j in index.get("jobs", []) if j != job_id]}
+            try:
+                self._update_document(index_path, release, {"jobs": []})
+            except BackgroundError:
+                pass
+            raise
+        try:
+            manifest = self._record_dispatch(manifest)
+        except BackgroundError as exc:
+            def failed(m):
+                self._same_job(m, manifest)
+                return {**m, "status": "failed", "error": str(exc)}
+            manifest = self._mutate_manifest(job_id, failed)
+            raise
+        return manifest
+
+    def list_history(self, vaultscope, limit=30, offset=0):
+        if (not isinstance(limit, int) or not 1 <= limit <= 100
+                or not isinstance(offset, int) or offset < 0):
+            raise BackgroundError("History pages require 1 to 100 runs and a nonnegative offset.")
+        scope = self.scope_for(vaultscope)
+        index = self.load_document(_PREFIX + "owners/" + scope + ".enc") or {"jobs": []}
+        return [m for job in index["jobs"][offset:offset+limit] if (m := self.get_manifest(job, vaultscope))]
+
+    def history_count(self, vaultscope):
+        scope = self.scope_for(vaultscope)
+        index = self.load_document(_PREFIX + "owners/" + scope + ".enc") or {"jobs": []}
+        return len(index["jobs"])
+
+    def latest(self, vaultscope):
+        scope = self.scope_for(vaultscope)
+        index = self.load_document(_PREFIX + "owners/" + scope + ".enc") or {"jobs": []}
+        for job_id in index["jobs"]:
+            manifest = self.get_manifest(job_id, vaultscope)
+            if manifest:
+                return manifest
+        return None
+
+    def poll(self, manifest):
+        job_id = _job_id(manifest["job_id"])
+        cached = self._cache.get(job_id)
+        if cached and time.monotonic()-cached[0] < 5:
+            return cached[1]
+        latest = self.get_manifest(job_id)
+        if not latest or latest.get("scope") != manifest.get("scope"):
+            raise BackgroundError("Background job scope changed.")
+        if latest["status"] in {"queued", "discovering", "running"}:
+            latest = self._runner_status(latest)
+        self._cache[job_id] = (time.monotonic(), latest)
+        return latest
+
+    def _runner_status(self, manifest):
+        match = re.search(r"/actions/runs/(\d+)$", manifest.get("run_url", ""))
+        run = None
+        if match:
+            response = self._api("GET", "/actions/runs/" + match[1])
+            run = self._json(response) if response.status_code == 200 else None
+        elif (_now()-datetime.fromisoformat(manifest.get("dispatched_at", manifest["created_at"]))).total_seconds() > 20:
+            response = self._api("GET", "/actions/workflows/" + self.config.workflow + "/runs",
+                                 params={"event": "workflow_dispatch", "per_page": 30})
+            if response.status_code == 200:
+                run = next((r for r in self._json(response).get("workflow_runs", [])
+                            if r.get("display_title") == "P.O.P research " + manifest["job_id"]
+                            and str(r.get("id")) not in manifest.get("previous_run_ids", [])
+                            and datetime.fromisoformat(r["created_at"].replace("Z", "+00:00")) >=
+                                datetime.fromisoformat(manifest.get("dispatched_at", manifest["created_at"]))), None)
+        if run and run.get("status") == "completed":
+            def stopped(m):
+                self._same_job(m, manifest)
+                if m["status"] not in {"queued", "discovering", "running"}:
+                    return m
+                return {**m, "status": "partial" if m.get("checkpoint") else "failed", "lease": "",
+                        "run_url": run.get("html_url", m.get("run_url", "")),
+                        "error": "Actions stopped before final publication; the last verified checkpoint remains available."}
+            return self._mutate_manifest(manifest["job_id"], stopped)
+        return manifest
+
+    def cancel(self, manifest):
+        def stop(m):
+            self._same_job(m, manifest)
+            return {**m, "cancel_requested": True,
+                    "status": "cancelled" if m["status"] == "queued" else m["status"]}
+        return self._mutate_manifest(manifest["job_id"], stop)
+
+    @staticmethod
+    def _same_job(current, supplied):
+        if any(current.get(key) != supplied.get(key) for key in ("scope", "signature", "generation")):
+            raise BackgroundError("Background job scope or generation changed; reload its status.")
+
+    def resume(self, manifest, *, depth=None):
+        request = self.load_document(self._job_path(manifest["job_id"], manifest.get("request", "request")))
+        _check_version(request)
+        _check_version(manifest)
+        if str(manifest.get("error", "")).startswith("E*TRADE authorization rejected"):
+            raise BackgroundError("Reconnect E*TRADE and submit a new scan; rejected credentials cannot resume market reads.")
+        if datetime.fromisoformat(request["expires_at"]) <= _now():
+            raise BackgroundError("E*TRADE authorization expired; reconnect and submit a new scan. Saved results remain available.")
+        promoted = None
+        if depth is not None:
+            if depth != "Deep" or request["settings"].get("scan_depth", "Deep") != "Quick" or not manifest.get("checkpoint"):
+                raise BackgroundError("Only a saved Quick checkpoint can continue into Deep coverage.")
+            settings = {**request["settings"], "scan_depth": "Deep"}
+            promoted = {**request, "settings": settings, "signature": criteria_signature(request["symbols"], settings)}
+            name = "request-" + uuid.uuid4().hex
+            self.save_document(self._job_path(manifest["job_id"], name), promoted)
+        next_request = promoted or request
+        index_path = _PREFIX + "owners/" + manifest["scope"] + ".enc"
+        def reserve_resume(index):
+            active = dict(index.get("active", {}))
+            existing = active.get(next_request["signature"])
+            if existing and existing["job_id"] != manifest["job_id"]:
+                other = self.get_manifest(existing["job_id"])
+                if (other is None or (other.get("signature") == next_request["signature"]
+                                      and other["status"] in {"queued", "discovering", "running"})):
+                    raise BackgroundError("A matching scan is already queued or active.")
+            active[next_request["signature"]] = {"job_id": manifest["job_id"], "until": next_request["expires_at"]}
+            return {**index, "active": active}
+        self._update_document(index_path, reserve_resume, {"jobs": [manifest["job_id"]]})
+        def restart(m):
+            self._same_job(m, manifest)
+            if m["status"] in {"queued", "discovering", "running"}:
+                raise BackgroundError("This background scan is already active.")
+            update = {**m, "generation": m["generation"]+1, "status": "queued", "cancel_requested": False,
+                      "error": "", "lease": "", "run_url": "",
+                      "dispatch_pending": True,
+                      "dispatched_at": datetime.fromtimestamp(int(time.time()), timezone.utc).isoformat()}
+            old_run = re.search(r"/actions/runs/(\d+)$", m.get("run_url", ""))
+            update["previous_run_ids"] = [*m.get("previous_run_ids", []), *([old_run[1]] if old_run else [])][-30:]
+            if promoted:
+                update.update(request=name, settings=promoted["settings"], signature=promoted["signature"],
+                    promotion={"signature": m["signature"], "scan_signature": m["scan_signature"],
+                               "settings": m["settings"]})
+            return update
+        updated = self._mutate_manifest(manifest["job_id"], restart)
+        try:
+            updated = self._record_dispatch(updated)
+        except BackgroundError as exc:
+            def failed(m):
+                self._same_job(m, updated)
+                return {**m, "status": "failed", "error": str(exc)}
+            self._mutate_manifest(updated["job_id"], failed)
+            raise
+        return updated
+
+    def restore_job(self, manifest):
+        if not manifest.get("checkpoint"):
+            return None
+        _check_version(manifest)
+        current = self.get_manifest(manifest["job_id"])
+        if not current or current.get("scope") != manifest.get("scope") or current.get("signature") != manifest.get("signature"):
+            raise BackgroundError("Checkpoint belongs to a different background job scope.")
+        data = self.load_document(self._job_path(manifest["job_id"], manifest["checkpoint"]))
+        _check_version(data or {})
+        promotion = manifest.get("promotion") or {}
+        expected_signature = promotion.get("signature", manifest["signature"])
+        expected_scan = promotion.get("scan_signature", manifest.get("scan_signature"))
+        if not data or data.get("signature") != expected_signature:
+            raise BackgroundError("Checkpoint criteria do not match this scan.")
+        try:
+            packed = base64.b64decode(data["sqlite"])
+            decoder = zlib.decompressobj()
+            raw = decoder.decompress(packed, 150_000_001)
+            if len(raw) > 150_000_000 or not decoder.eof:
+                raise ValueError
+            directory = Path(tempfile.mkdtemp(prefix="pop-background-"))
+            directory.chmod(0o700)
+            path = directory / "scan.sqlite"
+            path.write_bytes(raw)
+            path.chmod(0o600)
+            with sqlite3.connect(path) as connection:
+                if connection.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                    raise ValueError
+            job = ScanJob(str(path), data["generation"])
+            if not job.valid() or job.signature() != data.get("scan_signature") or data.get("scan_signature") != expected_scan:
+                raise ValueError
+            if promotion:
+                previous = dict(promotion["settings"])
+                if previous.get("scan_depth") != "Quick" or {**previous, "scan_depth": "Deep"} != manifest["settings"]:
+                    raise ValueError
+            return job
+        except (ValueError, KeyError, sqlite3.Error, zlib.error):
+            raise BackgroundError("Durable SQLite checkpoint failed validation.") from None
+
+    def log_text(self, manifest):
+        if not manifest.get("log"):
+            return ""
+        data = self.load_document(self._job_path(manifest["job_id"], manifest["log"]))
+        return str((data or {}).get("text", ""))
+
+    def checkpoint(self, manifest, job, log_text, **updates):
+        _check_version(manifest)
+        settings = dict(manifest["settings"])
+        settings.pop("universe_mode", None)
+        expected = job_signature(manifest.get("resolved_symbols", manifest["symbols"]), settings)
+        if job.signature() != expected:
+            raise BackgroundError("SQLite checkpoint belongs to different scan criteria.")
+        with tempfile.TemporaryDirectory(prefix="pop-checkpoint-") as directory:
+            path = Path(directory) / "snapshot.sqlite"
+            with job._connect() as source, sqlite3.connect(path) as target:
+                source.backup(target)
+            data = {"signature": manifest["signature"], "generation": job.generation, "scan_signature": expected,
+                    "engine_schema": ENGINE_SCHEMA, "model_version": MODEL_VERSION,
+                    "sqlite": base64.b64encode(zlib.compress(path.read_bytes(), 6)).decode()}
+        name = "checkpoint-" + uuid.uuid4().hex
+        log_name = "log-" + uuid.uuid4().hex
+        self.save_document(self._job_path(manifest["job_id"], name), data)
+        self.save_document(self._job_path(manifest["job_id"], log_name), {"text": log_text})
+        def progress(m):
+            self._same_job(m, manifest)
+            if m.get("lease") != manifest.get("lease"):
+                raise BackgroundError("Background scan generation was replaced.")
+            return {**m, **updates, "checkpoint": name, "log": log_name, "promotion": None,
+                    "scan_signature": expected, "summary": job.summary()}
+        return self._mutate_manifest(manifest["job_id"], progress)
+
+
+class RawMarketRecorder:
+    """Bounded private spool of original market responses and immutable receipts."""
+    _SENSITIVE = {"oauth", "oauthtoken", "oauthtokensecret", "accesstoken", "authorization", "headers",
+                  "consumerkey", "consumersecret", "password", "credentials", "account", "accounts",
+                  "accountid", "accountidkey", "accountnumber", "cookies", "cookie"}
+
+    def __init__(self, store, manifest, secrets=(), *, shard_bytes=1024*1024, spool_bytes=64*1024*1024):
+        self.store, self.manifest = store, manifest
+        self.secrets = tuple(token for value in secrets if value
+                             for token in {str(value).encode(), _canonical(str(value))[1:-1]})
+        self.shard_bytes, self.spool_limit = min(1024*1024, max(1024, shard_bytes)), spool_bytes
+        self.directory = tempfile.TemporaryDirectory(prefix="pop-raw-spool-")
+        self.path = Path(self.directory.name)
+        self.path.chmod(0o700)
+        self.receipts, self.shards, self.objects, self.chunks = [], [], {}, {}
+        self.buffer_bytes = self.spool_size = 0
+        self.unspooled = 0
+
+    @classmethod
+    def _sensitive(cls, value):
+        if isinstance(value, dict):
+            return any((name := re.sub(r"[^a-z0-9]", "", str(key).lower())) in cls._SENSITIVE
+                       or name.startswith(("oauth", "account", "credential")) or name.endswith(("secret", "password"))
+                       or cls._sensitive(item)
+                       for key, item in value.items())
+        return isinstance(value, list) and any(cls._sensitive(item) for item in value)
+
+    @property
+    def pending_count(self):
+        return self.unspooled + sum(r.get("read_count", 1) for r in self.receipts) + sum(count for _, count in self.shards)
+
+    def record(self, operation, arguments, response, completed_at, error_type=None):
+        if operation not in {"quote", "expirations", "chain"}:
+            return
+        if self.pending_count >= 10000:
+            self.unspooled += 1
+            return
+        receipt = {"schema": 1, "provider": "E*TRADE", "api_version": "market-v1", "operation": operation,
+                   "arguments": arguments, "read_completed_at": completed_at, "read_id": uuid.uuid4().hex,
+                   "cache_status": "gap", "reason": "read_failed" if error_type else "source_refused"}
+        try:
+            args = _canonical(arguments)
+            if len(args) > 16384 or self._sensitive(arguments) or any(secret in args for secret in self.secrets):
+                receipt["arguments"] = {"refused": True}
+            else:
+                receipt["symbols"] = _market_symbols(arguments)
+            if receipt["arguments"].get("refused"):
+                pass
+            elif error_type:
+                receipt["error_type"] = error_type
+            else:
+                raw = _canonical(response)
+                if len(raw) > _RAW_LIMIT or self._sensitive(response) or any(secret in raw for secret in self.secrets):
+                    receipt["reason"] = "sensitive_or_oversize_source"
+                else:
+                    digest = hashlib.sha256(raw).hexdigest()
+                    compressed = zlib.compress(raw, 6)
+                    if self.spool_size+len(compressed) > self.spool_limit:
+                        receipt["reason"] = "raw_spool_budget"
+                    else:
+                        parts = []
+                        for offset in range(0, len(compressed), self.shard_bytes):
+                            part = compressed[offset:offset+self.shard_bytes]
+                            sha = hashlib.sha256(part).hexdigest()
+                            if sha not in self.chunks:
+                                path = self.path / (sha + ".bin")
+                                path.write_bytes(part)
+                                path.chmod(0o600)
+                                self.chunks[sha] = path
+                                self.spool_size += len(part)
+                            parts.append({"sha256": sha, "path": _RAW_PREFIX+"chunks/"+sha+".enc"})
+                        self.objects[digest] = {"schema": 1, "provider": "E*TRADE", "api_version": "market-v1",
+                            "codec": "zlib-json", "response_sha256": digest, "uncompressed_bytes": len(raw),
+                            "compressed_bytes": len(compressed), "chunks": parts}
+                        receipt.update(cache_status="captured", response_sha256=digest, response_bytes=len(raw))
+                        receipt.pop("reason", None)
+        except Exception:
+            receipt["arguments"] = {"unavailable": True}
+            receipt["reason"] = "source_encoding_or_spool_failure"
+        try:
+            size = len(_canonical(receipt))
+            if self.receipts and self.buffer_bytes+size > self.shard_bytes:
+                self._seal()
+            self.receipts.append(receipt)
+            self.buffer_bytes += size
+        except Exception:
+            # Caching must not transform a successful market read into a broker
+            # failure. Preserve a bounded, explicit count if the spool fails.
+            self.unspooled += 1
+
+    def _seal(self):
+        if not self.receipts:
+            return
+        document = {"schema": 1, "job_id": self.manifest["job_id"], "scope": self.manifest["scope"],
+                    "generation": self.manifest["generation"], "signature": self.manifest["signature"],
+                    "receipts": self.receipts}
+        path = self.path / ("receipts-"+uuid.uuid4().hex+".json")
+        path.write_bytes(_canonical(document))
+        path.chmod(0o600)
+        self.shards.append((path, sum(r.get("read_count", 1) for r in self.receipts)))
+        self.receipts, self.buffer_bytes = [], 0
+
+    def flush(self, manifest):
+        try:
+            return self._flush(manifest)
+        except BackgroundError:
+            raise
+        except Exception:
+            raise BackgroundError("Raw source cache could not be verified or published.") from None
+
+    def _flush(self, manifest):
+        if not self.pending_count:
+            return manifest
+        current = self.store.get_manifest(manifest["job_id"])
+        self.store._same_job(current, manifest)
+        if current.get("lease") != manifest.get("lease") or not manifest.get("lease"):
+            raise BackgroundError("Raw cache worker lease was replaced.")
+        if self.unspooled:
+            self.receipts.append({"schema": 1, "provider": "E*TRADE", "api_version": "market-v1", "operation": "unknown",
+                "arguments": {"unavailable": True}, "read_completed_at": _now().isoformat(),
+                "read_id": uuid.uuid4().hex, "read_count": self.unspooled, "cache_status": "gap",
+                "reason": "receipt_budget_or_spool_failure", "timestamp_basis": "gap_report_time"})
+            self.unspooled = 0
+        try:
+            self._seal()
+        except OSError:
+            raise BackgroundError("Raw source receipt spool could not be published.") from None
+        # Pack many independently hashed responses into bounded payload bundles.
+        # Publication costs scale with bytes/checkpoints, not broker read count.
+        locations, payloads, payload_bytes = {}, {}, 0
+        def publish_payload():
+            if not payloads:
+                return
+            document = {"schema": 2, "kind": "payload", "provider": "E*TRADE",
+                        "api_version": "market-v1", "chunks": dict(payloads)}
+            digest = hashlib.sha256(_canonical(document)).hexdigest()
+            remote = _RAW_PREFIX+"bundles/"+digest+".enc"
+            self.store.ensure_document(remote, document)
+            for sha in payloads:
+                locations[sha] = {"sha256": sha, "path": remote, "bundle_sha256": digest}
+        for sha, path in sorted(self.chunks.items()):
+            raw = path.read_bytes()
+            if payloads and payload_bytes+len(raw) > self.shard_bytes:
+                publish_payload()
+                payloads, payload_bytes = {}, 0
+            payloads[sha] = base64.b64encode(raw).decode()
+            payload_bytes += len(raw)
+        publish_payload()
+        objects = {sha: {**document, "chunks": [locations[part["sha256"]] for part in document["chunks"]]}
+                   for sha, document in self.objects.items()}
+        pointers, receipts, receipt_objects, receipt_bytes = [], [], {}, 0
+        def publish_receipts():
+            if not receipts:
+                return
+            document = {"schema": 2, "job_id": self.manifest["job_id"], "scope": self.manifest["scope"],
+                        "generation": self.manifest["generation"], "signature": self.manifest["signature"],
+                        "receipts": list(receipts), "objects": dict(receipt_objects)}
+            digest = hashlib.sha256(_canonical(document)).hexdigest()
+            remote = self.store._job_path(manifest["job_id"], "raw-"+str(manifest["generation"])+"-"+digest)
+            self.store.ensure_document(remote, document)
+            pointers.append({"path": remote, "sha256": digest, "generation": manifest["generation"], "schema": 2,
+                "reads": sum(r.get("read_count", 1) for r in receipts),
+                "bytes": sum(r.get("response_bytes", 0) for r in receipts),
+                "gaps": sum(r.get("read_count", 1) for r in receipts if r["cache_status"] != "captured"),
+                "symbols": sorted({name for r in receipts for name in r.get("symbols", [])})})
+        for path, _ in self.shards:
+            for receipt in json.loads(path.read_bytes())["receipts"]:
+                sha = receipt.get("response_sha256")
+                obj = objects[sha] if sha else None
+                size = len(_canonical(receipt)) + (len(_canonical(obj)) if obj and sha not in receipt_objects else 0)
+                if receipts and receipt_bytes+size > self.shard_bytes:
+                    publish_receipts()
+                    receipts, receipt_objects, receipt_bytes = [], {}, 0
+                    size = len(_canonical(receipt)) + (len(_canonical(obj)) if obj else 0)
+                receipts.append(receipt)
+                if obj:
+                    receipt_objects[sha] = obj
+                receipt_bytes += size
+        publish_receipts()
+        updated = self.store.append_raw_cache(manifest, pointers)
+        for path in self.path.iterdir():
+            path.unlink()
+        self.shards, self.objects, self.chunks = [], {}, {}
+        self.spool_size = 0
+        return updated
+
+    def close(self):
+        self.directory.cleanup()

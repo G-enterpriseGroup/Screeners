@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import copy
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 import json
 from pathlib import Path
 import unittest
@@ -125,6 +125,82 @@ class PopLabUniverseTests(unittest.TestCase):
             path.read_text.side_effect = OSError("source unavailable")
             with self.assertRaisesRegex(ValueError, "could not be loaded"):
                 universe.sp500_symbols()
+
+    def test_selected_scope_does_not_fetch_and_invalid_modes_fail(self):
+        class NeverRead:
+            def get_quote(self, *args, **kwargs):
+                raise AssertionError("Selected scope must not discover other tickers")
+        result = universe.resolve_scan_universe(NeverRead(), ["aapl", "AAPL", "spy"], "Selected watchlist")
+        self.assertEqual(result["symbols"], ["AAPL", "SPY"])
+        self.assertFalse(result["rows"])
+        with self.assertRaisesRegex(ValueError, "Unknown scan universe"):
+            universe.resolve_scan_universe(None, [], "unrecognized")
+
+    def _discovery_client(self, symbols, *, duplicate=(), missing=(), future=(), no_cap=()):
+        clock = datetime(2026, 12, 16, 12, tzinfo=timezone.utc)
+        class DiscoveryClient:
+            is_offline = False
+            calls = []
+            def _get(self, path, params):
+                self.calls.append((path, params))
+                requested = path.rsplit("/", 1)[1].split(",")
+                records = []
+                for name in reversed(requested):
+                    if name in missing:
+                        continue
+                    index = symbols.index(name)
+                    row = {"Product": {"symbol": name, "securityType": "EQ"},
+                           "dateTimeUTC": int(clock.timestamp()) + (1 if name in future else -3600),
+                           "quoteStatus": "CLOSING", "All": {"lastTrade": 100,
+                               "companyName": name, "marketCap": None if name in no_cap else 1000-index,
+                               "nextEarningDate": ("12/20/2026" if index % 3 == 0 else
+                                                   "02/01/2027" if index % 3 == 1 else "")}}
+                    records.append(row)
+                    if name in duplicate:
+                        records.append(copy.deepcopy(row))
+                return {"QuoteResponse": {"QuoteData": records}}
+        return DiscoveryClient(), clock
+
+    def test_earnings_scope_uses_batched_exact_quotes_and_visible_missing_dates(self):
+        symbols = list(universe.sp500_symbols()[:29])
+        client, clock = self._discovery_client(symbols, duplicate=(symbols[0],), future=(symbols[3],))
+        with patch.object(universe, "sp500_symbols", return_value=tuple(symbols)):
+            result = universe.resolve_scan_universe(client, [], "Upcoming earnings · 30 days", now=clock)
+        self.assertEqual(result["symbols"], sorted(symbols[index] for index in range(6,29,3)))
+        self.assertEqual(len(client.calls), 2)
+        self.assertTrue(all(call[1]["requireEarningsDate"] == "true" for call in client.calls))
+        self.assertTrue(all(len(call[0].rsplit("/",1)[1].split(",")) <= 25 for call in client.calls))
+        self.assertTrue(all(row["status"] == "NOT LIVE" and not row["confirmed"] for row in result["rows"]))
+        self.assertTrue(any("no verified upcoming date" in warning for warning in result["warnings"]))
+        self.assertNotIn(symbols[0], [row["ticker"] for row in result["rows"]])
+        self.assertNotIn(symbols[3], [row["ticker"] for row in result["rows"]])
+
+    def test_top15_is_market_cap_ranked_one_class_per_company_and_never_fills_missing(self):
+        symbols = ["GOOG", "GOOGL", *[symbol for symbol in universe.sp500_symbols()
+                   if symbol not in ("GOOG", "GOOGL")][:18]]
+        client, clock = self._discovery_client(symbols, no_cap=(symbols[2],))
+        with patch.object(universe, "sp500_symbols", return_value=tuple(symbols)):
+            result = universe.resolve_scan_universe(client, [], "Top 15 S&P 500", now=clock)
+        self.assertEqual(len(result["symbols"]), 15)
+        self.assertEqual(result["symbols"], ["GOOG", *symbols[3:17]])
+        self.assertNotIn("GOOGL", result["symbols"])
+        self.assertTrue(any("ranking covers available quotes" in warning for warning in result["warnings"]))
+        with patch.object(universe, "sp500_symbols", return_value=tuple(symbols[:2])):
+            limited = universe.resolve_scan_universe(client, [], "Top 15 S&P 500", now=clock)
+        self.assertEqual(limited["symbols"], ["GOOG"])
+
+    def test_dynamic_discovery_offline_and_failed_batches_do_not_invent_symbols(self):
+        class Offline:
+            is_offline = True
+        with self.assertRaisesRegex(ValueError, "Connect E"):
+            universe.resolve_scan_universe(Offline(), [], "Top 15 S&P 500")
+        class Failed:
+            def _get(self, *args):
+                raise OSError("unavailable")
+        with patch.object(universe, "sp500_symbols", return_value=("AAPL", "MSFT")):
+            result = universe.resolve_scan_universe(Failed(), [], "Upcoming earnings · 30 days")
+        self.assertFalse(result["symbols"])
+        self.assertTrue(any("discovery failed" in warning for warning in result["warnings"]))
 
 
 if __name__ == "__main__":

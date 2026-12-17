@@ -1,10 +1,13 @@
 """Independent P.O.P Lab expiration-payoff and probability regressions."""
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import math
 import unittest
+from typing import Sequence
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
+from src import pop_lab_math as model
 from src.pop_lab_math import (
     Leg, PayoffLeg, analyze, evaluate_payoff, failed_requirements,
     mark_shock_scenario, payoff_at, profit_target_touch,
@@ -24,6 +27,132 @@ def xsp_position():
         PayoffLeg("SELL", "PUT", 665),
         PayoffLeg("SELL", "CALL", 733),
         PayoffLeg("BUY", "CALL", 738),
+    )
+
+
+# Frozen pre-optimization baseline: keep its redundant integrations for parity checks.
+def _legacy_evaluate_payoff(
+    legs: Sequence[PayoffLeg], *, entry_debit: float, spot: float,
+    atm_iv: float, valuation_time: datetime, settlement_time: datetime,
+    multiplier: int = 100, natural_debit: float | None = None,
+    midpoint_debit: float | None = None,
+    fee_dollars: float = 0.0, slippage_dollars: float = 0.0,
+    risk_free_rate: float = 0.0, dividend_yield: float = 0.0,
+) -> model.Analysis:
+    """Value an explicitly supplied premium; useful for historical fixed cases.
+
+    This function does not assert that the supplied net premium came from a
+    current bid/ask market. Live scans must call ``analyze`` instead.
+    """
+    strategy = model._check_position(legs)
+    for label, value in (("spot", spot), ("ATM IV", atm_iv), ("entry debit", entry_debit),
+                         ("interest rate", risk_free_rate), ("dividend yield", dividend_yield)):
+        model._finite(value, label)
+    if spot <= 0 or atm_iv <= 0 or multiplier <= 0:
+        raise ValueError("Spot, ATM IV, and multiplier must be positive")
+    fee = model._finite(fee_dollars, "fees", minimum=0)
+    slip = model._finite(slippage_dollars, "slippage", minimum=0)
+    if valuation_time.tzinfo is None or settlement_time.tzinfo is None:
+        raise ValueError("Valuation and settlement timestamps must have timezones")
+    years = (settlement_time - valuation_time).total_seconds() / (365 * 86400)
+    if years <= 0:
+        raise ValueError("Settlement must follow valuation")
+    carry = risk_free_rate - dividend_yield
+    points = sorted({0.0, *(float(leg.strike) for leg in legs)})
+
+    def payoff(price: float) -> float:
+        total = -entry_debit * multiplier - fee - slip
+        for leg in legs:
+            intrinsic = max(price - leg.strike, 0) if leg.kind == "CALL" else max(leg.strike - price, 0)
+            total += (1 if leg.action == "BUY" else -1) * leg.quantity * intrinsic * multiplier
+        return total
+
+    # The call slope beyond the last strike proves whether a finite max exists.
+    tail_slope = sum((1 if leg.action == "BUY" else -1) * leg.quantity
+                     for leg in legs if leg.kind == "CALL") * multiplier
+    if tail_slope < 0:
+        raise ValueError("Unbounded high-price loss")
+    values = [payoff(point) for point in points]
+    min_payoff = min(values)
+    if tail_slope == 0:
+        max_payoff = max(values)
+    else:
+        max_payoff = None
+    if min_payoff >= 0:
+        raise ValueError("Nonpositive maximum risk; verify the entry quote")
+    breakevens: list[float] = []
+    for left, right, v_left, v_right in zip(points, points[1:], values, values[1:]):
+        if v_left * v_right < 0:
+            breakevens.append(left + (right - left) * -v_left / (v_right - v_left))
+        elif v_left == 0:
+            breakevens.append(left)
+        elif v_right == 0:
+            breakevens.append(right)
+    if tail_slope > 0:
+        root = points[-1] - values[-1] / tail_slope
+        if root > points[-1]:
+            breakevens.append(root)
+    breakevens = sorted(set(round(value, 10) for value in breakevens))
+
+    def outcome(sigma: float, cash_adjustment: float = 0.0) -> tuple[float, float, float | None, float]:
+        cdf, moment = model._distribution(spot, sigma, years, carry)
+        boundaries = [*points, math.inf]
+        pop = expected_value = max_profit_probability = max_loss_probability = 0.0
+        for low, high in zip(boundaries, boundaries[1:]):
+            left_payoff = payoff(low) + cash_adjustment
+            slope = sum((1 if leg.action == "BUY" else -1) * leg.quantity
+                        * (1 if leg.kind == "CALL" and low >= leg.strike else
+                           -1 if leg.kind == "PUT" and low < leg.strike else 0)
+                        for leg in legs) * multiplier
+            mass = cdf(high) - cdf(low)
+            expected_value += slope * (moment(high) - moment(low)) + (left_payoff - slope * low) * mass
+            if slope == 0:
+                if left_payoff > 0:
+                    pop += mass
+                if max_payoff is not None and math.isclose(left_payoff, max_payoff, abs_tol=1e-7):
+                    max_profit_probability += mass
+                if math.isclose(left_payoff, min_payoff, abs_tol=1e-7):
+                    max_loss_probability += mass
+            else:
+                zero = low - left_payoff / slope
+                if slope > 0:
+                    pop += cdf(high) - cdf(max(low, min(high, zero)))
+                else:
+                    pop += cdf(max(low, min(high, zero))) - cdf(low)
+        return (max(0.0, min(1.0, pop)), expected_value,
+                None if max_payoff is None else max_profit_probability,
+                max_loss_probability)
+
+    pop, ev, p_max_profit, p_max_loss = outcome(atm_iv)
+    stress = tuple((label, outcome(atm_iv * factor)[0]) for label, factor in (
+        ("IV -15%", .85), ("IV +15%", 1.15), ("IV +25%", 1.25), ("IV +50%", 1.5)
+    ))
+    short_strikes = sorted({(leg.kind, leg.strike) for leg in legs if leg.action == "SELL"})
+    touches = tuple((kind, strike, model._touch_probability(kind, strike, spot, atm_iv, years, carry))
+                    for kind, strike in short_strikes)
+    max_loss = -min_payoff
+    ratio = None if max_payoff is None else max(0.0, max_payoff) / max_loss
+    return model.Analysis(
+        strategy=strategy,
+        model=(f"ATM lognormal / risk-neutral; assumed annual r={risk_free_rate:.2%}, "
+               f"q={dividend_yield:.2%}; no skew fit"),
+        valuation_time=valuation_time, settlement_time=settlement_time,
+        legs_fingerprint=tuple((leg.action, leg.kind, float(leg.strike), leg.quantity)
+                               for leg in legs),
+        years_to_settlement=years, spot=spot, contract_multiplier=multiplier,
+        atm_iv=atm_iv,
+        risk_free_rate=risk_free_rate, dividend_yield=dividend_yield,
+        entry_debit=entry_debit, natural_debit=natural_debit,
+        midpoint_debit=midpoint_debit,
+        max_profit=max_payoff, max_loss=max_loss, breakevens=tuple(breakevens),
+        pop=pop, pop_before_costs=outcome(atm_iv, fee + slip)[0],
+        expected_value=ev, reward_risk=ratio,
+        return_on_risk=None if max_payoff is None else max_payoff / max_loss,
+        max_profit_probability=p_max_profit, max_loss_probability=p_max_loss,
+        short_strike_touch=touches, expected_move=spot * atm_iv * math.sqrt(years),
+        stress_pop=stress, fee_dollars=fee, slippage_dollars=slip,
+        exercise_warnings=(), net_greeks=tuple((name, None) for name in
+                                            ("delta", "gamma", "theta", "vega", "rho")),
     )
 
 
@@ -254,6 +383,52 @@ class PopLabQuoteAndPayoffTests(unittest.TestCase):
         self.assertAlmostEqual(fee.max_loss - base.max_loss, 7)
         self.assertAlmostEqual(base.expected_value - fee.expected_value, 7)
         self.assertAlmostEqual(fee.breakevens[0] - base.breakevens[0], .07)
+
+
+class PopLabExactIntegrationParityTests(unittest.TestCase):
+    def test_complete_analysis_matches_legacy_across_strategies_quotes_and_costs(self):
+        positions = (
+            (("BUY","CALL",100,5,5.2,1),("SELL","CALL",105,2,2.2,1)),
+            (("SELL","CALL",100,5,5.2,1),("BUY","CALL",105,2,2.2,1)),
+            (("BUY","PUT",105,5,5.2,1),("SELL","PUT",100,2,2.2,1)),
+            (("SELL","PUT",105,5,5.2,1),("BUY","PUT",100,2,2.2,1)),
+            (("BUY","PUT",100,2,2.2,1),("BUY","CALL",100,2,2.2,1)),
+            (("BUY","PUT",95,.8,1,1),("BUY","CALL",105,.8,1,1)),
+            (("BUY","CALL",90,5,5.2,1),("SELL","CALL",100,2,2.2,2),("BUY","CALL",110,.8,1,1)),
+            (("BUY","PUT",90,.8,1,1),("SELL","PUT",100,2,2.2,2),("BUY","PUT",110,5,5.2,1)),
+            (("BUY","PUT",90,.8,1,1),("SELL","PUT",95,2,2.2,1),
+             ("SELL","CALL",105,2,2.2,1),("BUY","CALL",110,.8,1,1)),
+            (("BUY","PUT",90,.8,1,1),("SELL","PUT",100,3,3.2,1),
+             ("SELL","CALL",100,3,3.2,1),("BUY","CALL",110,.8,1,1)),
+        )
+        scenarios = (
+            (80,.05,0,0,0,0,0), (100,.2,1,.65,.17,0,0),
+            (120,.9,7,1.25,.5,.05,.02), (95,.3,45,0,.1,.02,.04),
+            (105,1.5,365,.65,0,.04,0), (100,.1,3,2,.25,-.01,.02),
+        )
+        compared = 0
+        for position in positions:
+            for pricing in ("natural","midpoint"):
+                for style, settlement in (("EUROPEAN","CASH"),("AMERICAN","PHYSICAL")):
+                    for spot,iv,days,fee,slip,rate,dividend in scenarios:
+                        expiry_time = VALUATION + timedelta(days=days,hours=1)
+                        legs = tuple(Leg(action,kind,strike,bid,ask,expiry_time.date(),quantity=quantity,
+                            exercise_style=style,settlement=settlement,quote_time=VALUATION,
+                            delta=.2 if kind == "CALL" else -.2,gamma=.01,theta=-.03,vega=.1,rho=.02)
+                            for action,kind,strike,bid,ask,quantity in position)
+                        options = dict(spot=spot,atm_iv=iv,valuation_time=VALUATION,
+                            settlement_time=expiry_time,pricing=pricing,
+                            fee_dollars=sum(leg.quantity for leg in legs)*2*fee,
+                            slippage_dollars=sum(leg.quantity for leg in legs)*slip,
+                            risk_free_rate=rate,dividend_yield=dividend,
+                            assignment_free_only=style == "EUROPEAN")
+                        with self.subTest(position=position,pricing=pricing,style=style,scenario=options):
+                            with patch.object(model,"evaluate_payoff",_legacy_evaluate_payoff):
+                                expected = analyze(legs,**options)
+                            actual = analyze(legs,**options)
+                            self.assertEqual(actual,expected)
+                            compared += 1
+        self.assertEqual(compared,240)
 
 
 if __name__ == "__main__":

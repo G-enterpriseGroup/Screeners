@@ -485,11 +485,26 @@ class PopLabUiTests(unittest.TestCase):
         self.assertTrue(math.isinf(frame.loc[4, "Reward/Risk"]))
         self.assertEqual(frame["POP"].dtype.kind, "f")
         self.assertEqual(frame["Reward/Risk"].dtype.kind, "f")
+        detail_frame = ui._rows([base, unbounded])
+        self.assertEqual(detail_frame["Reward/Risk"].dtype.kind, "f")
+        self.assertTrue(math.isinf(detail_frame.loc[1, "Reward/Risk"]))
         columns = ui._compact_columns()
         self.assertEqual(columns["POP"]["type_config"]["format"], "%.2f%%")
         self.assertEqual(columns["Exp. Risk $"]["type_config"]["format"], "$%.2f")
         self.assertIn("interim exposure is not capped", columns["Exp. Risk $"]["help"])
         self.assertIn("preview disabled", columns["Data"]["help"])
+
+    def test_qualified_rows_have_requested_lime_black_style_and_actual_earnings_labels(self) -> None:
+        candidate, _ = _render_fixture()
+        frame = ui._compact_rows([candidate], earnings={candidate.symbol: date(2027, 1, 20)})
+        self.assertEqual(frame.loc[0, "Earnings"], "2027-01-20")
+        self.assertEqual(ui._compact_rows([candidate], earnings={}).loc[0, "Earnings"], "Unknown")
+        styled = ui._qualified_table(frame)
+        self.assertIs(styled.data, frame)
+        styles = styled._compute().ctx
+        self.assertTrue(styles)
+        self.assertTrue(all(("background-color", "#a3ff12") in props and
+                            ("color", "#000000") in props for props in styles.values()))
 
     def test_shortlist_all_matches_and_global_view_filters_preserve_scan_and_reads(self) -> None:
         initial = ui._clean_state({"watchlists": {"Cash-Settled Indexes": ["XSP", "MRUT"]},
@@ -742,7 +757,7 @@ class PopLabUiTests(unittest.TestCase):
 
     def test_watchlist_text_and_defaults(self) -> None:
         state = ui._clean_state(None)
-        self.assertEqual(state["settings"]["min_pop"], 85)
+        self.assertEqual(state["settings"]["min_pop"], 80)
         self.assertEqual(state["settings"]["min_rr"], 2.0)
         self.assertEqual(state["settings"]["max_risk"], 500.0)
         self.assertEqual(state["selected_list"], "Cash-Settled Indexes")
@@ -814,7 +829,7 @@ class PopLabUiTests(unittest.TestCase):
             app = AppTest.from_string("from src.pop_lab_ui import render_pop_lab\n"
                                       "render_pop_lab(None, vault_key='synthetic')").run(timeout=20)
             self.assertFalse(app.exception)
-            self.assertEqual(app.number_input(key="pop_lab_threshold").value, 85)
+            self.assertEqual(app.number_input(key="pop_lab_threshold").value, 80)
             app.button(key="pop_preset_90").click().run(timeout=20)
             self.assertFalse(app.exception)
             self.assertEqual(app.number_input(key="pop_lab_threshold").value, 90)
@@ -822,8 +837,8 @@ class PopLabUiTests(unittest.TestCase):
             self.assertEqual(app.session_state[key]["settings"]["min_pop"], 90)
             app.button(key="pop_reset").click().run(timeout=20)
             self.assertFalse(app.exception)
-            self.assertEqual(app.number_input(key="pop_lab_threshold").value, 85)
-            self.assertEqual(app.session_state[key]["settings"]["min_pop"], 85)
+            self.assertEqual(app.number_input(key="pop_lab_threshold").value, 80)
+            self.assertEqual(app.session_state[key]["settings"]["min_pop"], 80)
 
     def test_scan_distinguishes_no_scan_from_rejected_closing_quotes(self) -> None:
         def browser_loaded(vault: str):
