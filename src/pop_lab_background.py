@@ -139,13 +139,36 @@ class BackgroundStore:
                    "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2026-03-10"}
         if conditional_etag:
             headers["If-None-Match"] = conditional_etag
-        try:
-            response = self.http.request(method, "https://api.github.com/repos/" + self.config.repository + suffix,
-                headers=headers, timeout=(5, 45), allow_redirects=False, **kwargs)
-        except requests.RequestException:
-            raise BackgroundError("GitHub background service is unavailable; previous checkpoints are preserved.") from None
-        if response.status_code not in {200, 201, 204, 304, 404, 409, 422}:
-            raise BackgroundError(f"GitHub background access failed (HTTP {response.status_code}); check dedicated token permissions.")
+        # Replaying an identical Contents write is CAS-safe: an already applied
+        # write returns 409/422 and the caller rereads before publishing again.
+        # Dispatch POSTs have an ambiguous outcome on failure and are not replayed.
+        retryable = method in {"GET", "HEAD"} or method == "PUT" and suffix.startswith("/contents/")
+        started = time.monotonic()
+        for attempt in range(3 if retryable else 1):
+            try:
+                response = self.http.request(method, "https://api.github.com/repos/" + self.config.repository + suffix,
+                    headers=headers, timeout=(5, 45), allow_redirects=False, **kwargs)
+            except requests.RequestException as exc:
+                temporary = isinstance(exc, (requests.ConnectionError, requests.Timeout)) and not isinstance(exc, requests.exceptions.SSLError)
+                if temporary and retryable and attempt < 2 and time.monotonic()-started + .5 * 2**attempt < 8:
+                    time.sleep(.5 * 2**attempt)
+                    continue
+                raise BackgroundError("GitHub background service is temporarily unavailable; saved checkpoints are preserved. Retry or resume the saved job.") from None
+            if response.status_code in {500, 502, 503, 504} and retryable and attempt < 2 and time.monotonic()-started + .5 * 2**attempt < 8:
+                time.sleep(.5 * 2**attempt)
+                continue
+            break
+        status = response.status_code
+        if status not in {200, 201, 204, 304, 404, 409, 422}:
+            response_headers = getattr(response, "headers", {}) or {}
+            if status == 429 or status == 403 and (str(response_headers.get("X-RateLimit-Remaining")) == "0" or response_headers.get("Retry-After")):
+                raise BackgroundError(f"GitHub background rate limit reached (HTTP {status}); saved checkpoints are preserved. Wait before resuming.")
+            if status in {401, 403}:
+                raise BackgroundError(f"GitHub background authorization failed (HTTP {status}); check dedicated token access and permissions.")
+            if status >= 500:
+                operation = "Dispatch confirmation is unavailable; check the Actions run before resuming." if method == "POST" and suffix.endswith("/dispatches") else "Retry or resume the saved job."
+                raise BackgroundError(f"GitHub background service is temporarily unavailable (HTTP {status}); saved checkpoints are preserved. {operation}")
+            raise BackgroundError(f"GitHub background request failed (HTTP {status}); saved checkpoints are preserved.")
         return response
 
     def _path(self, path):
@@ -207,7 +230,10 @@ class BackgroundStore:
             body["sha"] = sha
         result = self._api("PUT", "/contents/" + path, json=body)
         if result.status_code in {409, 422}:
-            return False
+            # A transient response can hide an already committed write. Verify
+            # its authenticated value before retrying a state-transition callback.
+            restored, restored_sha = self._read(path)
+            return isinstance(restored_sha, str) and re.fullmatch(r"[a-f0-9]{40}", restored_sha) is not None and restored == data
         if result.status_code not in {200, 201}:
             raise BackgroundError("Create the dedicated pop-lab-data branch before starting scans.")
         commit = (self._json(result).get("commit") or {}).get("sha")

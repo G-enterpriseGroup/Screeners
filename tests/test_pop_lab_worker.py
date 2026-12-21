@@ -21,6 +21,61 @@ class WorkerTests(unittest.TestCase):
         today = datetime.now(timezone.utc).date()
         self.expiries = (today + timedelta(days=4), today + timedelta(days=11))
 
+    def _checkpoint_publications(self, timeline, *, resumed=False):
+        store, _ = fixture()
+        manifest = store.submit(["XSP"], {**SETTINGS, "scan_depth": "Quick"}, credentials(), "owner")
+        if resumed:
+            manifest = store._mutate_manifest(manifest["job_id"], lambda value: {**value, "checkpoint": "existing-verified-checkpoint"})
+        instant, publications = [0.], []
+        class ProgressJob:
+            def __init__(self): self.index = 0; self.current = {}
+            def set_paused(self, value): pass
+            def advance(self, client, **kwargs):
+                at, fields = timeline[self.index]; self.index += 1; instant[0] = at
+                self.current = {"state": "RUNNING", "requested": 1, "prepared": 0, "qualified": 0,
+                                "quick_checked": 0, "done": 0, **fields}
+                return self.current
+            def summary(self): return self.current
+            def query(self, **kwargs): return []
+        job = ProgressJob()
+        def checkpoint(current, supplied_job, text, **updates):
+            self.assertIs(supplied_job, job)
+            publications.append((instant[0], updates["status"], dict(job.current)))
+            return {**current, **updates, "checkpoint": "verified-progress", "summary": dict(job.current)}
+        raw = BatchClosingClient(expiries=self.expiries)
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(store, "restore_job", return_value=job if resumed else None), \
+             patch.object(store, "checkpoint", side_effect=checkpoint), \
+             patch("scripts.run_pop_lab_scan.resolve_scan_universe", return_value={"symbols": ["XSP"]}), \
+             patch("scripts.run_pop_lab_scan.start_job", return_value=job):
+            result = run_job(store, manifest["job_id"], output_dir=directory,
+                             client_factory=lambda *a: raw, clock=lambda: instant[0])
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(raw.calls, [])
+        return publications
+
+    def test_first_match_publishes_early_then_keeps_normal_checkpoint_cadence(self):
+        publications = self._checkpoint_publications([(1., {"qualified": 1}), (2., {"qualified": 1}),
+            (62., {"qualified": 1}), (63., {"state": "COMPLETE", "qualified": 1})])
+        self.assertEqual([(time, status) for time, status, _ in publications], [(1., "running"), (62., "running"), (63., "complete")])
+        self.assertEqual(publications[0][2]["qualified"], 1)
+
+    def test_first_checked_ticker_publishes_even_when_no_trade_qualifies(self):
+        publications = self._checkpoint_publications([(2., {"quick_checked": 1}), (3., {"quick_checked": 1}),
+            (4., {"state": "COMPLETE", "quick_checked": 1})])
+        self.assertEqual([(time, status) for time, status, _ in publications], [(2., "running"), (4., "complete")])
+        self.assertEqual(publications[0][2]["qualified"], 0)
+
+    def test_preparation_progress_has_short_initial_wait_without_repeated_writes(self):
+        publications = self._checkpoint_publications([(2., {"prepared": 1}), (10., {"prepared": 1}),
+            (11., {"prepared": 1}), (12., {"state": "COMPLETE", "prepared": 1})])
+        self.assertEqual([(time, status) for time, status, _ in publications], [(10., "running"), (12., "complete")])
+
+    def test_resumed_checkpoint_uses_normal_cadence_instead_of_republishing_first_match(self):
+        publications = self._checkpoint_publications([(1., {"qualified": 1}),
+            (2., {"state": "COMPLETE", "qualified": 1})], resumed=True)
+        self.assertEqual([(time, status) for time, status, _ in publications], [(2., "complete")])
+
     def test_market_wrapper_only_reads_and_paces_calls(self):
         class Raw:
             def get_quote(self, symbol):

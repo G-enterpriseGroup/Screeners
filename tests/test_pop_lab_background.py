@@ -9,6 +9,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import requests
+
 from cryptography.fernet import Fernet
 
 from src.pop_lab_background import BackgroundConfig, BackgroundError, BackgroundStore, RawMarketRecorder, _canonical
@@ -69,6 +71,107 @@ def credentials():
 
 
 class BackgroundTests(unittest.TestCase):
+    def test_transient_github_get_recovers_without_changing_request_or_etag(self):
+        store, http = fixture()
+        calls = []
+        def request(method, url, **kwargs):
+            calls.append((method, url, deepcopy(kwargs)))
+            return Response(502 if len(calls) == 1 else 200, {"ok": True})
+        http.request = request
+        with patch("src.pop_lab_background.time.sleep") as sleep:
+            response = store._api("GET", "/contents/pop-lab/v1/check.enc", conditional_etag='"verified"')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], calls[1])
+        self.assertEqual(calls[0][2]["headers"]["If-None-Match"], '"verified"')
+        sleep.assert_called_once_with(.5)
+
+    def test_committed_write_with_lost_response_is_verified_without_replaying_callback(self):
+        store, original = fixture()
+        class AppliedThenUnavailable(MemoryGitHub):
+            def __init__(self): super().__init__(); self.lost = False
+            def request(self, method, url, **kwargs):
+                response = super().request(method, url, **kwargs)
+                if method == "PUT" and not self.lost and response.status_code == 201:
+                    self.lost = True
+                    return Response(502)
+                return response
+        http = AppliedThenUnavailable(); store.http = http
+        path = "pop-lab/v1/transient-test.enc"
+        callbacks = []
+        def transition(current):
+            callbacks.append(current)
+            if current is not None:
+                raise AssertionError("An already-applied transition was replayed")
+            return {"status": "claimed", "lease": "one-owner"}
+        with patch("src.pop_lab_background.time.sleep"):
+            result = store._update_document(path, transition, None)
+        self.assertEqual(result, {"status": "claimed", "lease": "one-owner"})
+        self.assertEqual(store.load_document(path), result)
+        self.assertEqual(len(callbacks), 1)
+        puts = [call for call in http.calls if call[0] == "PUT"]
+        self.assertEqual(len(puts), 2)
+        self.assertEqual(puts[0][2]["json"], puts[1][2]["json"])
+        self.assertEqual(len(http.commits), 1)
+
+    def test_real_cas_conflict_preserves_newer_value_and_requires_rebase(self):
+        store, http = fixture()
+        path = "pop-lab/v1/conflict-test.enc"
+        store.save_document(path, {"newer": True})
+        self.assertFalse(store._write(path, {"older": True}, sha="stale"))
+        self.assertEqual(store.load_document(path), {"newer": True})
+        self.assertFalse(store._write("pop-lab/v1/missing-null.enc", None, sha="stale"))
+
+    def test_persistent_server_failure_is_bounded_and_does_not_blame_token(self):
+        store, http = fixture()
+        with patch.object(http, "request", return_value=Response(503)) as request, \
+             patch("src.pop_lab_background.time.sleep") as sleep:
+            with self.assertRaisesRegex(BackgroundError, "temporarily unavailable.*503.*checkpoints") as error:
+                store._api("GET", "/contents/pop-lab/v1/check.enc")
+        self.assertEqual(request.call_count, 3)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [.5, 1.])
+        self.assertNotIn("permissions", str(error.exception))
+
+    def test_slow_failed_request_does_not_start_another_retry_window(self):
+        store, http = fixture()
+        with patch.object(http, "request", return_value=Response(502)) as request, \
+             patch("src.pop_lab_background.time.monotonic", side_effect=[0., 9.]), \
+             patch("src.pop_lab_background.time.sleep") as sleep:
+            with self.assertRaises(BackgroundError): store._api("GET", "/contents/pop-lab/v1/check.enc")
+        request.assert_called_once(); sleep.assert_not_called()
+
+    def test_dispatch_server_or_network_failure_is_never_blindly_replayed(self):
+        for failure in (Response(502), requests.ConnectionError("credential-like-text-must-not-leak")):
+            with self.subTest(failure=type(failure).__name__):
+                store, http = fixture()
+                kwargs = {"side_effect": failure} if isinstance(failure, Exception) else {"return_value": failure}
+                with patch.object(http, "request", **kwargs) as request, patch("src.pop_lab_background.time.sleep") as sleep:
+                    with self.assertRaises(BackgroundError) as error:
+                        store._api("POST", "/actions/workflows/pop-lab-scan.yml/dispatches", json={"inputs": {"job_id": "a"*32}})
+                request.assert_called_once(); sleep.assert_not_called()
+                self.assertNotIn("permissions", str(error.exception))
+                self.assertNotIn("credential-like-text", str(error.exception))
+
+    def test_rate_limits_and_authorization_failures_are_not_retried_or_misclassified(self):
+        for status, headers, expected in ((401, {}, "authorization"), (403, {}, "authorization"),
+                (429, {"Retry-After": "120"}, "rate limit"), (403, {"X-RateLimit-Remaining": "0"}, "rate limit")):
+            with self.subTest(status=status, headers=headers):
+                store, http = fixture(); response = Response(status); response.headers = headers
+                with patch.object(http, "request", return_value=response) as request, patch("src.pop_lab_background.time.sleep") as sleep:
+                    with self.assertRaisesRegex(BackgroundError, expected): store._api("GET", "/contents/pop-lab/v1/check.enc")
+                request.assert_called_once(); sleep.assert_not_called()
+
+    def test_safe_connection_failure_recovers_but_certificate_validation_is_not_retried(self):
+        store, http = fixture()
+        with patch.object(http, "request", side_effect=[requests.ConnectionError("offline"), Response(200)]) as request, \
+             patch("src.pop_lab_background.time.sleep"):
+            self.assertEqual(store._api("GET", "/contents/pop-lab/v1/check.enc").status_code, 200)
+            self.assertEqual(request.call_count, 2)
+        with patch.object(http, "request", side_effect=requests.exceptions.SSLError("certificate")) as request, \
+             patch("src.pop_lab_background.time.sleep") as sleep:
+            with self.assertRaises(BackgroundError): store._api("GET", "/contents/pop-lab/v1/check.enc")
+        request.assert_called_once(); sleep.assert_not_called()
+
     def test_dedicated_configuration_missing_partial_and_environment_only(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertIsNone(BackgroundConfig.from_runtime({"github": {"bridge_token": "must-not-borrow"}}))
