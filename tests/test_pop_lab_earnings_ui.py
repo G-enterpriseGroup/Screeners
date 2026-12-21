@@ -111,7 +111,7 @@ class PopEarningsUiTests(unittest.TestCase):
         rows = [event("2026-10-20"), event("2026-07-20", before=50., after=30.),
                 event("2027-01-20", before=90., after=80., status="UPCOMING / UNVERIFIED")]
         rows[1]["iv_before_29_pct"] = None
-        frame = ui.iv_history_frame(rows)
+        frame = ui.iv_history_frame(rows, now=datetime(2026, 12, 21, 12, tzinfo=timezone.utc))
         self.assertEqual(frame["Earnings"].tolist(), ["2026-10-20", "2026-07-20", "Average", "Median"])
         self.assertEqual(frame.loc[2, "Day before"], 45.)
         self.assertEqual(frame.loc[2, "29 days before"], 20.)
@@ -119,6 +119,30 @@ class PopEarningsUiTests(unittest.TestCase):
         self.assertTrue(frame.loc[1, "29 days before"] != frame.loc[1, "29 days before"])
         with self.assertRaisesRegex(ValueError, "one IV provider"):
             ui.iv_history_frame([event("2026-10-20"), event("2026-10-20", source="other")])
+
+    def test_three_year_history_keeps_every_report_including_all_missing_quarters(self):
+        clock = datetime(2026, 12, 21, 12, tzinfo=timezone.utc)
+        rows = [event(f"{year}-{month:02d}-20", before=float(year-2000))
+                for year in range(2021, 2027) for month in (1, 4, 7, 10)]
+        missing = next(row for row in rows if row["event_date"] == "2025-04-20")
+        for key in ui._IV_COLUMNS.values():
+            missing[key] = None
+        rows.extend([event("2027-01-20"), event("2026-11-20", status="UPCOMING / UNVERIFIED")])
+        frame = ui.iv_history_frame(rows, now=clock)
+        expected = [f"{year}-{month:02d}-20" for year in (2026, 2025, 2024) for month in (10, 7, 4, 1)]
+        self.assertEqual(frame["Earnings"].tolist(), expected + ["Average", "Median"])
+        self.assertTrue(frame.loc[frame["Earnings"] == "2025-04-20", list(ui._IV_COLUMNS)].isna().all().all())
+        self.assertAlmostEqual(frame.loc[12, "Day before"], (4*24+3*25+4*26)/11)
+        self.assertEqual(frame.loc[13, "Day before"], 25.)
+        self.assertEqual(frame.loc[12, "29 days before"], 20.)
+
+    def test_three_year_bounds_use_new_york_date_and_keep_boundary_reports(self):
+        # 00:30 UTC is still February 29 in New York during the leap year.
+        clock = datetime(2024, 3, 1, 0, 30, tzinfo=timezone.utc)
+        rows = [event(day) for day in ("2021-02-27", "2021-02-28", "2024-02-29", "2024-03-01")]
+        self.assertEqual(ui._iv_history_window(clock), (date(2021, 2, 28), date(2024, 2, 29)))
+        self.assertEqual(ui.iv_history_frame(rows, now=clock)["Earnings"].tolist(),
+                         ["2024-02-29", "2021-02-28", "Average", "Median"])
 
     def test_free_history_is_loaded_only_on_click_and_actual_coverage_is_visible(self):
         snapshot = dict(symbol="AAPL", events=[], iv=[], prices=[], sources=[{"url":"https://example.test/data"}], errors=[])
@@ -245,6 +269,177 @@ class PopEarningsUiTests(unittest.TestCase):
                 self.assertFalse(any("MODELED SCENARIO REPLAY" in item.value for item in app.caption))
         finally:
             del globals()["_earnings_choices"]
+
+    def test_archive_controls_run_without_current_candidate_and_do_not_refetch_on_rerun(self):
+        from src import pop_lab_earnings_archive as archive_module
+        from tests.test_pop_lab_earnings import fixture
+        raw = fixture(timing="AMC")
+        raw["corporate_actions_checked"] = True
+        snapshot = data.parse_history_import(json.dumps(raw), format="json", iv_unit="decimal",
+            now=datetime(2026, 12, 16, 22, tzinfo=timezone.utc))
+        calls = []
+
+        class Archive:
+            def __init__(self, symbol, **kwargs):
+                calls.append(("init", symbol, kwargs))
+                self.symbol = symbol
+            def available_dates(self):
+                return tuple(row["date"] for row in snapshot["prices"])
+            def chain(self, day, *, expiration=None, target_dte=30, after_date=None):
+                calls.append(("chain", day, expiration, after_date))
+                expiry = expiration or "2026-12-04"
+                rows = [dict(symbol="AAPL", date=day, expiration=expiry, kind=kind, strike=100.,
+                    bid=1., ask=1.1, iv=.3, multiplier=1, adjustment="quote_unit",
+                    unit_basis="Fixture per-unit premiums; deliverable unverified", underlying_price=100.,
+                    source="Fixture archive", contract_id=f"AAPL-{expiry}-{kind}-100") for kind in ("PUT", "CALL")]
+                body = json.dumps(rows)
+                return dict(symbol="AAPL", date=day, quotes=rows, warnings=[], gaps=[], receipts=[
+                    dict(url="https://fixture.test/"+day+"/"+expiry, sha256=hashlib.sha256(body.encode()).hexdigest(), content=body)])
+            def historical_iv(self, dates, **kwargs):
+                return dict(iv=[dict(symbol="AAPL", date=day, iv=.3, source="Fixture archive IV",
+                                    definition="Fixture ATM near30") for day in dates], sources=[], raw_sources=[], errors=[])
+
+        script = ("import streamlit as st\nfrom src.pop_lab_earnings_ui import render_earnings_research\n"
+                  f"st.session_state.setdefault('_pop_earnings_history',{{'AAPL':{snapshot!r}}})\n"
+                  "render_earnings_research()\n")
+        with patch.object(archive_module, "FreeOptionsArchiveSession", Archive):
+            app = AppTest.from_string(script).run(timeout=20)
+            self.assertFalse(app.exception)
+            self.assertFalse(calls)
+            self.assertTrue(any("OBSERVED STOCK RETURNS" in item.value for item in app.caption))
+            app.button(key="pop_earnings_run_backtests").click().run(timeout=20)
+            self.assertFalse(app.exception, [repr(item) for item in app.exception])
+            saved = app.session_state["_pop_earnings_history"]["AAPL"]
+            results = saved["option_archive"]["results"][0]
+            self.assertEqual([row["n"] for row in results["summary"]], [1, 1])
+            self.assertTrue(all(row["pnl_dollars"] is None for row in results["rows"]))
+            self.assertTrue(any(call[0] == "chain" and call[2] == "2026-12-04" for call in calls))
+            self.assertTrue(any(call[0] == "chain" and call[3] is not None for call in calls))
+            frame = next(item.value for item in app.dataframe if "P/L basis" in item.value)
+            self.assertEqual(set(frame["P/L basis"]), {"premium unit"})
+            reads = len(calls)
+            app.run(timeout=20)
+            self.assertEqual(len(calls), reads)
+            app.number_input(key="pop_earnings_backtest_fee").set_value(1.).run(timeout=20)
+            self.assertEqual(len(calls), reads)
+            self.assertTrue(any("settings or observations changed" in item.value for item in app.caption))
+
+    def test_partial_archive_refresh_retains_earlier_quotes_and_raw_receipts(self):
+        from src import pop_lab_earnings_archive as archive_module
+        from tests.test_pop_lab_earnings import fixture
+        raw = fixture(timing="AMC")
+        raw["corporate_actions_checked"] = True
+        snapshot = data.parse_history_import(json.dumps(raw), format="json", iv_unit="decimal",
+            now=datetime(2026, 12, 16, 22, tzinfo=timezone.utc))
+        retained = dict(symbol="AAPL", date="2026-10-26", quotes=[], source="Fixture retained")
+        snapshot["option_archive"] = dict(symbol="AAPL", chains={"2026-10-26": retained})
+        snapshot["raw_sources"] = [dict(url="https://fixture.test/prior", sha256="old-receipt", content="prior source")]
+        before = copy.deepcopy(snapshot)
+
+        class FailedArchive:
+            def __init__(self, symbol, **kwargs):
+                pass
+            def available_dates(self):
+                return tuple(row["date"] for row in snapshot["prices"])
+            def chain(self, *args, **kwargs):
+                raise OSError("temporary source outage")
+            def historical_iv(self, *args, **kwargs):
+                return dict(iv=[], sources=[], raw_sources=[], errors=["source outage"])
+
+        settings = dict(strategies=["Long straddle"], windows=((-7,-1),(-1,1)), max_events=4, target_dte=30)
+        with patch.object(archive_module, "FreeOptionsArchiveSession", FailedArchive):
+            result = ui._load_archive_research(snapshot, "AAPL", settings)
+        self.assertEqual(snapshot, before)
+        self.assertEqual(result["option_archive"]["chains"]["2026-10-26"], retained)
+        self.assertIn("2026-10-26", result["option_archive"]["retained_dates"])
+        self.assertTrue(result["option_archive"]["stale"])
+        self.assertEqual(result["raw_sources"], before["raw_sources"])
+        self.assertEqual(result["iv"], before["iv"])
+
+    def test_history_refresh_preserves_archived_backtest_but_source_corrections_invalidate_identity(self):
+        from tests.test_pop_lab_earnings import fixture
+        raw = fixture(timing="AMC")
+        snapshot = data.parse_history_import(json.dumps(raw), format="json", iv_unit="decimal",
+            now=datetime(2026, 12, 16, 22, tzinfo=timezone.utc))
+        archived = dict(symbol="AAPL", chains={"2026-10-26": dict(quotes=[])}, results=[], marker="retain exact prior capture")
+        prior = {**snapshot, "option_archive": archived}
+        script = ("import streamlit as st\nfrom src.pop_lab_earnings_ui import render_earnings_research\n"
+                  f"st.session_state.setdefault('_pop_earnings_history',{{'AAPL':{prior!r}}})\n"
+                  "render_earnings_research()\n")
+        with patch.object(data, "load_free_history", return_value=copy.deepcopy(snapshot)), \
+             patch.object(optionomics, "load_optionomics_history", return_value=archived_pairs()):
+            app = AppTest.from_string(script).run(timeout=20)
+            app.button(key="pop_earnings_fetch").click().run(timeout=20)
+            self.assertFalse(app.exception, [repr(item) for item in app.exception])
+            self.assertEqual(app.session_state["_pop_earnings_history"]["AAPL"]["option_archive"], archived)
+        settings = dict(fee_per_unit=.0065)
+        original = ui._backtest_identity(prior, settings)
+        correction = copy.deepcopy(prior)
+        correction["prices"][0]["close"] += 1
+        self.assertNotEqual(ui._backtest_identity(correction, settings), original)
+        self.assertNotEqual(ui._backtest_identity(prior, dict(fee_per_unit=.01)), original)
+        correction = copy.deepcopy(prior)
+        correction["raw_sources"] = [dict(content="new receipt timestamp, identical observations")]
+        self.assertEqual(ui._backtest_identity(correction, settings), original)
+
+
+    def test_successful_empty_refresh_labels_retained_contracts_and_frozen_cutoff(self):
+        from src import pop_lab_earnings_archive as archive_module
+        from tests.test_pop_lab_earnings import fixture
+        raw = fixture(timing="AMC")
+        raw["corporate_actions_checked"] = True
+        snapshot = data.parse_history_import(json.dumps(raw), format="json", iv_unit="decimal",
+            now=datetime(2026, 12, 16, 22, tzinfo=timezone.utc))
+        quote = dict(contract_id="recorded-contract", source="Fixture", symbol="AAPL", date="2026-10-26",
+            expiration="2026-12-04", kind="CALL", strike=100., bid=1., ask=1.1,
+            multiplier=1, adjustment="quote_unit", unit_basis="Fixture premium unit", underlying_price=100.)
+        snapshot["option_archive"] = dict(symbol="AAPL", chains={"2026-10-26": dict(
+            symbol="AAPL", date="2026-10-26", quotes=[quote])})
+        saved = copy.deepcopy(snapshot)
+
+        class EmptyArchive:
+            def __init__(self, symbol, **kwargs):
+                pass
+            def available_dates(self):
+                return tuple(row["date"] for row in snapshot["prices"])
+            def chain(self, day, **kwargs):
+                return dict(symbol="AAPL", date=day, quotes=[], gaps=[], warnings=[], receipts=[])
+            def historical_iv(self, *args, **kwargs):
+                return dict(iv=[], sources=[], raw_sources=[], errors=[])
+
+        settings = dict(strategies=["Long straddle"], windows=((-7,-1),(-1,1)), max_events=4, target_dte=30)
+        with patch.object(archive_module, "FreeOptionsArchiveSession", EmptyArchive):
+            result = ui._load_archive_research(snapshot, "AAPL", settings)
+        self.assertEqual(snapshot, saved)
+        archive = result["option_archive"]
+        self.assertEqual(archive["chains"]["2026-10-26"]["quotes"], [quote])
+        self.assertEqual(archive["retained_contract_ids"], {"2026-10-26": ["recorded-contract"]})
+        self.assertIn("2026-10-26", archive["retained_dates"])
+        self.assertEqual(archive["failed_dates"], [])
+        self.assertTrue(datetime.fromisoformat(archive["evaluation_at"]).utcoffset() is not None)
+        identity = ui._backtest_identity(result, settings)
+        correction = copy.deepcopy(result)
+        correction["option_archive"]["evaluation_at"] = "2026-12-16T22:00:00+00:00"
+        self.assertNotEqual(ui._backtest_identity(correction, settings), identity)
+        with patch.object(ui, "_BACKTEST_SCHEMA", ui._BACKTEST_SCHEMA+1):
+            self.assertNotEqual(ui._backtest_identity(result, settings), identity)
+
+
+    def test_public_upcoming_date_does_not_depend_on_a_saved_scan(self):
+        from datetime import timedelta
+        upcoming = (datetime.now(timezone.utc).date()+timedelta(days=45)).isoformat()
+        older_scan_date = (datetime.now(timezone.utc).date()+timedelta(days=60)).isoformat()
+        snapshot = dict(symbol="AAPL", iv=[], prices=[], splits=[], sources=[], errors=[], events=[
+            dict(symbol="AAPL", event_date=upcoming, reported=False, timing="UNKNOWN", source="Yahoo public earnings calendar"),
+            dict(symbol="MSFT", event_date="2027-01-01", reported=False, timing="UNKNOWN", source="Yahoo public earnings calendar")])
+        script = ("import streamlit as st\nfrom src.pop_lab_earnings_ui import render_earnings_research\n"
+                  f"st.session_state.setdefault('_pop_earnings_history',{{'AAPL':{snapshot!r}}})\n"
+                  f"render_earnings_research(earnings_dates={{'AAPL':{older_scan_date!r}}})\n")
+        app = AppTest.from_string(script).run(timeout=20)
+        self.assertFalse(app.exception, [repr(item) for item in app.exception])
+        self.assertTrue(any(f"expected earnings date: {upcoming}" in item.value for item in app.caption))
+        self.assertFalse(any("Next earnings date is unavailable" in item.value for item in app.caption))
+
 
 
 if __name__ == "__main__":

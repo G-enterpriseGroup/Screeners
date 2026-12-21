@@ -1,7 +1,7 @@
 """Observed earnings/IV research for Pop Lab; no broker or order operations.
 
-Free observations come from the chart/table served by AlphaQuery and Yahoo's
-public daily chart. The free IV window is limited; it is not a full backfill.
+Free observations come from allowlisted Cboe daily volatility-index histories,
+AlphaQuery's limited IV chart, and Yahoo's public earnings/daily-price tables.
 Imports use explicit IV units and provenance. Missing observations are never
 interpolated, and a modeled replay is never historical options P/L.
 """
@@ -16,6 +16,7 @@ import hashlib
 import json
 import math
 import statistics
+import zlib
 from urllib.parse import urlencode, quote
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
@@ -25,6 +26,7 @@ from bs4 import BeautifulSoup
 ET = ZoneInfo("America/New_York")
 OFFSETS = (-29, -7, -1, 1, 7, 29)
 IV_DEFINITION = "AlphaQuery 30-day implied volatility mean"
+CBOE_IV_INDICES = {"AAPL": "VXAPL", "AMZN": "VXAZN", "GOOG": "VXGOG", "GS": "VXGS", "IBM": "VXIBM"}
 _MAX_BYTES = 5_000_000
 
 
@@ -98,15 +100,22 @@ def merge_history_snapshots(previous, current):
         return result
     keys = {"events": ("symbol", "event_date"), "iv": ("symbol", "date", "source", "definition"),
             "prices": ("symbol", "date", "source", "adjustment"), "splits": ("symbol", "date", "source")}
+    corrected_yahoo = any(row.get("source") == "Yahoo public daily chart" and row.get("adjustment") == "split_adjusted"
+                          for row in current.get("prices", []))
     retained = {}
     for table, fields in keys.items():
         values = {tuple(row.get(field) for field in fields): copy.deepcopy(row)
-                  for row in previous.get(table, [])}
+                  for row in previous.get(table, []) if not (table == "prices" and corrected_yahoo
+                      and row.get("source") == "Yahoo public daily chart" and row.get("adjustment") == "raw")}
         before = set(values)
         fresh = {tuple(row.get(field) for field in fields): copy.deepcopy(row) for row in current.get(table, [])}
         values.update(fresh)
         result[table] = list(values.values())
         retained[table] = len(before - fresh.keys())
+    for name in ("sources", "raw_sources"):
+        current_urls = {row.get("url") for row in result.get(name, [])}
+        older = [copy.deepcopy(row) for row in previous.get(name, []) if row.get("url") not in current_urls]
+        result[name] = [*result.get(name, []), *older]
     result["retained_older_observations"] = retained
     return result
 
@@ -155,10 +164,20 @@ def _normalize(raw, *, iv_unit, now=None):
                 if table == "events":
                     reported = row.get("reported", day < today)
                     reported = reported is True or str(reported).lower() in {"true", "1"}
-                    if reported and day >= today:
+                    announcement = _timestamp(row.get("announcement_time"))
+                    if row.get("announcement_time") and (announcement is None or announcement.astimezone(ET).date() != day):
+                        raise ValueError("announcement timestamp must be aware and match its Eastern date")
+                    if reported and (day > today or day == today and (
+                            announcement is None or announcement > clock or _number(row.get("reported_eps")) is None)):
                         raise ValueError("future/today event cannot be marked reported without a verified timestamp")
-                    result[table].append({"symbol": symbol, "event_date": day.isoformat(),
-                        "timing": _timing(row.get("timing")), "reported": reported, "source": source})
+                    event = {"symbol": symbol, "event_date": day.isoformat(),
+                        "timing": _timing(row.get("timing")), "reported": reported, "source": source}
+                    if announcement is not None:
+                        event.update(announcement_time=announcement.isoformat(),
+                            provider_time=str(row.get("provider_time") or ""),
+                            timing_basis=str(row.get("timing_basis") or "Provider timestamp; announcement time unverified"),
+                            reported_eps=_number(row.get("reported_eps")), eps_estimate=_number(row.get("eps_estimate")))
+                    result[table].append(event)
                 elif table == "iv":
                     unit = row.get("iv_unit") or iv_unit
                     if unit not in {"decimal", "percent"} or unit != iv_unit:
@@ -242,12 +261,21 @@ def parse_history_import(content, *, format, iv_unit, now=None):
 
 
 def _download(url):
-    request = Request(url, headers={"User-Agent": "RajTerminal-EarningsResearch/1.0",
-                                   "Accept": "application/json,text/html"})
+    html_calendar = url.startswith("https://finance.yahoo.com/calendar/earnings?")
+    request = Request(url, headers={"User-Agent": "Mozilla/5.0" if html_calendar else "RajTerminal-EarningsResearch/1.0",
+                                   "Accept": "text/html" if html_calendar else "application/json,text/html"})
     with urlopen(request, timeout=12) as response:
         body = response.read(_MAX_BYTES+1)
+        encoding = str(response.headers.get("Content-Encoding") or "").strip().lower()
     if len(body) > _MAX_BYTES:
         raise ValueError("Public source exceeds 5 MB")
+    if encoding == "gzip" or body.startswith(b"\x1f\x8b"):
+        decoder = zlib.decompressobj(16+zlib.MAX_WBITS)
+        body = decoder.decompress(body, _MAX_BYTES+1)
+        if len(body) > _MAX_BYTES or not decoder.eof or decoder.unused_data:
+            raise ValueError("Compressed public source exceeds its budget or failed validation")
+    elif encoding not in {"", "identity"}:
+        raise ValueError("Public source uses an unsupported content encoding")
     return body.decode("utf-8-sig")
 
 
@@ -269,6 +297,73 @@ def _alpha_events(body, symbol):
     raise ValueError("Public earnings table is unavailable or its schema changed")
 
 
+def _yahoo_events(body, symbol, clock):
+    """Preserve explicit provider dates/times and reported-EPS evidence."""
+    import re
+    if not isinstance(body, (str, bytes)) or len(body.encode() if isinstance(body, str) else body) > _MAX_BYTES:
+        raise ValueError("Public earnings HTML must be text of at most 5 MB")
+    soup = BeautifulSoup(body, "html.parser")
+    expected = ["Symbol", "Company", "Earnings Date", "EPS Estimate", "Reported EPS", "Surprise (%)"]
+    tables = [table for table in soup.find_all("table") if table.find_all("tr") and
+        [cell.get_text(" ", strip=True) for cell in table.find_all("tr")[0].find_all(["th", "td"])] == expected]
+    if len(tables) != 1:
+        raise ValueError("No unique public earnings calendar table with the expected schema")
+    rows = tables[0].find_all("tr")[1:]
+    if not 0 < len(rows) <= 100:
+        raise ValueError("Public earnings calendar has no usable bounded history")
+    result = []
+    for node in rows:
+        cells = [cell.get_text(" ", strip=True) for cell in node.find_all(["th", "td"])]
+        if len(cells) != len(expected) or cells[0].strip().upper() != symbol:
+            raise ValueError("Public earnings calendar does not identify the exact requested symbol")
+        match = re.fullmatch(r"(.+ at \d{1,2}(?::\d{2})? [AP]M) (EST|EDT)", cells[2])
+        if match is None:
+            raise ValueError("Public earnings date has no recognized explicit Eastern timezone")
+        naive = datetime.strptime(match[1], "%B %d, %Y at %I:%M %p" if ":" in match[1] else "%B %d, %Y at %I %p")
+        stamp = naive.replace(tzinfo=ET)
+        if stamp.tzname() != match[2]:
+            stamp = stamp.replace(fold=1)
+        if stamp.tzname() != match[2] or stamp.astimezone(timezone.utc).astimezone(ET).replace(tzinfo=None) != naive:
+            raise ValueError("Public earnings timezone contradicts the observation date")
+        reported_eps = _number(cells[4].replace(",", ""))
+        reported = reported_eps is not None
+        if reported and stamp > clock:
+            raise ValueError("Future earnings announcement cannot already have reported results")
+        session_time = stamp.time()
+        timing = "BMO" if session_time < time(9,30) else "AMC" if session_time >= time(16) else "UNKNOWN"
+        result.append({"symbol": symbol, "event_date": stamp.date().isoformat(),
+            "timing": timing, "reported": reported, "source": "Yahoo public earnings calendar",
+            "announcement_time": stamp.isoformat(), "provider_time": cells[2],
+            "timing_basis": "Yahoo provider timestamp; not independently verified announcement time",
+            "reported_eps": reported_eps, "eps_estimate": _number(cells[3].replace(",", ""))})
+    return result
+
+
+def _cboe_iv(body, symbol, index):
+    """Allowlisted official index points, distinct from an ATM IV series."""
+    if CBOE_IV_INDICES.get(symbol) != index:
+        raise ValueError("No verified Cboe volatility-index mapping for this ticker")
+    if isinstance(body, bytes):
+        body = body.decode("utf-8-sig")
+    if not isinstance(body, str) or len(body.encode()) > _MAX_BYTES:
+        raise ValueError("Cboe history must be CSV text of at most 5 MB")
+    reader = csv.DictReader(io.StringIO(body.lstrip("\ufeff")))
+    if reader.fieldnames != ["DATE", "OPEN", "HIGH", "LOW", "CLOSE"]:
+        raise ValueError("Cboe volatility history schema is unavailable or changed")
+    result = []
+    for row in reader:
+        if len(result) >= 20_000 or None in row:
+            raise ValueError("Cboe volatility history exceeds its bounded schema")
+        day = datetime.strptime(row["DATE"], "%m/%d/%Y").date()
+        opening, high, low, close = (_number(row[key]) for key in ("OPEN", "HIGH", "LOW", "CLOSE"))
+        if any(value is None or value <= 0 for value in (opening, high, low, close)) or not low <= min(opening,close) <= max(opening,close) <= high:
+            raise ValueError("Invalid observed Cboe volatility-index bar")
+        result.append({"symbol": symbol, "date": day.isoformat(), "iv": close/100,
+            "source": f"Cboe {index} official daily history",
+            "definition": f"Cboe {index} 30-day volatility index close"})
+    return result
+
+
 def _yahoo_prices(payload, symbol, clock):
     result = payload.get("chart", {}).get("result") or []
     if len(result) != 1 or result[0].get("meta", {}).get("symbol", "").upper() != symbol:
@@ -285,7 +380,7 @@ def _yahoo_prices(payload, symbol, clock):
         try:
             prices.append({"symbol": symbol, "date": day.isoformat(),
                 "open": quote_rows[0]["open"][index], "close": quote_rows[0]["close"][index],
-                "adjustment": "raw", "source": "Yahoo public daily chart"})
+                "adjustment": "split_adjusted", "source": "Yahoo public daily chart"})
         except (KeyError, IndexError, TypeError):
             continue
     for row in data.get("events", {}).get("splits", {}).values():
@@ -298,34 +393,41 @@ def load_free_history(symbol, *, now=None, fetch=None, previous=None):
     """Fetch three public resources once; failures retain same-symbol prior data.
 
     No authentication, paywall workaround, retry loop or universe-wide polling.
-    AlphaQuery currently serves about three months/64 observations for free.
+    Cboe index histories are used only for verified ticker/index mappings.
+    Other tickers retain AlphaQuery's roughly three-month/64-row IV window.
+    Earnings dates/timing are independent ordinary Yahoo HTML observations.
     """
     symbol, fetch = _symbol(symbol), fetch or _download
     result = _empty(symbol, now)
     prior = previous if isinstance(previous, dict) and previous.get("symbol") == symbol else {}
+    index = CBOE_IV_INDICES.get(symbol)
     urls = {
-        "iv": "https://www.alphaquery.com/data/option-statistic-chart?" + urlencode(
-            {"ticker": symbol, "perType": "30-Day", "identifier": "iv-mean"}),
-        "events": f"https://www.alphaquery.com/stock/{quote(symbol, safe='')}/earnings-history",
+        "iv": (f"https://cdn-api.cboe.com/api/global/us_indices/daily_prices/{index}_History.csv" if index else
+            "https://www.alphaquery.com/data/option-statistic-chart?" + urlencode(
+            {"ticker": symbol, "perType": "30-Day", "identifier": "iv-mean"})),
+        "events": "https://finance.yahoo.com/calendar/earnings?" + urlencode({"symbol": symbol}),
         "prices": f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(symbol, safe='')}?" + urlencode(
             {"range": "5y", "interval": "1d", "events": "splits,div", "includeAdjustedClose": "true"}),
     }
     for table, url in urls.items():
-        receipt = {"table": table, "name": "AlphaQuery" if table != "prices" else "Yahoo",
+        receipt = {"table": table, "name": f"Cboe {index}" if table == "iv" and index else "AlphaQuery" if table == "iv" else "Yahoo",
                    "url": url, "last_success": None, "stale": False, "rows": 0}
         try:
             body = fetch(url)
             clock = _clock(now)
             raw = {"symbol": symbol}
             if table == "iv":
-                values = _json(body)
-                if not isinstance(values, list):
-                    raise ValueError("Public IV chart is unavailable or its schema changed")
-                raw[table] = [{"symbol": symbol, "date": row.get("x"), "iv": row.get("value"),
-                    "definition": IV_DEFINITION, "source": "AlphaQuery public chart"}
-                    for row in values[-64:] if isinstance(row, dict)]
+                if index:
+                    raw[table] = _cboe_iv(body, symbol, index)
+                else:
+                    values = _json(body)
+                    if not isinstance(values, list):
+                        raise ValueError("Public IV chart is unavailable or its schema changed")
+                    raw[table] = [{"symbol": symbol, "date": row.get("x"), "iv": row.get("value"),
+                        "definition": IV_DEFINITION, "source": "AlphaQuery public chart"}
+                        for row in values[-64:] if isinstance(row, dict)]
             elif table == "events":
-                raw[table] = _alpha_events(body, symbol)
+                raw[table] = _yahoo_events(body, symbol, clock)
             else:
                 raw[table], raw["splits"] = _yahoo_prices(_json(body), symbol, clock)
             clean = _normalize(raw, iv_unit="decimal", now=clock)
@@ -345,8 +447,13 @@ def load_free_history(symbol, *, now=None, fetch=None, previous=None):
             if table == "prices":
                 result["splits"] = copy.deepcopy(prior.get("splits", []))
                 result["corporate_actions_checked"] = prior.get("corporate_actions_checked", False)
-            old = next((r for r in prior.get("sources", []) if r.get("table") == table), {})
-            receipt.update(last_success=old.get("last_success"), stale=True, rows=len(result[table]), error=str(exc))
+            old = next((r for r in prior.get("sources", []) if r.get("table") == table and r.get("url") == url), {})
+            source = (f"Cboe {index} official daily history" if table == "iv" and index else
+                      "AlphaQuery public chart" if table == "iv" else
+                      "Yahoo public earnings calendar" if table == "events" else "Yahoo public daily chart")
+            receipt.update(last_success=old.get("last_success"), stale=True,
+                rows=sum(row.get("source") == source for row in result[table]),
+                retained_rows=len(result[table]), error=str(exc))
             result["errors"].append(f"{table}: {exc}; previous observations retained when available")
             result["stale"] = True
             result["raw_sources"].extend(copy.deepcopy([row for row in prior.get("raw_sources", [])
@@ -399,7 +506,8 @@ def _stats(values):
 
 def earnings_study(snapshot, symbol, *, offsets=OFFSETS, now=None):
     """Pair actual observations; date offsets are calendar days, never forecasts."""
-    symbol, today = _symbol(symbol), _clock(now).astimezone(ET).date()
+    symbol, clock = _symbol(symbol), _clock(now)
+    today = clock.astimezone(ET).date()
     if any(type(offset) is not int or offset == 0 or abs(offset)>365 for offset in offsets):
         raise ValueError("Use nonzero integer calendar-day offsets within one year")
     events = sorted((row for row in snapshot.get("events", []) if row.get("symbol") == symbol),
@@ -409,7 +517,10 @@ def earnings_study(snapshot, symbol, *, offsets=OFFSETS, now=None):
     rows, movements = [], []
     for event in events:
         day = _day(event["event_date"])
-        reported = event.get("reported", day < today) and day < today
+        announcement = _timestamp(event.get("announcement_time"))
+        reported = event.get("reported", day < today) and (day < today or day == today and event.get("reported") is True and
+            announcement is not None and announcement <= clock and announcement.astimezone(ET).date() == day
+            and _number(event.get("reported_eps")) is not None)
         before, _ = _session(day, -1, calendar, today)
         after, _ = _session(day, 1, calendar, today)
         move = _price_pair(snapshot, symbol, before, after)[0] if reported else None
