@@ -133,7 +133,12 @@ def _failure_frames(traceback):
 
 
 def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=5400,
-            client_factory=ETradeClient, clock=time.monotonic, checkpoint_seconds=60):
+            client_factory=ETradeClient, clock=time.monotonic, checkpoint_seconds=None):
+    """Save default progress after 5–15 active minutes, adapting to upload cost.
+
+    The possible crash-replay window also includes an in-flight publication.
+    Explicit numeric checkpoint intervals retain the fixed-cadence behavior.
+    """
     directory = Path(output_dir)
     directory.mkdir(parents=True, exist_ok=True)
     manifest = store.get_manifest(job_id)
@@ -193,6 +198,8 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=5400,
     recorder = None if recorded else RawMarketRecorder(store, manifest, secrets)
     job = None
     started = saved = clock()
+    adaptive_checkpoints = checkpoint_seconds is None
+    checkpoint_interval = 300 if adaptive_checkpoints else checkpoint_seconds
     control_checked = started-10
     def owned(current, **updates):
         store._same_job(current, manifest)
@@ -212,6 +219,18 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=5400,
             if current.get("cancel_requested"):
                 raise WorkerStop("cancelled", "Cancellation requested; saved coverage is retained.")
     final_status, error, phase = "failed", "", "source restore"
+    def record_source(*args, **kwargs):
+        nonlocal manifest, phase
+        recorder.record(*args, **kwargs)
+        # Reserve half the spool for the next bounded response, independently
+        # of the larger SQLite checkpoint cadence.
+        if recorder.spool_size >= recorder.spool_limit//2 or recorder.pending_count >= 5000:
+            previous_phase, phase = phase, "raw source publication"
+            try:
+                manifest = recorder.flush(manifest)
+            except BackgroundError as exc:
+                raise WorkerStop("partial", "Raw source cache publication failed: " + str(exc)) from None
+            phase = previous_phase
     try:
         if not recorded and datetime.fromisoformat(request["expires_at"]) <= _now():
             raise BackgroundError("E*TRADE authorization expired; reconnect and submit a new scan.")
@@ -239,7 +258,7 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=5400,
             raw = client_factory(credentials["consumer_key"], credentials["consumer_secret"],
                                  credentials["oauth_token"], credentials["oauth_token_secret"], request["environment"])
             client = MarketOnlyClient(raw, interval=float(os.environ.get("POP_LAB_MIN_REQUEST_INTERVAL_SECONDS", ".4")),
-                                      guard=guard, source_sink=recorder.record)
+                                      guard=guard, source_sink=record_source)
             job = store.restore_job(manifest)
             if job is None:
                 phase = "universe discovery"
@@ -269,7 +288,9 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=5400,
             first_progress = not manifest.get("checkpoint") and (
                 summary.get("qualified", 0) > 0 or summary.get("quick_checked", 0) > 0
                 or summary.get("done", 0) > 0 or summary.get("prepared", 0) > 0 and elapsed >= 10)
-            if first_progress or elapsed >= checkpoint_seconds:
+            first_match = summary.get("qualified", 0) > 0 and (manifest.get("summary") or {}).get("qualified") == 0
+            if first_progress or first_match or elapsed >= checkpoint_interval:
+                publication_started = clock() if adaptive_checkpoints else None
                 try:
                     phase = "raw source publication"
                     if recorder is not None:
@@ -279,6 +300,8 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=5400,
                 phase = "checkpoint publication"
                 manifest = store.checkpoint(manifest, job, log.text(), status="running", lease=owner)
                 saved = clock()
+                if adaptive_checkpoints:
+                    checkpoint_interval = max(300, min(900, 2*max(0, saved-publication_started)))
     except WorkerStop as exc:
         final_status, error = exc.status, log.clean(str(exc))
         log.event("STOP", phase=phase, reason=error)

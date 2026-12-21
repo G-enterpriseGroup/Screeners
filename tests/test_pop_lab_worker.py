@@ -21,7 +21,7 @@ class WorkerTests(unittest.TestCase):
         today = datetime.now(timezone.utc).date()
         self.expiries = (today + timedelta(days=4), today + timedelta(days=11))
 
-    def _checkpoint_publications(self, timeline, *, resumed=False):
+    def _checkpoint_publications(self, timeline, *, resumed=False, checkpoint_seconds=60):
         store, _ = fixture()
         manifest = store.submit(["XSP"], {**SETTINGS, "scan_depth": "Quick"}, credentials(), "owner")
         if resumed:
@@ -49,7 +49,8 @@ class WorkerTests(unittest.TestCase):
              patch("scripts.run_pop_lab_scan.resolve_scan_universe", return_value={"symbols": ["XSP"]}), \
              patch("scripts.run_pop_lab_scan.start_job", return_value=job):
             result = run_job(store, manifest["job_id"], output_dir=directory,
-                             client_factory=lambda *a: raw, clock=lambda: instant[0])
+                             client_factory=lambda *a: raw, clock=lambda: instant[0],
+                             checkpoint_seconds=checkpoint_seconds)
         self.assertEqual(result["status"], "complete")
         self.assertEqual(raw.calls, [])
         return publications
@@ -75,6 +76,124 @@ class WorkerTests(unittest.TestCase):
         publications = self._checkpoint_publications([(1., {"qualified": 1}),
             (2., {"state": "COMPLETE", "qualified": 1})], resumed=True)
         self.assertEqual([(time, status) for time, status, _ in publications], [(2., "complete")])
+
+    def _slow_publications(self, *, checkpoint_seconds=None, publication_seconds=400, steps=12):
+        store, _ = fixture()
+        manifest = store.submit(["XSP"], {**SETTINGS, "scan_depth": "Deep"}, credentials(), "owner")
+        instant, publications = [0.], []
+        class ProgressJob:
+            index = 0
+            def set_paused(self, value): pass
+            def advance(self, client, **kwargs):
+                self.index += 1
+                instant[0] += 100
+                return self.summary()
+            def summary(self):
+                return {"state": "COMPLETE" if self.index == steps else "RUNNING", "requested": 1,
+                        "prepared": 1, "done": int(self.index == steps), "qualified": 1,
+                        "attempted": self.index*2000, "evaluated": self.index*100}
+            def query(self, **kwargs): return []
+        job = ProgressJob()
+        def publish(current, supplied_job, text, **updates):
+            publications.append((instant[0], updates["status"], dict(job.summary())))
+            instant[0] += publication_seconds
+            return {**current, **updates, "checkpoint": "verified-progress", "summary": job.summary()}
+        raw = BatchClosingClient(expiries=self.expiries)
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(store, "restore_job", return_value=job), \
+             patch.object(store, "checkpoint", side_effect=publish):
+            result = run_job(store, manifest["job_id"], output_dir=directory, budget_seconds=100000,
+                client_factory=lambda *a: raw, clock=lambda: instant[0], checkpoint_seconds=checkpoint_seconds)
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(job.index, steps)
+        self.assertEqual(raw.calls, [])
+        return publications, instant[0], result["summary"]
+
+    def test_adaptive_slow_publications_reduce_blocking_io_without_losing_work(self):
+        adaptive, adaptive_seconds, adaptive_summary = self._slow_publications()
+        fixed, fixed_seconds, fixed_summary = self._slow_publications(checkpoint_seconds=60)
+        self.assertEqual([(at, status) for at, status, _ in adaptive],
+                         [(100., "running"), (1300., "running"), (2000., "complete")])
+        self.assertEqual(len(fixed), 12)
+        self.assertEqual(len(adaptive), 3)
+        self.assertEqual(adaptive_summary, fixed_summary)
+        self.assertEqual((adaptive_seconds, fixed_seconds), (2400., 6000.))
+        self.assertEqual(adaptive[0][2]["qualified"], 1)
+
+    def test_adaptive_active_interval_has_five_and_fifteen_minute_bounds(self):
+        for duration, active_interval, steps in ((0, 300, 5), (200, 400, 6), (600, 900, 11)):
+            with self.subTest(duration=duration):
+                publications, _, _ = self._slow_publications(publication_seconds=duration, steps=steps)
+                first, second = publications[:2]
+                self.assertEqual(second[0]-(first[0]+duration), active_interval)
+                self.assertEqual(second[1], "running")
+
+    def test_first_match_after_preparation_checkpoint_is_immediate_with_adaptive_cadence(self):
+        publications = self._checkpoint_publications([(10., {"prepared": 1}),
+            (11., {"prepared": 1, "qualified": 1}), (12., {"prepared": 1, "qualified": 1}),
+            (13., {"state": "COMPLETE", "prepared": 1, "qualified": 1})], checkpoint_seconds=None)
+        self.assertEqual([(at, status) for at, status, _ in publications],
+                         [(10., "running"), (11., "running"), (13., "complete")])
+
+    def test_raw_spool_flushes_before_full_checkpoint_without_losing_receipts(self):
+        import base64
+        import random
+        from scripts.run_pop_lab_scan import RawMarketRecorder
+        store, _ = fixture()
+        manifest = store.submit(["XSP"], {**SETTINGS, "scan_depth": "Deep"}, credentials(), "owner")
+        instant, recorder_instances, publications = [0.], [], []
+        class SmallRecorder(RawMarketRecorder):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs, spool_bytes=64*1024)
+                self.maximum_spool = 0
+                self.flush_sizes = []
+                recorder_instances.append(self)
+            def record(self, *args, **kwargs):
+                super().record(*args, **kwargs)
+                self.maximum_spool = max(self.maximum_spool, self.spool_size)
+            def flush(self, current):
+                if self.pending_count:
+                    self.flush_sizes.append(self.pending_count)
+                return super().flush(current)
+        class Raw:
+            calls = 0
+            def get_quote(self, symbol):
+                self.calls += 1
+                return {"symbol": symbol, "payload": base64.b64encode(
+                    random.Random(self.calls).randbytes(16*1024)).decode()}
+        raw = Raw()
+        class ProgressJob:
+            index = 0
+            def set_paused(self, value): pass
+            def advance(self, client, **kwargs):
+                self.index += 1
+                for _ in range(3):
+                    client.get_quote("XSP")
+                    instant[0] += 1
+                return self.summary()
+            def summary(self):
+                return {"state": "COMPLETE" if self.index == 2 else "RUNNING", "requested": 1,
+                        "prepared": 1, "done": 0, "qualified": 0}
+            def query(self, **kwargs): return []
+        job = ProgressJob()
+        def publish(current, supplied_job, text, **updates):
+            publications.append(updates["status"])
+            return {**current, **updates, "checkpoint": "verified-final", "summary": job.summary()}
+        original_client = MarketOnlyClient
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(store, "restore_job", return_value=job), \
+             patch.object(store, "checkpoint", side_effect=publish), \
+             patch("scripts.run_pop_lab_scan.RawMarketRecorder", SmallRecorder), \
+             patch("scripts.run_pop_lab_scan.MarketOnlyClient", side_effect=lambda *a, **k:
+                   original_client(*a, **k, sleep=lambda _: None)):
+            done = run_job(store, manifest["job_id"], output_dir=directory,
+                           client_factory=lambda *a: raw, clock=lambda: instant[0])
+        recorder = recorder_instances[0]
+        self.assertEqual(publications, ["complete"])
+        self.assertEqual((raw.calls, done["raw_cache_count"], done["raw_cache_gaps"]), (6, 6, 0))
+        self.assertEqual(recorder.flush_sizes, [2, 2, 2])
+        self.assertLess(recorder.maximum_spool, recorder.spool_limit)
+        self.assertEqual(len(list(store.source_backlog(done))), 6)
 
     def test_checkpoint_publication_preserves_specific_sanitized_cause_and_stage(self):
         import json

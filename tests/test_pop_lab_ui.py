@@ -224,7 +224,8 @@ class PopLabUiTests(unittest.TestCase):
             self.assertTrue(app.get("progress"))
 
     def test_worker_ticks_do_not_replace_snapshot_or_query_and_render_results(self) -> None:
-        initial = ui._clean_state({"watchlists": {"Cash-Settled Indexes": ["XSP"]}, "selected": ["XSP"]})
+        initial = ui._clean_state({"watchlists": {"Cash-Settled Indexes": ["XSP"]}, "selected": ["XSP"],
+                                  "settings":{"scan_depth":"Quick"}})
         def restored(vault):
             return ui._clean_state(ui.st.session_state.get("_pop_state_"+ui._memory_key(vault), initial)), True
         fixture = {"ticks":0, "budgets":[]}
@@ -304,14 +305,14 @@ class PopLabUiTests(unittest.TestCase):
             self.assertTrue(all(budget == {"max_reads":2,"max_models":2000,"seconds":1.2}
                                 for budget in budgets))
 
-    def test_search_depth_choice_is_visible_persisted_and_reset_to_quick(self) -> None:
+    def test_search_depth_choice_is_visible_persisted_and_reset_to_ranked(self) -> None:
         def restored(vault):
             return ui._clean_state(ui.st.session_state.get("_pop_state_"+ui._memory_key(vault))), True
         with patch.object(ui,"_load",side_effect=restored), patch.object(ui,"_MEMORY",return_value=None):
             app = AppTest.from_string("from src.pop_lab_ui import render_pop_lab\n"
                                       "render_pop_lab(None,vault_key='depth-choice')\n").run(timeout=20)
             self.assertFalse(app.exception,[repr(x) for x in app.exception])
-            self.assertEqual(app.radio(key="pop_scan_depth_0").value,"Quick")
+            self.assertEqual(app.radio(key="pop_scan_depth_0").value,"Ranked")
             settings = next(box for box in app.expander if box.label == "SCANNER SETTINGS")
             self.assertFalse(settings.proto.expanded)
             self.assertFalse(any(radio.key == "pop_scan_depth_0" for radio in settings.get("radio")))
@@ -323,12 +324,13 @@ class PopLabUiTests(unittest.TestCase):
             self.assertNotIn("_pop_job",app.session_state)
             app.button(key="pop_reset").click().run(timeout=20)
             self.assertFalse(app.exception,[repr(x) for x in app.exception])
-            self.assertEqual(app.radio(key="pop_scan_depth_1").value,"Quick")
-            self.assertEqual(app.session_state[state_key]["settings"]["scan_depth"],"Quick")
+            self.assertEqual(app.radio(key="pop_scan_depth_1").value,"Ranked")
+            self.assertEqual(app.session_state[state_key]["settings"]["scan_depth"],"Deep")
+            self.assertEqual(app.session_state[state_key]["settings"]["search_mode"],"Ranked")
 
     def test_quick_then_deep_resumes_saved_models_and_reads_only_deferred_chains(self) -> None:
         initial = ui._clean_state({"watchlists":{"Cash-Settled Indexes":["XSP","MRUT"]},
-            "selected":["XSP","MRUT"], "settings":{"min_pop":1,"min_rr":0,"max_risk":1000}})
+            "selected":["XSP","MRUT"], "settings":{"min_pop":1,"min_rr":0,"max_risk":1000,"scan_depth":"Quick"}})
         def restored(vault):
             return ui._clean_state(ui.st.session_state.get("_pop_state_"+ui._memory_key(vault), initial)), True
         client = QuickDepthClosingClient()
@@ -786,6 +788,23 @@ class PopLabUiTests(unittest.TestCase):
         finally:
             del globals()["_hidden_selection_fixture"]
 
+    def test_ranked_defaults_preserve_explicit_legacy_depth_and_disclose_scope(self) -> None:
+        fresh = ui._clean_state(None)["settings"]
+        self.assertEqual((fresh["search_mode"],fresh["ranked_version"],fresh["scan_depth"]),("Ranked",1,"Deep"))
+        self.assertIs(type(fresh["ranked_version"]),int)
+        for depth in ("Quick","Deep"):
+            old=ui._clean_state({"settings":{"scan_depth":depth}})["settings"]
+            self.assertEqual((old["search_mode"],old["scan_depth"]),("Deep",depth))
+        chosen=ui._clean_state({"settings":{"scan_depth":"Quick","search_mode":"Ranked"}})["settings"]
+        self.assertEqual(chosen["scan_depth"],"Deep")
+        self.assertIn("64 model candidates/date",ui._criteria_caption(chosen))
+        self.assertIn("not exhaustive",ui._criteria_caption(chosen))
+        fraction,text=ui._progress_status({"search_mode":"Ranked","state":"COMPLETE",
+            "tickers_done":503,"requested":503,"evaluated":1000,"qualified":20,"activity":"Saved"})
+        self.assertEqual(fraction,1)
+        self.assertIn("RANKED // COMPLETE",text)
+        self.assertIn("bounded combinations; not exhaustive",text)
+
     def test_watchlist_text_and_defaults(self) -> None:
         state = ui._clean_state(None)
         self.assertEqual(state["settings"]["min_pop"], 80)
@@ -794,7 +813,8 @@ class PopLabUiTests(unittest.TestCase):
         self.assertEqual(state["selected_list"], "Cash-Settled Indexes")
         self.assertEqual(state["watchlists"]["Cash-Settled Indexes"][0], "XSP")
         self.assertTrue(state["settings"]["allow_closing"])
-        self.assertEqual(state["settings"]["scan_depth"], "Quick")
+        self.assertEqual(state["settings"]["scan_depth"], "Deep")
+        self.assertEqual(state["settings"]["search_mode"], "Ranked")
         self.assertEqual(ui._tickers("xsp,spy\nQQQ\nXSP; BAD!, RUT"), ["XSP", "SPY", "QQQ", "RUT"])
 
     def test_legacy_preferences_drop_removed_filters_and_keep_current_pop_and_risk(self) -> None:
@@ -929,7 +949,8 @@ class PopLabUiTests(unittest.TestCase):
         self.assertEqual(restored["settings"]["max_contracts"], 100)
         self.assertEqual(restored["settings"]["min_rr"], 2.0)
         self.assertEqual(restored["settings"]["mode"], "Strict Mode")
-        self.assertEqual(restored["settings"]["scan_depth"], "Quick")
+        self.assertEqual(restored["settings"]["scan_depth"], "Deep")
+        self.assertEqual(restored["settings"]["search_mode"], "Ranked")
         self.assertEqual(restored["watchlists"]["My symbols"], ["AAPL", "MSFT", "XSP"])
         self.assertEqual(restored["selected"], ["MSFT", "AAPL"])
 

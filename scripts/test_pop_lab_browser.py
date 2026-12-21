@@ -179,6 +179,9 @@ def main() -> int:
                     WebDriverWait(driver, 20).until(open_panel)
                 assert driver.find_element(By.CSS_SELECTOR, 'input[aria-label="CUSTOM POP %"]').get_attribute('value') == '80'
                 assert float(driver.find_element(By.CSS_SELECTOR, 'input[aria-label="MAX RISK $"]').get_attribute('value')) == 800
+                ranked = driver.find_element(By.XPATH, "//label[.//input[@type='radio']][contains(.,'Ranked')]//input")
+                assert ranked.is_selected()
+                assert "bounded search, not exhaustive" in driver.find_element(By.TAG_NAME, "body").text
                 for removed in ('MIN DTE','MAX DTE','MIN OPEN INTEREST','MAX SPREAD $','MAX |NET DELTA|',
                                 'MIN MOVE PROTECTION %','CREDIT PROFIT TARGET %','DEBIT PROFIT TARGET %'):
                     assert not driver.find_elements(By.CSS_SELECTOR, 'input[aria-label="'+removed+'"]'), removed
