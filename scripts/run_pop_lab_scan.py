@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.etrade_client import ETradeClient, ETradeError
 from src.pop_lab_background import (BackgroundConfig, BackgroundError, BackgroundStore,
-                                    RawMarketRecorder, _check_version, _now, criteria_signature)
+                                    RawMarketRecorder, _check_version, _now, criteria_signature, comparison_signature)
 from src.pop_lab_jobs import _encode, start_job
 from src.pop_lab_universe import resolve_scan_universe
 
@@ -82,6 +82,14 @@ class MarketOnlyClient:
                           record_arguments={"args": [path, params], "kwargs": {}})
 
 
+class FrozenMarketClient:
+    """A recorded comparison cannot fall through to any remote operation."""
+    is_offline = True
+
+    def __getattr__(self, name):
+        raise BackgroundError("Recorded comparison forbids market, account, preview and order requests.")
+
+
 class ScanLog:
     def __init__(self, path, secrets):
         self.path, self.secrets = Path(path), tuple(str(s) for s in secrets if s)
@@ -113,14 +121,21 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=5400,
     directory.mkdir(parents=True, exist_ok=True)
     manifest = store.get_manifest(job_id)
     request = store.load_document(store._job_path(job_id, (manifest or {}).get("request", "request")))
-    if (not request or not manifest or request.get("schema") != 1 or request.get("job_id") != job_id
+    recorded = isinstance(request, dict) and request.get("kind") == "recorded_comparison"
+    expected_signature = (comparison_signature(request.get("recorded_source", {}), request["symbols"], request["settings"])
+                          if recorded else criteria_signature(request["symbols"], request["settings"]) if request else None)
+    if (not request or not manifest or request.get("kind") not in {None, "recorded_comparison"} or request.get("schema") != 1 or request.get("job_id") != job_id
             or request.get("scope") != manifest.get("scope")
-            or criteria_signature(request["symbols"], request["settings"]) != request.get("signature")
+            or expected_signature != request.get("signature")
+            or recorded and (manifest.get("kind") != "recorded_comparison" or manifest.get("recorded_source") != request.get("recorded_source"))
             or request.get("signature") != manifest.get("signature")):
         raise BackgroundError("Background request failed signature validation.")
     _check_version(request)
     _check_version(manifest)
-    secrets = [*request["credentials"].values(), store.config.github_token, store.config.runner_key]
+    recorded_fields = {"schema", "kind", "job_id", "scope", "symbols", "settings", "recorded_source", "engine_schema", "model_version", "signature"}
+    if recorded and set(request) != recorded_fields:
+        raise BackgroundError("Recorded comparison requests must not contain broker authorization.")
+    secrets = [*(request.get("credentials", {}) if not recorded else {}).values(), store.config.github_token, store.config.runner_key]
     log = ScanLog(directory / "scan.log.txt", secrets)
     previous_log = store.log_text(manifest)
     if previous_log:
@@ -158,7 +173,7 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=5400,
                 "run_url": ("https://github.com/" + store.config.repository + "/actions/runs/" + owner)
                             if owner.isdigit() else ""}
     manifest = store._mutate_manifest(job_id, claim)
-    recorder = RawMarketRecorder(store, manifest, secrets)
+    recorder = None if recorded else RawMarketRecorder(store, manifest, secrets)
     job = None
     started = saved = clock()
     control_checked = started-10
@@ -171,7 +186,7 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=5400,
         nonlocal control_checked
         if clock()-started >= budget_seconds:
             raise WorkerStop("partial", "Worker time budget reached; resume the verified checkpoint to continue.")
-        if datetime.fromisoformat(request["expires_at"]) <= _now():
+        if not recorded and datetime.fromisoformat(request["expires_at"]) <= _now():
             raise WorkerStop("partial", "E*TRADE authorization expired; saved coverage is retained.")
         if clock()-control_checked >= 5:
             current = store.get_manifest(job_id, revalidate=True)
@@ -179,36 +194,54 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=5400,
             control_checked = clock()
             if current.get("cancel_requested"):
                 raise WorkerStop("cancelled", "Cancellation requested; saved coverage is retained.")
-    final_status, error = "failed", ""
+    final_status, error, phase = "failed", "", "source restore"
     try:
-        if datetime.fromisoformat(request["expires_at"]) <= _now():
+        if not recorded and datetime.fromisoformat(request["expires_at"]) <= _now():
             raise BackgroundError("E*TRADE authorization expired; reconnect and submit a new scan.")
-        credentials = request["credentials"]
-        raw = client_factory(credentials["consumer_key"], credentials["consumer_secret"],
-                             credentials["oauth_token"], credentials["oauth_token_secret"], request["environment"])
-        client = MarketOnlyClient(raw, interval=float(os.environ.get("POP_LAB_MIN_REQUEST_INTERVAL_SECONDS", ".4")),
-                                  guard=guard, source_sink=recorder.record)
-        job = store.restore_job(manifest)
         settings = dict(request["settings"])
         universe_mode = settings.pop("universe_mode", "Selected watchlist")
         log.event("START", job_id=job_id, generation=manifest["generation"], depth=settings.get("scan_depth", "Deep"),
-                  requested=len(request["symbols"]), signature=request["signature"])
-        if job is None:
-            discovery = resolve_scan_universe(client, request["symbols"], universe_mode,
-                                              allow_closing=bool(settings.get("allow_closing", True)))
-            guard()
-            if not discovery["symbols"]:
-                raise BackgroundError("No verified symbols matched the requested universe; review discovery coverage.")
-            manifest = store._mutate_manifest(job_id, lambda m: owned(m, discovery=discovery,
-                                                resolved_symbols=discovery["symbols"], status="running"))
-            job = start_job(discovery["symbols"], settings)
-        else:
+                  requested=len(request["symbols"]), signature=request["signature"],
+                  source_frozen=recorded)
+        if recorded:
+            from src.pop_lab_jobs import replay_recorded_job
+            client = FrozenMarketClient()
+            previous = store.restore_recorded_source(request["recorded_source"], manifest["scope"])
+            try:
+                job = store.restore_job(manifest)
+                if job is None:
+                    job = replay_recorded_job(previous, request["symbols"], settings)
+                elif not job.summary().get("source_frozen"):
+                    raise BackgroundError("Recorded comparison checkpoint lost its frozen-source marker.")
+            finally:
+                store._discard_recorded_copy(previous)
             job.set_paused(False)
-            if manifest.get("promotion"):
-                job = start_job(manifest.get("resolved_symbols", request["symbols"]), settings, previous=job)
+            manifest = store._mutate_manifest(job_id, lambda m: owned(m, resolved_symbols=request["symbols"], status="running"))
+        else:
+            credentials = request["credentials"]
+            raw = client_factory(credentials["consumer_key"], credentials["consumer_secret"],
+                                 credentials["oauth_token"], credentials["oauth_token_secret"], request["environment"])
+            client = MarketOnlyClient(raw, interval=float(os.environ.get("POP_LAB_MIN_REQUEST_INTERVAL_SECONDS", ".4")),
+                                      guard=guard, source_sink=recorder.record)
+            job = store.restore_job(manifest)
+            if job is None:
+                phase = "universe discovery"
+                discovery = resolve_scan_universe(client, request["symbols"], universe_mode,
+                                                  allow_closing=bool(settings.get("allow_closing", True)))
+                guard()
+                if not discovery["symbols"]:
+                    raise BackgroundError("No verified symbols matched the requested universe; review discovery coverage.")
+                manifest = store._mutate_manifest(job_id, lambda m: owned(m, discovery=discovery,
+                                                    resolved_symbols=discovery["symbols"], status="running"))
+                job = start_job(discovery["symbols"], settings)
+            else:
+                job.set_paused(False)
+                if manifest.get("promotion"):
+                    job = start_job(manifest.get("resolved_symbols", request["symbols"]), settings, previous=job)
         while True:
+            phase = "scan"
             guard()
-            summary = job.advance(client, max_reads=3, max_models=256 if settings.get("scan_depth") == "Quick" else 2000, seconds=1.2)
+            summary = job.advance(client, max_reads=0 if recorded else 3, max_models=256 if settings.get("scan_depth") == "Quick" else 2000, seconds=1.2)
             log.event("SCAN", **{key: summary.get(key) for key in
                       ("state", "requested", "prepared", "quick_checked", "done", "n", "limited", "deferred",
                        "attempted", "evaluated", "qualified", "failed", "tickers_failed", "activity")})
@@ -221,40 +254,46 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=5400,
                 or summary.get("done", 0) > 0 or summary.get("prepared", 0) > 0 and elapsed >= 10)
             if first_progress or elapsed >= checkpoint_seconds:
                 try:
-                    manifest = recorder.flush(manifest)
-                except BackgroundError:
-                    raise WorkerStop("partial", "Raw source cache publication failed; prior verified source data is retained.") from None
+                    phase = "raw source publication"
+                    if recorder is not None:
+                        manifest = recorder.flush(manifest)
+                except BackgroundError as exc:
+                    raise WorkerStop("partial", "Raw source cache publication failed: " + str(exc)) from None
+                phase = "checkpoint publication"
                 manifest = store.checkpoint(manifest, job, log.text(), status="running", lease=owner)
                 saved = clock()
     except WorkerStop as exc:
-        final_status, error = exc.status, str(exc)
-        log.event("STOP", reason=error)
+        final_status, error = exc.status, log.clean(str(exc))
+        log.event("STOP", phase=phase, reason=error)
     except BackgroundError as exc:
-        error = str(exc)
-        log.event("FAILED", reason=error)
+        error = log.clean(str(exc))
+        log.event("FAILED", phase=phase, reason=error)
     except Exception as exc:
         error = "Worker failed (" + type(exc).__name__ + "); the last verified checkpoint remains available."
-        log.event("FAILED", reason=error)
+        log.event("FAILED", phase=phase, reason=error)
     finally:
         log.event("FINISH", status=final_status, error=error)
         cache_updates = {}
         try:
-            manifest = recorder.flush(manifest)
-        except BackgroundError:
+            if recorder is not None:
+                manifest = recorder.flush(manifest)
+        except BackgroundError as exc:
             pending = recorder.pending_count
             final_status = "partial" if final_status == "complete" else final_status
-            error = (error+" " if error else "")+"Some raw source receipts could not be cached; prior verified source data is retained."
+            error = (error+" " if error else "")+"Some raw source receipts could not be cached: " + log.clean(str(exc))
             cache_updates = {"raw_cache_uncached_reads": manifest.get("raw_cache_uncached_reads", 0)+pending,
                              "raw_cache_count": manifest.get("raw_cache_count", 0)+pending,
                              "raw_cache_gaps": manifest.get("raw_cache_gaps", 0)+pending, "raw_cache_pending": 0}
-            log.event("RAW CACHE GAP", uncached_reads=pending)
+            log.event("RAW CACHE GAP", phase="final raw source publication", reason=str(exc), uncached_reads=pending)
         if job is not None:
             try:
                 manifest = store.checkpoint(manifest, job, log.text(), status=final_status, error=error, lease="", **cache_updates)
-            except BackgroundError:
-                log.event("CHECKPOINT FAILED", reason="Last verified remote checkpoint preserved; local artifact retains completed work.")
+            except BackgroundError as exc:
+                cause = log.clean(str(exc))
+                log.event("CHECKPOINT FAILED", phase="final checkpoint publication", reason=cause)
                 manifest = {**manifest, "status": "partial", "publication_failed": True,
-                            "error": "Final checkpoint publication failed; inspect artifacts and resume the last verified checkpoint if available."}
+                            "error": (error+" " if error else "") + "Final checkpoint publication failed: " + cause +
+                                     " Last verified remote checkpoint preserved; inspect artifacts and resume it when available."}
                 try:
                     store._mutate_manifest(job_id, lambda m: owned(m, status="partial", error=manifest["error"], lease=""))
                 except BackgroundError:
@@ -275,14 +314,16 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=5400,
                 store.save_document(store._job_path(job_id, name), {"text": log.text()})
                 manifest = store._mutate_manifest(job_id, lambda m: owned(m, status=final_status, error=error,
                                                         lease="", log=name, **cache_updates))
-            except BackgroundError:
-                log.event("PUBLICATION FAILED", reason="Last verified remote state preserved.")
+            except BackgroundError as exc:
+                cause = log.clean(str(exc))
+                log.event("PUBLICATION FAILED", phase="final log publication", reason=cause)
                 manifest = {**manifest, "status": "partial", "publication_failed": True,
-                            "error": "Final publication failed; inspect artifacts and reload the last verified remote state."}
+                            "error": "Final publication failed: " + cause + " Last verified remote state preserved; inspect artifacts."}
         (directory / "summary.json").write_text(log.clean(json.dumps({k: manifest.get(k) for k in
             ("job_id", "generation", "status", "signature", "summary", "discovery", "error", "raw_cache_count",
              "raw_cache_bytes", "raw_cache_gaps", "raw_cache_uncached_reads")}, default=str, indent=2)), encoding="utf-8")
-        recorder.close()
+        if recorder is not None:
+            recorder.close()
     return manifest
 
 
@@ -294,7 +335,7 @@ def main():
         config = BackgroundConfig.from_runtime({})
         if config is None:
             raise BackgroundError("Configure the dedicated P.O.P Actions secrets first.")
-        manifest = run_job(BackgroundStore(config), args.job_id)
+        manifest = run_job(BackgroundStore(config, rate_wait=True), args.job_id)
         print("P.O.P background scan: " + manifest["status"] + ". See sanitized scan.log.txt artifact.")
         return 1 if manifest["status"] == "failed" or manifest.get("publication_failed") else 0
     except Exception as exc:

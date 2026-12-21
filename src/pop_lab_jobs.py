@@ -15,6 +15,7 @@ import math
 from heapq import nsmallest
 from pathlib import Path
 import sqlite3
+import shutil
 import tempfile
 import threading
 import time
@@ -22,11 +23,11 @@ from typing import Any
 import uuid
 import zlib
 
-from src.pop_lab_data import (ChainSnapshot, LoadedSymbol, OptionQuote, SpotQuote,
+from src.pop_lab_data import (CLOSING_STATUSES, ChainSnapshot, LoadedSymbol, OptionQuote, SpotQuote,
                               fetch_spot_batch, load_expiration, prepare_symbol,
                               prepared_spot_is_current)
 from src.pop_lab_math import Analysis, Leg
-from src.pop_lab_scan import Candidate, qualification, scan_page
+from src.pop_lab_scan import Candidate, _quote_is_modelable, qualification, scan_page
 
 _TYPES = {cls.__name__: cls for cls in
           (ChainSnapshot, LoadedSymbol, OptionQuote, SpotQuote, Analysis, Leg, Candidate)}
@@ -182,6 +183,10 @@ class ScanJob:
                 COALESCE(SUM(qualified=0),0) AS near,MAX(pop) AS highest_pop,MAX(rr) AS best_rr,
                 COALESCE(MAX(unbounded),0) AS unbounded,COALESCE(MAX(research),0) AS research FROM results""").fetchone()
             result.update(dict(counts))
+            result["source_frozen"] = bool(self._meta(connection, "source_frozen"))
+            result["recorded_coverage"] = self._meta(connection, "recorded_coverage") or {}
+            result["source_coverage"] = self._meta(connection, "source_coverage") or {}
+            result["source_coverage_complete"] = bool(self._meta(connection, "source_coverage_complete"))
             result["source_research"] = bool(self._meta(connection, "source_research"))
             result["research"] = bool(result["research"] or result["source_research"])
             result["rejections"] = dict(connection.execute(
@@ -332,6 +337,8 @@ class ScanJob:
                         self._meta(connection, "paused")):
                     return self.summary()
                 settings = self._meta(connection, "settings")
+                if self._meta(connection, "source_frozen"):
+                    max_reads = 0  # Frozen comparisons never consult a market client.
                 quick = self._meta(connection, "depth") == "Quick"
                 started = time.monotonic()
                 reads = models = 0
@@ -514,6 +521,192 @@ def start_job(symbols: list[str], settings: dict[str, Any], *, vault_key: str = 
             job._set(connection, key, value)
     Path(path).chmod(0o600)
     return job
+
+
+
+def replay_recorded_job(previous: ScanJob, symbols: list[str], settings: dict[str, Any]) -> ScanJob:
+    """Fork verified closing inputs; fully recalculate without market reads.
+
+    Durable callers authenticate the pinned checkpoint's owner/engine/model
+    envelope before calling. Legacy SQLite files have no version fields; any
+    explicitly supplied version fields must match the current durable engine.
+    Missing sources are terminal gaps, never an instruction to fetch data.
+    """
+    if (not isinstance(previous, ScanJob) or not Path(previous.path).is_file()
+            or not isinstance(symbols, (list, tuple)) or not isinstance(settings, dict)):
+        raise ValueError("A valid recorded source checkpoint and exact symbols/settings are required")
+    symbols = list(dict.fromkeys(str(symbol).strip().upper() for symbol in symbols))
+    if not symbols or _depth(settings) != "Deep" or not settings.get("allow_closing"):
+        raise ValueError("Recorded comparisons require Deep coverage and the original closing source mode")
+    directory = Path(tempfile.mkdtemp(prefix="raj-pop-recorded-"))
+    directory.chmod(0o700)
+    path = directory / "scan.sqlite"
+    path.touch(mode=0o600)
+    clock = datetime.now(timezone.utc)
+
+    def timestamp(value, cutoff, label, *, required=False):
+        if value is None and not required:
+            return
+        if (not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None
+                or value > cutoff):
+            raise ValueError(f"Recorded {label} timestamp is missing, naive or future")
+
+    def validate_loaded(loaded, symbol, cutoff, expiry=None):
+        if not isinstance(loaded, LoadedSymbol) or loaded.symbol != symbol or not isinstance(loaded.spot_quote, SpotQuote):
+            raise ValueError("Recorded source symbol or typed underlying is invalid")
+        spot = loaded.spot_quote
+        if (spot.symbol != symbol or spot.issues or loaded.research_only is not True or spot.research_only is not True
+                or spot.quote_status not in CLOSING_STATUSES
+                or not isinstance(spot.price, (int, float)) or isinstance(spot.price, bool)
+                or not math.isfinite(spot.price) or spot.price <= 0 or spot.price != loaded.spot
+                or spot.price_basis not in {"LAST", "BID/ASK MIDPOINT"}):
+            raise ValueError("Recorded comparison requires valid closing research inputs; live data cannot be relabeled")
+        timestamp(spot.quote_time, cutoff, "underlying", required=True)
+        timestamp(loaded.data_updated, cutoff, "oldest source", required=True)
+        if not isinstance(loaded.expiries, tuple) or any(not isinstance(day, date) or isinstance(day, datetime) for day in loaded.expiries):
+            raise ValueError("Recorded expiration inventory is malformed")
+        if expiry is None:
+            return
+        if loaded.complete is not True or expiry not in loaded.expiries or not isinstance(loaded.quote_rows, tuple):
+            raise ValueError("Recorded chain source is incomplete or has a different expiration")
+        if not isinstance(loaded.snapshots, tuple) or not loaded.snapshots:
+            raise ValueError("Recorded chain provenance is missing")
+        for snapshot in loaded.snapshots:
+            if not isinstance(snapshot, ChainSnapshot) or snapshot.symbol != symbol or snapshot.expiration != expiry:
+                raise ValueError("Recorded chain identity is malformed")
+            timestamp(snapshot.chain_time, cutoff, "chain")
+        for row in loaded.quote_rows:
+            if (not isinstance(row, OptionQuote) or row.symbol != symbol or row.expiration != expiry
+                    or not isinstance(row.issues, tuple)):
+                raise ValueError("Recorded contract identity is invalid")
+            if row.issues:
+                continue  # Preserve rejected evidence; the scanner never models it.
+            if row.research_only is not True or row.quote_type not in {None, "REALTIME", "DELAYED", *CLOSING_STATUSES}:
+                raise ValueError("Recorded usable contract closing marker or status is invalid")
+            if not _quote_is_modelable(row):
+                raise ValueError("Recorded usable contract inputs are malformed")
+            timestamp(row.quote_time, cutoff, "contract")
+            timestamp(row.chain_time, cutoff, "contract chain")
+
+    try:
+        with _lock(previous.path):
+            with sqlite3.connect(Path(previous.path).resolve().as_uri()+"?mode=ro", uri=True, timeout=2) as source, sqlite3.connect(path) as target:
+                source.execute("BEGIN")
+                if previous._meta(source, "generation") != previous.generation:
+                    raise ValueError("Recorded source has been replaced")
+                source.backup(target)
+        copied = ScanJob(str(path), previous.generation)
+        captured, known, headers = set(), set(), set()
+        reasons, rejected_sources = {}, {}
+        with copied._connect() as connection:
+            if connection.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                raise ValueError("Recorded source database failed integrity validation")
+            old_settings = copied._meta(connection, "settings")
+            origin_signature = copied._meta(connection, "signature")
+            frozen_schema = copied._meta(connection, "source_frozen_schema")
+            if frozen_schema is not None and frozen_schema != 1:
+                raise ValueError("Recorded comparison source schema differs")
+            ordered = [row[0] for row in connection.execute("SELECT symbol FROM symbols ORDER BY rank")]
+            if (ordered != symbols or not isinstance(old_settings, dict)
+                    or copied._meta(connection, "signature") != job_signature(symbols, old_settings)
+                    or copied._meta(connection, "source_scope") != _source_scope(symbols, old_settings)
+                    or _source_scope(symbols, old_settings) != _source_scope(symbols, settings)):
+                raise ValueError("Recorded symbols, DTE range or closing source scope do not match")
+            versions = {key: copied._meta(connection, key) for key in ("engine_schema", "model_version")}
+            if any(value is not None for value in versions.values()):
+                from src.pop_lab_background import _check_version
+                _check_version(versions)
+            for record in connection.execute("SELECT * FROM symbols"):
+                symbol = record["symbol"]
+                reasons[symbol] = str(record["reason"] or "")
+                if record["header"] is None:
+                    continue
+                header = _unpack(record["header"])
+                if not isinstance(header, LoadedSymbol) or header.symbol != symbol:
+                    raise ValueError("Recorded underlying header is malformed")
+                # Failed discovery records remain original evidence, not usable sources.
+                if header.spot_quote is not None and (not isinstance(header.spot_quote, SpotQuote)
+                        or header.spot_quote.symbol != symbol):
+                    raise ValueError("Recorded underlying quote is malformed")
+                if record["status"] == "FAILED":
+                    continue
+                if header.spot_quote is None or header.spot is None or header.spot_quote.issues:
+                    raise ValueError("Recorded underlying header is invalid")
+                validate_loaded(header, symbol, clock)
+                headers.add(symbol)
+                known.update((symbol, day.isoformat()) for day in header.expiries)
+            for record in connection.execute("SELECT * FROM units"):
+                symbol, day = record["symbol"], record["expiry"]
+                if symbol not in symbols:
+                    raise ValueError("Recorded chain has an unexpected underlying")
+                expiry = date.fromisoformat(day)
+                if expiry.isoformat() != day:
+                    raise ValueError("Recorded expiration date is malformed")
+                known.add((symbol, day))
+                if record["source"] is None:
+                    continue
+                valuation = datetime.fromisoformat(record["valuation"])
+                timestamp(valuation, clock, "model valuation", required=True)
+                loaded = _unpack(record["source"])
+                validate_loaded(loaded, symbol, valuation, expiry)
+                excluded = [row for row in loaded.quote_rows if row.issues]
+                if excluded:
+                    rejected_sources[(symbol, day)] = excluded
+                if symbol in headers and any(not row.issues for row in loaded.quote_rows):
+                    captured.add((symbol, day))
+            if not captured:
+                raise ValueError("No validated recorded closing option source is available to compare")
+        job = start_job(symbols, settings, previous=copied, refresh=False)
+        captured_symbols = {symbol for symbol, _ in captured}
+        complete_symbols = {symbol for symbol in headers if any(key[0] == symbol for key in known)
+                            and all(key in captured for key in known if key[0] == symbol)}
+        missing = known-captured
+        partial = len(complete_symbols) != len(symbols) or bool(missing)
+        coverage = dict(requested_tickers=len(symbols), captured_tickers=len(headers),
+            complete_tickers=len(complete_symbols), missing_tickers=len(symbols)-len(complete_symbols),
+            known_dates=len(known), captured_dates=len(captured), missing_dates=len(missing), complete=not partial,
+            rejected_contracts=sum(map(len,rejected_sources.values())))
+        recorded = dict(requested_symbols=len(symbols), captured_symbols=len(captured_symbols),
+            captured_dates=len(captured), missing_symbols=len(symbols)-len(captured_symbols),
+            missing_dates=len(missing), partial=partial)
+        with job._connect() as connection:
+            connection.execute("DELETE FROM results")
+            connection.execute("DELETE FROM diagnostics")
+            for symbol, day in known:
+                connection.execute("INSERT OR IGNORE INTO units(symbol,expiry,status) VALUES (?,?,'FAILED')", (symbol, day))
+            for record in connection.execute("SELECT symbol,expiry,reason FROM units").fetchall():
+                key = (record["symbol"], record["expiry"])
+                reason = str(record["reason"] or "")
+                if key not in captured:
+                    reason = (reason+"; " if reason else "")+"FROZEN SOURCE GAP: this expiration was not captured; no market read will be made"
+                if key in rejected_sources:
+                    excluded = rejected_sources[key]
+                    reason += f"; FROZEN SOURCE EXCLUSIONS: {len(excluded)} previously rejected contracts retained"
+                    for issue in {issue for row in excluded for issue in row.issues}:
+                        count = sum(issue in row.issues for row in excluded)
+                        connection.execute("INSERT INTO diagnostics VALUES (?,?,?,?)",
+                            (*key, "RECORDED SOURCE EXCLUSION // "+issue, count))
+                connection.execute("UPDATE units SET status=?,cursor=NULL,attempted=0,prefiltered=0,evaluated=0,turn=0,reason=? WHERE symbol=? AND expiry=?",
+                    ("LOADED" if key in captured else "FAILED", reason, *key))
+            for symbol in symbols:
+                reason = reasons[symbol]
+                if symbol not in complete_symbols:
+                    reason = (reason+"; " if reason else "")+"FROZEN SOURCE GAP: incomplete recorded ticker coverage"
+                connection.execute("UPDATE symbols SET status=?,reason=? WHERE symbol=?",
+                    ("READY" if symbol in captured_symbols else "FAILED", reason, symbol))
+            for key, value in dict(source_frozen=True, source_frozen_schema=1, source_coverage=coverage,
+                    recorded_coverage=recorded, source_coverage_complete=not partial, source_research=True,
+                    settings=_scanner_settings(settings), depth="Deep", signature=job_signature(symbols, settings),
+                    source_origin_signature=origin_signature,
+                    source_origin_generation=previous.generation, activity="Recorded comparison // ready").items():
+                job._set(connection, key, value)
+        return job
+    except (sqlite3.Error, KeyError, TypeError, ValueError, RuntimeError, zlib.error) as exc:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise ValueError("Recorded comparison could not validate its frozen source: "+str(exc)) from None
+    except BaseException:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise
 
 
 def enumerate_symbols(symbols: list[str]):

@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import tempfile
 import time
@@ -33,12 +34,19 @@ _MAX_DOCUMENT = 45_000_000
 _PREFIX = "pop-lab/v1/"
 _RAW_PREFIX = _PREFIX + "raw/"
 _RAW_LIMIT = 16 * 1024 * 1024
+_CHECKPOINT_CHUNK_BYTES = 1024 * 1024
+_CHECKPOINT_SQLITE_LIMIT = 150_000_000
+_CHECKPOINT_CHUNK_PREFIX = _PREFIX + "checkpoints/chunks/"
 ENGINE_SCHEMA = 2
 MODEL_VERSION = "atm-lognormal-act365-zero-carry-v1"
 
 
 class BackgroundError(RuntimeError):
     """Safe, noncredential-bearing configuration or job failure."""
+
+    def __init__(self, message, *, diagnostic=None):
+        self.diagnostic = diagnostic or {}
+        super().__init__(message)
 
 
 def _now() -> datetime:
@@ -63,6 +71,12 @@ def _market_symbols(arguments):
 
 def criteria_signature(symbols, settings) -> str:
     return hashlib.sha256(_canonical([ENGINE_SCHEMA, MODEL_VERSION, symbols, settings])).hexdigest()
+
+
+def comparison_signature(source, symbols, settings):
+    """Bind comparison criteria to one immutable captured source checkpoint."""
+    pin = {key: source.get(key) for key in ("job_id", "scope", "generation", "signature", "scan_signature", "checkpoint", "engine_schema", "model_version")}
+    return hashlib.sha256(_canonical(["recorded_comparison", criteria_signature(symbols, settings), pin])).hexdigest()
 
 
 def _check_version(document):
@@ -121,9 +135,10 @@ class BackgroundConfig:
 
 
 class BackgroundStore:
-    def __init__(self, config: BackgroundConfig, session=None):
+    def __init__(self, config: BackgroundConfig, session=None, *, rate_wait=False):
         self.config = config
         self.http = session or requests.Session()
+        self.rate_wait = bool(rate_wait)
         self.cipher = Fernet(config.runner_key.encode("ascii"))
         self._cache: dict[str, tuple[float, dict]] = {}
         self._conditional_reads = {}
@@ -144,6 +159,7 @@ class BackgroundStore:
         # Dispatch POSTs have an ambiguous outcome on failure and are not replayed.
         retryable = method in {"GET", "HEAD"} or method == "PUT" and suffix.startswith("/contents/")
         started = time.monotonic()
+        diagnostic = {}
         for attempt in range(3 if retryable else 1):
             try:
                 response = self.http.request(method, "https://api.github.com/repos/" + self.config.repository + suffix,
@@ -157,19 +173,110 @@ class BackgroundStore:
             if response.status_code in {500, 502, 503, 504} and retryable and attempt < 2 and time.monotonic()-started + .5 * 2**attempt < 8:
                 time.sleep(.5 * 2**attempt)
                 continue
+            if response.status_code not in {200, 201, 204, 304, 404, 409, 422}:
+                diagnostic = self._api_diagnostic(response, method, suffix, kwargs)
+                wait = self._rate_delay(diagnostic, attempt)
+                if self.rate_wait and retryable and attempt < 2 and wait is not None:
+                    time.sleep(wait)
+                    continue
             break
         status = response.status_code
         if status not in {200, 201, 204, 304, 404, 409, 422}:
-            response_headers = getattr(response, "headers", {}) or {}
-            if status == 429 or status == 403 and (str(response_headers.get("X-RateLimit-Remaining")) == "0" or response_headers.get("Retry-After")):
-                raise BackgroundError(f"GitHub background rate limit reached (HTTP {status}); saved checkpoints are preserved. Wait before resuming.")
-            if status in {401, 403}:
-                raise BackgroundError(f"GitHub background authorization failed (HTTP {status}); check dedicated token access and permissions.")
-            if status >= 500:
+            category = diagnostic.get("category")
+            if category in {"primary_rate", "secondary_rate"}:
+                label = "primary" if category == "primary_rate" else "secondary"
+                message = f"GitHub background {label} rate limit reached (HTTP {status}); saved checkpoints are preserved. Wait before resuming."
+            elif category == "permission":
+                message = f"GitHub background authorization failed (HTTP {status}); check dedicated token access and permissions."
+            elif category == "payload_policy":
+                message = f"GitHub background payload policy rejected the request (HTTP {status}); saved checkpoints are preserved."
+            elif status == 403:
+                message = "GitHub background request was denied (HTTP 403; cause unknown); saved checkpoints are preserved."
+            elif status >= 500:
                 operation = "Dispatch confirmation is unavailable; check the Actions run before resuming." if method == "POST" and suffix.endswith("/dispatches") else "Retry or resume the saved job."
-                raise BackgroundError(f"GitHub background service is temporarily unavailable (HTTP {status}); saved checkpoints are preserved. {operation}")
-            raise BackgroundError(f"GitHub background request failed (HTTP {status}); saved checkpoints are preserved.")
+                message = f"GitHub background service is temporarily unavailable (HTTP {status}); saved checkpoints are preserved. {operation}"
+            else:
+                message = f"GitHub background request failed (HTTP {status}); saved checkpoints are preserved."
+            raise BackgroundError(message + " Diagnostic: " + json.dumps(diagnostic, sort_keys=True), diagnostic=diagnostic)
         return response
+
+    def _api_diagnostic(self, response, method, suffix, kwargs):
+        # Only the provider's message field and explicitly allowlisted metadata
+        # can enter an error. Never serialize response bodies, headers or inputs.
+        def clean(value):
+            text = str(value)
+            for secret in (self.config.github_token, self.config.runner_key):
+                text = text.replace(secret, "[REDACTED]")
+            text = re.sub(r"https?://\S+", "[URL]", text)
+            text = re.sub(r"(?i)bearer\s+\S+|(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)", "[REDACTED]", text)
+            text = "".join(char if char.isprintable() else " " for char in text)
+            return " ".join(text.split())[:200]
+        try:
+            body = response.json()
+            message = body.get("message", "") if isinstance(body, dict) else ""
+            message = clean(message) if isinstance(message, str) else ""
+        except (ValueError, TypeError):
+            message = ""
+        headers = {str(k).lower(): str(v) for k, v in (getattr(response, "headers", {}) or {}).items()}
+        numbers = {}
+        for key, header in (("retry_after", "retry-after"), ("rate_remaining", "x-ratelimit-remaining"),
+                            ("rate_reset", "x-ratelimit-reset"), ("rate_limit", "x-ratelimit-limit"),
+                            ("rate_used", "x-ratelimit-used")):
+            value = headers.get(header, "")
+            if re.fullmatch(r"[0-9]{1,12}", value):
+                numbers[key] = int(value)
+        lower = message.lower()
+        status = response.status_code
+        if status in {403, 429} and ("secondary rate limit" in lower or "abuse detection" in lower):
+            category = "secondary_rate"
+        elif status in {403, 429} and (numbers.get("rate_remaining") == 0 or "api rate limit exceeded" in lower or "primary rate limit" in lower):
+            category = "primary_rate"
+        elif status == 429 or status == 403 and "retry_after" in numbers:
+            category = "secondary_rate"
+        elif status == 413 or status in {400, 403} and any(phrase in lower for phrase in
+                ("request entity too large", "payload too large", "blob is too large", "file size exceeds", "exceeds the maximum size", "content size limit")):
+            category = "payload_policy"
+        elif status == 401 or status == 403 and any(phrase in lower for phrase in
+                ("resource not accessible by integration", "resource not accessible by personal access token",
+                 "bad credentials", "requires authentication", "insufficient permissions", "permission denied", "must have write access")):
+            category = "permission"
+        else:
+            category = "unknown_denied" if status == 403 else "service" if status >= 500 else "request"
+        operation = "contents" if suffix.startswith("/contents/") else "git_blob" if suffix.startswith("/git/blobs/") else "workflow_dispatch" if suffix.endswith("/dispatches") else "actions_run" if suffix.startswith("/actions/runs") else "repository"
+        if operation == "contents":
+            name = suffix.rsplit("/", 1)[-1]
+            operation += "/" + next((kind for kind in ("checkpoint", "manifest", "request", "log", "raw") if name.startswith(kind)), "document")
+        diagnostic = {"category": category, "method": method if method in {"GET", "HEAD", "PUT", "POST", "PATCH", "DELETE"} else "OTHER",
+                      "operation": operation, "request_bytes": 0, **numbers}
+        if "json" in kwargs:
+            diagnostic["request_bytes"] = len(json.dumps(kwargs["json"], allow_nan=False).encode())
+        elif isinstance(kwargs.get("data"), (str, bytes)):
+            diagnostic["request_bytes"] = len(kwargs["data"].encode() if isinstance(kwargs["data"], str) else kwargs["data"])
+        request_id = clean(headers.get("x-github-request-id", ""))
+        if re.fullmatch(r"[A-Za-z0-9:-]{1,100}", request_id):
+            diagnostic["request_id"] = request_id
+        diagnostic["provider_message"] = message or "unavailable"
+        if "retry-after" in headers and "retry_after" not in numbers:
+            diagnostic["retry_after_invalid"] = True
+        return diagnostic
+
+    @staticmethod
+    def _rate_delay(diagnostic, attempt=0):
+        if diagnostic.get("category") not in {"primary_rate", "secondary_rate"} or diagnostic.get("retry_after_invalid"):
+            return None
+        if diagnostic["category"] == "secondary_rate":
+            delay = diagnostic.get("retry_after", 60) * 2**attempt
+        elif "rate_reset" in diagnostic:
+            delay = max(diagnostic.get("retry_after", 0), diagnostic["rate_reset"] - int(_now().timestamp()) + 1, 0)
+        elif "retry_after" in diagnostic:
+            delay = diagnostic["retry_after"]
+        else:
+            return None
+        if diagnostic.get("rate_remaining") == 0:
+            if "rate_reset" not in diagnostic:
+                return None
+            delay = max(delay, diagnostic["rate_reset"] - int(_now().timestamp()) + 1)
+        return delay if 0 <= delay <= 60 else None
 
     def _path(self, path):
         if not isinstance(path, str) or not path.startswith(_PREFIX) or ".." in path or not re.fullmatch(r"[a-zA-Z0-9/_.-]+", path):
@@ -280,7 +387,8 @@ class BackgroundStore:
 
     def source_backlog(self, manifest, symbol=""):
         """Yield verified original source reads for audit; never reprice from them."""
-        symbol = str(symbol).strip().upper()
+        from src.pop_lab_data import _canonical_underlying
+        symbol = _canonical_underlying(symbol)
         if symbol and not re.fullmatch(r"[A-Z][A-Z0-9.-]{0,11}", symbol):
             raise BackgroundError("Choose one exact ticker for the raw source archive.")
         current = self.get_manifest(manifest["job_id"])
@@ -290,7 +398,7 @@ class BackgroundStore:
         for pointer in manifest.get("raw_cache", []):
             if allowed.get(pointer.get("path")) != pointer:
                 raise BackgroundError("Raw receipt pointer is not part of the verified job history.")
-            if symbol and "symbols" in pointer and symbol not in pointer["symbols"]:
+            if symbol and "symbols" in pointer and symbol not in {_canonical_underlying(value) for value in pointer["symbols"]}:
                 continue
             try:
                 yield from self._source_shard(manifest, pointer, symbol)
@@ -298,6 +406,7 @@ class BackgroundStore:
                 raise BackgroundError("Raw source backlog failed integrity validation.") from None
 
     def _source_shard(self, manifest, pointer, symbol):
+        from src.pop_lab_data import _canonical_underlying
         expected_path = self._job_path(manifest["job_id"], "raw-"+str(pointer["generation"])+"-"+pointer["sha256"])
         if pointer["path"] != expected_path:
             raise BackgroundError("Raw receipt path failed content-address validation.")
@@ -321,7 +430,7 @@ class BackgroundStore:
             if datetime.fromisoformat(receipt["read_completed_at"]).utcoffset() is None:
                 raise BackgroundError("Raw source receipt timestamp has no timezone.")
             symbols = receipt.get("symbols", _market_symbols(receipt["arguments"]))
-            if symbol and symbol not in symbols:
+            if symbol and _canonical_underlying(symbol) not in {_canonical_underlying(value) for value in symbols}:
                 continue
             output = {**receipt, "job_id": manifest["job_id"], "generation": document["generation"],
                       "signature": document["signature"]}
@@ -502,6 +611,139 @@ class BackgroundStore:
             raise
         return manifest
 
+    def submit_recorded(self, source_manifest, symbols, settings, vaultkey):
+        """Fork only verified captured research into a new broker-free job."""
+        source = self.get_manifest(_job_id(source_manifest.get("job_id")), vaultkey, revalidate=True)
+        if not source or source.get("status") not in {"complete", "partial", "cancelled", "failed"} or not source.get("checkpoint"):
+            raise BackgroundError("Wait for the source scan to stop and publish its verified checkpoint.")
+        pin_fields = ("job_id", "scope", "generation", "signature", "scan_signature", "checkpoint", "engine_schema", "model_version")
+        if any(source_manifest.get(key) != source.get(key) for key in pin_fields):
+            raise BackgroundError("The source checkpoint changed; reload its saved status before comparing.")
+        _check_version(source)
+        symbols = list(symbols)
+        expected_symbols = source.get("resolved_symbols", source["symbols"])
+        if symbols != expected_symbols or not symbols:
+            raise BackgroundError("Recorded comparison requires the exact saved ticker order and universe.")
+        if any(any(word in str(key).lower() for word in ("token", "secret", "password", "credential")) for key in settings):
+            raise BackgroundError("Recorded comparison settings must not contain credentials.")
+        settings = json.loads(_canonical(settings))
+        source_pin = {key: source[key] for key in pin_fields}
+        source_pin.update(settings=source["settings"], symbols=source["symbols"], resolved_symbols=expected_symbols,
+                          created_at=source["created_at"], source_started=(source.get("summary") or {}).get("started"),
+                          source_last_data=(source.get("summary") or {}).get("last_data"))
+        if source.get("kind") == "recorded_comparison":
+            source_pin["recorded_source"] = source["recorded_source"]
+        if source.get("promotion"):
+            source_pin["promotion"] = source["promotion"]
+        previous = self.restore_recorded_source(source_pin, source["scope"])
+        # The helper is also the authoritative compatibility/closing-data gate.
+        from src.pop_lab_jobs import replay_recorded_job
+        validated = None
+        try:
+            validated = replay_recorded_job(previous, symbols, {k:v for k,v in settings.items() if k != "universe_mode"})
+        except ValueError as exc:
+            raise BackgroundError("Recorded comparison is incompatible with the saved closing sources: "+str(exc)) from None
+        finally:
+            if validated is not None and Path(validated.path).parent != Path(previous.path).parent:
+                self._discard_recorded_copy(validated, "raj-pop-recorded-")
+            self._discard_recorded_copy(previous)
+        job_id, scope = uuid.uuid4().hex, source["scope"]
+        signature = comparison_signature(source_pin, symbols, settings)
+        request = {"schema": 1, "kind": "recorded_comparison", "job_id": job_id, "scope": scope,
+                   "symbols": symbols, "settings": settings, "recorded_source": source_pin,
+                   "engine_schema": ENGINE_SCHEMA, "model_version": MODEL_VERSION, "signature": signature}
+        manifest = {"job_id": job_id, "kind": "recorded_comparison", "scope": scope, "generation": 1,
+                    "signature": signature, "engine_schema": ENGINE_SCHEMA, "model_version": MODEL_VERSION,
+                    "settings": settings, "symbols": symbols, "resolved_symbols": symbols,
+                    "recorded_source": source_pin, "status": "queued", "summary": {},
+                    "created_at": _now().isoformat(), "updated_at": _now().isoformat(), "checkpoint": None,
+                    "run_url": "", "discovery": None, "error": "", "cancel_requested": False,
+                    "dispatch_pending": True, "dispatched_at": datetime.fromtimestamp(int(time.time()), timezone.utc).isoformat(),
+                    "raw_cache": [], "raw_cache_count": 0, "raw_cache_bytes": 0, "raw_cache_gaps": 0, "raw_cache_pending": 0}
+        index_path = _PREFIX+"owners/"+scope+".enc"
+        def reserve(index):
+            active = dict(index.get("active", {}))
+            old = active.get(signature)
+            if old:
+                other = self.get_manifest(old["job_id"])
+                if ((other is None and datetime.fromisoformat(old["until"]) > _now())
+                        or (other and other.get("signature") == signature and other.get("scope") == scope
+                            and other.get("status") in {"queued", "discovering", "running"})):
+                    raise BackgroundError("A matching recorded comparison is already queued or active.")
+            active[signature] = {"job_id": job_id, "until": (_now()+timedelta(minutes=3)).isoformat()}
+            return {**index, "active": active, "jobs": [job_id, *index.get("jobs", [])]}
+        self._update_document(index_path, reserve, {"jobs": []})
+        try:
+            self.save_document(self._job_path(job_id, "request"), request)
+            self.save_document(self._job_path(job_id, "manifest"), manifest)
+        except BackgroundError:
+            def release(index):
+                active = dict(index.get("active", {}))
+                if (active.get(signature) or {}).get("job_id") == job_id:
+                    active.pop(signature, None)
+                return {**index, "active": active, "jobs": [j for j in index.get("jobs", []) if j != job_id]}
+            self._update_document(index_path, release, {"jobs": []})
+            raise
+        try:
+            return self._record_dispatch(manifest)
+        except BackgroundError as exc:
+            self._mutate_manifest(job_id, lambda m: {**m, "status": "failed", "error": str(exc)})
+            raise
+
+    @staticmethod
+    def _discard_recorded_copy(job, prefix="pop-recorded-source-"):
+        folder = Path(job.path).parent
+        if folder.name.startswith(prefix) and folder.parent.resolve() == Path(tempfile.gettempdir()).resolve():
+            shutil.rmtree(folder)
+
+    def restore_recorded_source(self, pin, scope):
+        """Read an immutable checkpoint pin, without reading its credential request."""
+        directory = None
+        try:
+            if not isinstance(pin, dict) or pin.get("scope") != scope:
+                raise ValueError
+            _check_version(pin)
+            job_id = _job_id(pin["job_id"])
+            if not re.fullmatch(r"checkpoint-[a-f0-9]{32}", pin["checkpoint"]):
+                raise ValueError
+            if type(pin["generation"]) is not int or pin["generation"] < 1:
+                raise ValueError
+            current = self.get_manifest(job_id)
+            if not current or current.get("scope") != scope:
+                raise ValueError
+            if criteria_signature(pin["symbols"], pin["settings"]) != pin["signature"]:
+                # A source may itself be an owner-verified recorded comparison.
+                if not pin.get("recorded_source") or comparison_signature(pin["recorded_source"],pin["symbols"],pin["settings"]) != pin["signature"]:
+                    raise ValueError
+            promotion = pin.get("promotion") or {}
+            expected_signature = promotion.get("signature", pin["signature"])
+            expected_scan = promotion.get("scan_signature", pin["scan_signature"])
+            data = self.load_document(self._job_path(job_id, pin["checkpoint"]))
+            _check_version(data or {})
+            if not data or data.get("signature") != expected_signature or data.get("scan_signature") != expected_scan:
+                raise ValueError
+            directory = Path(tempfile.mkdtemp(prefix="pop-recorded-source-")); directory.chmod(0o700)
+            path = directory/"scan.sqlite"
+            self._restore_sqlite_checkpoint(data["sqlite"], path)
+            with sqlite3.connect(path) as connection:
+                if connection.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                    raise ValueError
+            job = ScanJob(str(path), data["generation"])
+            if not job.valid() or job.signature() != expected_scan:
+                raise ValueError
+            previous = dict(promotion.get("settings", pin["settings"])); previous.pop("universe_mode", None); previous.pop("scan_depth", None)
+            if job.settings() != previous:
+                raise ValueError
+            return job
+        except (ValueError, KeyError, TypeError, sqlite3.Error, zlib.error):
+            if directory is not None:
+                shutil.rmtree(directory)
+            raise BackgroundError("Recorded source checkpoint failed owner, pin, version or SQLite validation.") from None
+        except BaseException:
+            if directory is not None:
+                shutil.rmtree(directory)
+            raise
+
     def list_history(self, vaultscope, limit=30, offset=0):
         if (not isinstance(limit, int) or not 1 <= limit <= 100
                 or not isinstance(offset, int) or offset < 0):
@@ -579,12 +821,15 @@ class BackgroundStore:
         request = self.load_document(self._job_path(manifest["job_id"], manifest.get("request", "request")))
         _check_version(request)
         _check_version(manifest)
-        if str(manifest.get("error", "")).startswith("E*TRADE authorization rejected"):
+        recorded = request.get("kind") == "recorded_comparison"
+        if not recorded and str(manifest.get("error", "")).startswith("E*TRADE authorization rejected"):
             raise BackgroundError("Reconnect E*TRADE and submit a new scan; rejected credentials cannot resume market reads.")
-        if datetime.fromisoformat(request["expires_at"]) <= _now():
+        if not recorded and datetime.fromisoformat(request["expires_at"]) <= _now():
             raise BackgroundError("E*TRADE authorization expired; reconnect and submit a new scan. Saved results remain available.")
         promoted = None
         if depth is not None:
+            if recorded:
+                raise BackgroundError("Recorded comparisons retain their explicitly selected depth; start a new comparison to change it.")
             if depth != "Deep" or request["settings"].get("scan_depth", "Deep") != "Quick" or not manifest.get("checkpoint"):
                 raise BackgroundError("Only a saved Quick checkpoint can continue into Deep coverage.")
             settings = {**request["settings"], "scan_depth": "Deep"}
@@ -601,7 +846,7 @@ class BackgroundStore:
                 if (other is None or (other.get("signature") == next_request["signature"]
                                       and other["status"] in {"queued", "discovering", "running"})):
                     raise BackgroundError("A matching scan is already queued or active.")
-            active[next_request["signature"]] = {"job_id": manifest["job_id"], "until": next_request["expires_at"]}
+            active[next_request["signature"]] = {"job_id": manifest["job_id"], "until": next_request.get("expires_at", (_now()+timedelta(minutes=3)).isoformat())}
             return {**index, "active": active}
         self._update_document(index_path, reserve_resume, {"jobs": [manifest["job_id"]]})
         def restart(m):
@@ -630,6 +875,123 @@ class BackgroundStore:
             raise
         return updated
 
+    @staticmethod
+    def _decode_sqlite_chunk(data, digest, size):
+        if (not isinstance(data, dict) or data.get("format") != "pop-lab-sqlite-chunk-v1"
+                or data.get("encoding") != "base64+zlib" or data.get("sha256") != digest
+                or type(data.get("bytes")) is not int or data["bytes"] != size
+                or not isinstance(data.get("content"), str)
+                or len(data["content"]) > 4*((_CHECKPOINT_CHUNK_BYTES+65536+2)//3)):
+            raise ValueError
+        packed = base64.b64decode(data["content"], validate=True)
+        decoder = zlib.decompressobj()
+        raw = decoder.decompress(packed, size+1)
+        if (len(raw) != size or not decoder.eof or decoder.unused_data or decoder.unconsumed_tail
+                or hashlib.sha256(raw).hexdigest() != digest):
+            raise ValueError
+        return raw
+
+    def _ensure_sqlite_chunk(self, path, raw, digest):
+        data = None
+        for _ in range(4):
+            current, _ = self._read(path)
+            if current is not None:
+                try:
+                    self._decode_sqlite_chunk(current, digest, len(raw))
+                except (ValueError, zlib.error):
+                    raise BackgroundError("Stored SQLite checkpoint chunk failed hash or size validation.") from None
+                return
+            if data is None:
+                data = {"format": "pop-lab-sqlite-chunk-v1", "encoding": "base64+zlib", "sha256": digest,
+                        "bytes": len(raw), "content": base64.b64encode(zlib.compress(raw, 6)).decode()}
+            if self._write(path, data):
+                return
+        raise BackgroundError("SQLite checkpoint chunk publication conflicted; retain the last verified checkpoint.")
+
+    def _remember_sqlite_chunk(self, digest):
+        verified = getattr(self, "_verified_checkpoint_chunks", None)
+        if verified is None:
+            verified = self._verified_checkpoint_chunks = set()
+        if len(verified) >= 2048:
+            verified.clear()
+        verified.add(digest)
+
+    def _publish_sqlite_checkpoint(self, path):
+        """Publish verified immutable chunks before exposing their descriptor."""
+        size = path.stat().st_size
+        if not 0 < size <= _CHECKPOINT_SQLITE_LIMIT:
+            raise BackgroundError("Durable SQLite checkpoint reached its aggregate size budget; retain the last verified checkpoint.")
+        verified = getattr(self, "_verified_checkpoint_chunks", None)
+        if verified is None:
+            verified = self._verified_checkpoint_chunks = set()
+        chunks, whole, total = [], hashlib.sha256(), 0
+        with path.open("rb") as source:
+            while raw := source.read(_CHECKPOINT_CHUNK_BYTES):
+                total += len(raw)
+                if total > _CHECKPOINT_SQLITE_LIMIT:
+                    raise BackgroundError("Durable SQLite checkpoint reached its aggregate size budget; retain the last verified checkpoint.")
+                whole.update(raw)
+                digest = hashlib.sha256(raw).hexdigest()
+                chunk_path = _CHECKPOINT_CHUNK_PREFIX + digest + ".enc"
+                if digest not in verified:
+                    self._ensure_sqlite_chunk(chunk_path, raw, digest)
+                    self._remember_sqlite_chunk(digest)
+                chunks.append({"path": chunk_path, "sha256": digest, "bytes": len(raw)})
+        if total != size:
+            raise BackgroundError("SQLite checkpoint changed during publication; retain the last verified checkpoint.")
+        return {"format": "pop-lab-sqlite-chunks-v1", "chunk_bytes": _CHECKPOINT_CHUNK_BYTES,
+                "bytes": total, "sha256": whole.hexdigest(), "chunks": chunks}
+
+    def _restore_sqlite_checkpoint(self, value, path):
+        """Reconstruct new chunks or legacy zlib without a full raw copy in memory."""
+        whole, total = hashlib.sha256(), 0
+        with path.open("wb") as target:
+            path.chmod(0o600)
+            if isinstance(value, str):
+                # Existing immutable checkpoints have one base64/zlib value.
+                decoder = zlib.decompressobj()
+                if not value or len(value) % 4:
+                    raise ValueError
+                for offset in range(0, len(value), 1024 * 1024):
+                    packed = base64.b64decode(value[offset:offset+1024*1024], validate=True)
+                    if decoder.eof:
+                        raise ValueError
+                    while packed:
+                        raw = decoder.decompress(packed, min(_CHECKPOINT_CHUNK_BYTES, _CHECKPOINT_SQLITE_LIMIT-total+1))
+                        total += len(raw)
+                        if total > _CHECKPOINT_SQLITE_LIMIT or decoder.unused_data:
+                            raise ValueError
+                        target.write(raw)
+                        packed = decoder.unconsumed_tail
+                if not decoder.eof or decoder.unused_data or not total:
+                    raise ValueError
+                return
+            if not isinstance(value, dict) or value.get("format") != "pop-lab-sqlite-chunks-v1":
+                raise ValueError
+            size, digest, chunks = value.get("bytes"), value.get("sha256"), value.get("chunks")
+            if (type(size) is not int or not 0 < size <= _CHECKPOINT_SQLITE_LIMIT
+                    or type(value.get("chunk_bytes")) is not int or value["chunk_bytes"] != _CHECKPOINT_CHUNK_BYTES
+                    or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
+                    or not isinstance(chunks, list) or len(chunks) != (size+_CHECKPOINT_CHUNK_BYTES-1)//_CHECKPOINT_CHUNK_BYTES):
+                raise ValueError
+            for index, chunk in enumerate(chunks):
+                expected_size = min(_CHECKPOINT_CHUNK_BYTES, size-index*_CHECKPOINT_CHUNK_BYTES)
+                if not isinstance(chunk, dict):
+                    raise ValueError
+                chunk_digest = chunk.get("sha256")
+                if (not isinstance(chunk_digest, str) or not re.fullmatch(r"[a-f0-9]{64}", chunk_digest)
+                        or type(chunk.get("bytes")) is not int or chunk["bytes"] != expected_size
+                        or chunk.get("path") != _CHECKPOINT_CHUNK_PREFIX+chunk_digest+".enc"):
+                    raise ValueError
+                data = self.load_document(chunk["path"])
+                raw = self._decode_sqlite_chunk(data, chunk_digest, expected_size)
+                self._remember_sqlite_chunk(chunk_digest)
+                target.write(raw)
+                whole.update(raw)
+                total += len(raw)
+            if total != size or whole.hexdigest() != digest:
+                raise ValueError
+
     def restore_job(self, manifest):
         if not manifest.get("checkpoint"):
             return None
@@ -644,17 +1006,12 @@ class BackgroundStore:
         expected_scan = promotion.get("scan_signature", manifest.get("scan_signature"))
         if not data or data.get("signature") != expected_signature:
             raise BackgroundError("Checkpoint criteria do not match this scan.")
+        directory = None
         try:
-            packed = base64.b64decode(data["sqlite"])
-            decoder = zlib.decompressobj()
-            raw = decoder.decompress(packed, 150_000_001)
-            if len(raw) > 150_000_000 or not decoder.eof:
-                raise ValueError
             directory = Path(tempfile.mkdtemp(prefix="pop-background-"))
             directory.chmod(0o700)
             path = directory / "scan.sqlite"
-            path.write_bytes(raw)
-            path.chmod(0o600)
+            self._restore_sqlite_checkpoint(data["sqlite"], path)
             with sqlite3.connect(path) as connection:
                 if connection.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                     raise ValueError
@@ -666,8 +1023,14 @@ class BackgroundStore:
                 if previous.get("scan_depth") != "Quick" or {**previous, "scan_depth": "Deep"} != manifest["settings"]:
                     raise ValueError
             return job
-        except (ValueError, KeyError, sqlite3.Error, zlib.error):
+        except (ValueError, KeyError, TypeError, sqlite3.Error, zlib.error):
+            if directory is not None:
+                shutil.rmtree(directory)
             raise BackgroundError("Durable SQLite checkpoint failed validation.") from None
+        except BaseException:
+            if directory is not None:
+                shutil.rmtree(directory)
+            raise
 
     def log_text(self, manifest):
         if not manifest.get("log"):
@@ -688,7 +1051,7 @@ class BackgroundStore:
                 source.backup(target)
             data = {"signature": manifest["signature"], "generation": job.generation, "scan_signature": expected,
                     "engine_schema": ENGINE_SCHEMA, "model_version": MODEL_VERSION,
-                    "sqlite": base64.b64encode(zlib.compress(path.read_bytes(), 6)).decode()}
+                    "sqlite": self._publish_sqlite_checkpoint(path)}
         name = "checkpoint-" + uuid.uuid4().hex
         log_name = "log-" + uuid.uuid4().hex
         self.save_document(self._job_path(manifest["job_id"], name), data)

@@ -23,6 +23,7 @@ class FakeStore:
         self.publish_on_poll = False
         self.history = [copy.deepcopy(self.manifest)]
         self.history_reads, self.count_reads, self.manifest_reads = [], 0, []
+        self.recorded_submissions = []
 
     def latest(self, owner):
         self.latest_reads += 1
@@ -62,6 +63,15 @@ class FakeStore:
 
     def log_text(self, manifest):
         return "XSP // modeled 128 combinations // closing quotes NOT LIVE\n"
+
+    def submit_recorded(self, source, symbols, settings, owner):
+        self.recorded_submissions.append((copy.deepcopy(source), list(symbols), copy.deepcopy(settings), owner))
+        self.manifest = {**copy.deepcopy(source), "job_id":"b"*32, "kind":"recorded_comparison",
+            "recorded_source":copy.deepcopy(source), "settings":copy.deepcopy(settings),
+            "status":"queued", "checkpoint":None,
+            "summary":{"requested":len(symbols), "depth":settings["scan_depth"]}}
+        self.history.insert(0,copy.deepcopy(self.manifest))
+        return copy.deepcopy(self.manifest)
 
 
 class PopBackgroundUiTests(unittest.TestCase):
@@ -150,6 +160,88 @@ class PopBackgroundUiTests(unittest.TestCase):
             app.button(key="pop_background_deepen").click().run(timeout=30)
             self.assertEqual(store.resumes,["Deep"])
             self.assertFalse(app.exception)
+
+    def test_recorded_comparison_uses_current_criteria_without_broker_credentials(self):
+        current = {**self.settings,"scan_depth":"Deep","min_pop":80,"min_rr":2,
+                   "mode":"High Probability Mode","relax_rr":True}
+        globals()["_background_ui_jobs"] = (self.job,self.browser,current)
+        store = FakeStore(self.job)
+        original = copy.deepcopy(store.manifest)
+        a,b,c,d = self._patches(store)
+        with a,b,c,d:
+            app = self._app()
+            self.assertTrue(app.button(key="pop_run").disabled)
+            self.assertFalse(store.recorded_submissions)
+            app.button(key="pop_background_recorded").click().run(timeout=30)
+            self.assertFalse(app.exception,[repr(item) for item in app.exception])
+            self.assertEqual(len(store.recorded_submissions),1)
+            source,symbols,settings,owner = store.recorded_submissions[0]
+            self.assertEqual(source,original)
+            self.assertEqual(symbols,["XSP"])
+            self.assertEqual((settings["min_pop"],settings["mode"],settings["relax_rr"]),
+                             (80,"High Probability Mode",True))
+            self.assertEqual(owner,"owner")
+            self.assertEqual(store.history[-1],original)
+            self.assertTrue(any("RECORDED CLOSING COMPARISON // NOT LIVE" in item.value for item in app.caption))
+            self.assertFalse(any(button.key == "pop_preview_order" for button in app.button))
+
+    def test_recorded_comparison_is_not_offered_for_an_active_source(self):
+        store = FakeStore(self.job,"running")
+        store.manifest["checkpoint"] = "cp1"
+        a,b,c,d = self._patches(store)
+        with a,b,c,d:
+            app = self._app()
+            self.assertFalse(app.exception)
+            self.assertFalse(any(button.key == "pop_background_recorded" for button in app.button))
+            self.assertFalse(store.recorded_submissions)
+
+    def test_hot_reload_replaces_legacy_store_without_losing_saved_run(self):
+        store = FakeStore(self.job)
+        namespace = "_pop_background_"+hashlib.sha256(b"owner").hexdigest()[:24]
+        a,b,c,d = self._patches(store)
+        with a,b,c,d:
+            app = self._app()
+            original = copy.deepcopy(app.session_state[namespace]["manifest"])
+            app.session_state[namespace]["store"] = SimpleNamespace(legacy=True)
+            app.run(timeout=30)
+            self.assertFalse(app.exception,[repr(item) for item in app.exception])
+            self.assertEqual(app.session_state[namespace]["manifest"],original)
+            self.assertTrue(callable(app.session_state[namespace]["store"].submit_recorded))
+            self.assertEqual(store.latest_reads,1)
+            self.assertTrue(any(button.key == "pop_background_recorded" for button in app.button))
+
+    def test_rejected_comparison_keeps_original_checkpoint_visible(self):
+        store = FakeStore(self.job)
+        original = copy.deepcopy(store.manifest)
+        a,b,c,d = self._patches(store)
+        with a,b,c,d,patch.object(store,"submit_recorded",side_effect=ui.BackgroundError("Recorded source scope differs")):
+            app = self._app()
+            app.button(key="pop_background_recorded").click().run(timeout=30)
+            self.assertFalse(app.exception)
+            self.assertTrue(any("Recorded source scope differs" in item.value for item in app.error))
+            self.assertEqual(store.manifest,original)
+            self.assertEqual(app.session_state["_pop_display_job"].generation,self.job.generation)
+
+    def test_recorded_source_gaps_and_original_run_remain_accessible(self):
+        store = FakeStore(self.job)
+        original = copy.deepcopy(store.manifest)
+        store.manifest = {**copy.deepcopy(original),"job_id":"b"*32,"kind":"recorded_comparison",
+            "recorded_source":copy.deepcopy(original),"summary":{**original["summary"],
+                "source_frozen":True,"recorded_coverage":{"requested_symbols":503,
+                "captured_symbols":501,"captured_dates":1200,"missing_symbols":2,"missing_dates":7,"partial":True}}}
+        store.history = [copy.deepcopy(store.manifest),original]
+        a,b,c,d = self._patches(store)
+        with a,b,c,d:
+            app = self._app()
+            self.assertFalse(app.exception)
+            self.assertTrue(any("501/503 tickers" in item.value and "PARTIAL SOURCE COVERAGE" in item.value for item in app.caption))
+            self.assertTrue(any("RECORDED //" in item.proto.text for item in app.get("progress")))
+            self.assertFalse(any(button.key == "pop_preview_order" for button in app.button))
+            app.button(key="pop_background_source_open").click().run(timeout=30)
+            self.assertFalse(app.exception)
+            self.assertEqual(store.manifest_reads[-1],original["job_id"])
+            namespace = "_pop_background_"+hashlib.sha256(b"owner").hexdigest()[:24]
+            self.assertEqual(app.session_state[namespace]["manifest"]["job_id"],original["job_id"])
 
     def test_saved_run_pages_load_only_30_and_keep_oldest_run_available(self):
         store = FakeStore(self.job)
