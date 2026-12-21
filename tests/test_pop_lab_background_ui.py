@@ -123,6 +123,101 @@ class PopBackgroundUiTests(unittest.TestCase):
             self.assertEqual(store.restores,2)
             self.assertEqual(second.session_state["_pop_job"].generation,self.browser.generation)
 
+    def test_current_switches_do_not_leak_into_legacy_saved_run_criteria(self):
+        from dataclasses import replace
+        from src.pop_lab_scan import qualification
+        store=FakeStore(self.job)
+        a,b,c,d=self._patches(store)
+        with a,b,c,d,patch("src.pop_lab_ui._render_job_results") as render:
+            app=self._app()
+            self.assertFalse(app.exception,[repr(x) for x in app.exception])
+        displayed=render.call_args.args[1]["settings"]
+        self.assertNotIn("filter_policy_version",displayed)
+        self.assertNotIn("min_volume_enabled",displayed)
+        self.assertEqual(displayed,{**self.job.settings(),"scan_depth":"Quick"})
+        candidate=self.job.query()[0]
+        missing=replace(candidate,quotes=tuple(replace(q,volume=None) for q in candidate.quotes))
+        self.assertTrue(any("volume" in reason for reason in qualification(missing,displayed)))
+
+    def test_empty_saved_results_follow_worker_status_without_mutating_sources(self):
+        stopped = {"failed", "partial", "cancelled"}
+        for status in ("failed", "partial", "cancelled", "running", "paused", "complete"):
+            with self.subTest(status=status):
+                job = start_job([] if status == "complete" else ["XSP"],
+                                {**self.settings, "scan_depth": "Deep"})
+                if status == "paused":
+                    job.set_paused(True)
+                store = FakeStore(job, status)
+                store.manifest["checkpoint"] = "cp1"
+                if status in stopped:
+                    store.manifest["error"] = "Worker stopped; the last verified checkpoint remains available."
+                original = copy.deepcopy(store.manifest)
+                before = job.summary()
+                with job._connect() as connection:
+                    source_before = tuple(connection.iterdump())
+                a,b,c,d = self._patches(store)
+                with a,b,c,d,patch("src.pop_lab_data.prepare_symbol", side_effect=AssertionError("No source reads")), \
+                        patch("src.pop_lab_data.load_expiration", side_effect=AssertionError("No chain reads")):
+                    app = self._app()
+                self.assertFalse(app.exception, [repr(item) for item in app.exception])
+                info = " ".join(item.value for item in app.info)
+                captions = " ".join(item.value for item in app.caption)
+                if status in stopped:
+                    self.assertIn("SCAN STOPPED // No matches were saved before this run stopped.", info)
+                    self.assertTrue(any(original["error"] in item.value for item in app.warning))
+                elif status == "paused":
+                    self.assertIn("SCAN PAUSED // Resume", info)
+                    self.assertIn("Scan paused; resume to continue.", captions)
+                elif status == "complete":
+                    self.assertIn("NO QUALIFYING TRADES IN COMPLETED COVERAGE", info)
+                else:
+                    self.assertIn("SEARCH IN PROGRESS", info)
+                    self.assertIn("Progress above continues independently.", captions)
+                if status != "running":
+                    self.assertNotIn("SEARCH IN PROGRESS", info)
+                    self.assertNotIn("Progress above continues independently.", captions)
+                displayed = app.session_state["_pop_result_snapshot"]["summary"]
+                self.assertEqual(displayed["worker_status"], status)
+                self.assertEqual(displayed["state"], "PAUSED" if status in stopped else before["state"])
+                self.assertEqual(store.manifest, original)
+                self.assertEqual(job.summary(), before)
+                self.assertEqual(job.settings(), original["settings"])
+                with job._connect() as connection:
+                    self.assertEqual(tuple(connection.iterdump()), source_before)
+
+    def test_paused_browser_results_keep_resume_message_without_worker_metadata(self):
+        job = start_job(["XSP"], self.settings)
+        job.set_paused(True)
+        globals()["_background_ui_jobs"] = (job, self.browser, self.settings)
+        with patch.object(ScanJob, "advance", side_effect=AssertionError("Paused sources must not advance")):
+            app = AppTest.from_string("from src.pop_lab_ui import _clean_state, _render_job_results\n"
+                "from tests.test_pop_lab_background_ui import _background_ui_jobs\n"
+                "job,browser,settings=_background_ui_jobs\n"
+                "_render_job_results(None,_clean_state({'settings':settings}),job,job.summary(),'owner')\n").run(timeout=30)
+        self.assertFalse(app.exception, [repr(item) for item in app.exception])
+        self.assertTrue(any("SCAN PAUSED // Resume" in item.value for item in app.info))
+        self.assertFalse(any("SEARCH IN PROGRESS" in item.value for item in app.info))
+        self.assertFalse(any("Progress above continues independently." in item.value for item in app.caption))
+        self.assertTrue(any("QUICK LIMITED COVERAGE" in item.value for item in app.caption))
+        self.assertEqual(job.summary()["state"], "PAUSED")
+
+    def test_recorded_bounded_source_caption_is_visible_with_no_new_market_reads(self):
+        store=FakeStore(self.job)
+        base=ScanJob.summary
+        def summary(job):
+            result=base(job)
+            if job.path==self.job.path:
+                result.update(expiration_scope_limited=True,source_min_dte=1,source_max_dte=120)
+            return result
+        a,b,c,d=self._patches(store)
+        with a,b,c,d,patch.object(ScanJob,"summary",summary):
+            app=self._app()
+            self.assertFalse(app.exception,[repr(x) for x in app.exception])
+        captions=" ".join(item.value for item in app.caption)
+        self.assertIn("original 1–120 DTE window",captions)
+        self.assertIn("outside that window were not captured",captions)
+        self.assertFalse(any(button.key=="pop_preview_order" for button in app.button))
+
     def test_first_checkpoint_rerun_converges_and_cancel_controls_change_immediately(self):
         store = FakeStore(self.job,"queued")
         store.publish_on_poll = True

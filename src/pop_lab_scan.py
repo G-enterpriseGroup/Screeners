@@ -26,6 +26,8 @@ from typing import Any, Callable, Sequence
 from zoneinfo import ZoneInfo
 
 from src.pop_lab_math import Leg, analyze
+from src.pop_lab_filters import (expiry_allowed, expiry_bounds, filter_enabled, is_modern,
+                                 numeric_limit, score_budget, selected_strategy)
 from src.vertical_options import validate_vertical
 
 
@@ -338,48 +340,79 @@ def qualification(candidate: Candidate, settings: dict[str, Any]) -> tuple[str, 
     """Recheck cached modeled trades against controls with zero broker I/O."""
     analysis = candidate.analysis
     reasons: list[str] = []
+    modern = is_modern(settings)
+    if modern and any(not _quote_is_modelable(q) for q in candidate.quotes):
+        reasons.append("Invalid or unverified option quote")
     roots = {str(_value(q, "root_symbol") or "").upper() for q in candidate.quotes}
     if not roots or "" in roots or len(roots) != 1:
         reasons.append("Mixed or unverified option roots; native multi-leg ticket unavailable")
-    minimum_pop = _finite(settings.get("min_pop", 85)) or 85
+    selected = selected_strategy(settings)
+    if modern and selected and selected != "Automatic":
+        names = {selected} if isinstance(selected, str) else selected
+        if not isinstance(names, (set, frozenset, list, tuple)) or candidate.strategy not in names:
+            reasons.append("Strategy outside selected scope")
+    minimum_pop = numeric_limit(settings, "min_pop", 85)
+    if not modern:
+        minimum_pop = minimum_pop or 85
     pop = _number_from_analysis(analysis, "pop", "probability_of_profit")
-    if pop is None or pop * 100 + 1e-9 < minimum_pop:
-        reasons.append(f"POP below {minimum_pop:g}%" if pop is not None else "POP unavailable")
-    minimum_rr = _finite(settings.get("min_rr", 2)) or 0
-    relax_rr = settings.get("mode") == "High Probability Mode" and bool(settings.get("relax_rr", False))
+    if pop is None or modern and not 0 <= pop <= 1:
+        reasons.append("POP unavailable or invalid" if modern else "POP unavailable")
+    elif filter_enabled(settings, "min_pop"):
+        if minimum_pop is None:
+            reasons.append("Minimum POP setting unavailable")
+        elif pop * 100 + 1e-9 < minimum_pop:
+            reasons.append(f"POP below {minimum_pop:g}%")
+    minimum_rr = numeric_limit(settings, "min_rr", 2)
+    if not modern:
+        minimum_rr = minimum_rr or 0
+    relax_rr = (not modern and settings.get("mode") == "High Probability Mode"
+                and bool(settings.get("relax_rr", False)))
     ratio = candidate.effective_reward_risk
-    if not relax_rr and (ratio is None or ratio + 1e-9 < minimum_rr):
-        reasons.append(f"Reward/risk below {minimum_rr:g}:1" if ratio is not None else "Reward/risk unavailable")
+    if filter_enabled(settings, "min_rr") and not relax_rr:
+        if minimum_rr is None:
+            reasons.append("Minimum reward/risk setting unavailable")
+        elif ratio is None or ratio + 1e-9 < minimum_rr:
+            reasons.append(f"Reward/risk below {minimum_rr:g}:1" if ratio is not None else "Reward/risk unavailable")
     risk = _number_from_analysis(analysis, "max_loss")
-    maximum_risk = _finite(settings.get("max_risk", 500)) or 0
+    maximum_risk = numeric_limit(settings, "max_risk", 500)
+    if not modern:
+        maximum_risk = maximum_risk or 0
     # Every enumerated candidate is one position. A user increasing their
     # contract *ceiling* must not accidentally disqualify a valid one-lot trade.
-    if risk is None or risk <= 0 or risk > maximum_risk + 1e-9:
-        reasons.append(f"Maximum loss above ${maximum_risk:g}" if risk is not None else "Maximum loss unavailable")
-    minimum_oi = _finite(settings.get("min_oi", 100)) or 0
-    minimum_volume = _finite(settings.get("min_volume", 20)) or 0
-    max_spread = _finite(settings.get("max_spread"))
-    for q in candidate.quotes:
-        observed = _finite(_value(q, "open_interest"))
-        if observed is None or observed < minimum_oi:
-            reasons.append(f"Open interest below {minimum_oi:g} or unavailable")
-            break
-    for q in candidate.quotes:
-        observed = _finite(_value(q, "volume"))
-        if observed is None or observed < minimum_volume:
-            reasons.append(f"Option volume below {minimum_volume:g} or unavailable")
-            break
+    if risk is None or risk <= 0:
+        reasons.append("Maximum loss unavailable or invalid" if modern else (
+            f"Maximum loss above ${maximum_risk:g}" if risk is not None else "Maximum loss unavailable"))
+    elif filter_enabled(settings, "max_risk"):
+        if maximum_risk is None:
+            reasons.append("Maximum risk setting unavailable")
+        elif risk > maximum_risk + 1e-9:
+            reasons.append(f"Maximum loss above ${maximum_risk:g}")
+    minimum_oi = numeric_limit(settings, "min_oi", 100)
+    minimum_volume = numeric_limit(settings, "min_volume", 20)
+    max_spread = numeric_limit(settings, "max_spread", None)
+    if filter_enabled(settings, "min_oi"):
+        for q in candidate.quotes:
+            observed = _finite(_value(q, "open_interest"))
+            if observed is None or observed < (minimum_oi or 0):
+                reasons.append(f"Open interest below {minimum_oi or 0:g} or unavailable")
+                break
+    if filter_enabled(settings, "min_volume"):
+        for q in candidate.quotes:
+            observed = _finite(_value(q, "volume"))
+            if observed is None or modern and minimum_volume is None or observed < (minimum_volume or 0):
+                reasons.append(f"Option volume below {minimum_volume or 0:g} or unavailable")
+                break
     if max_spread is not None and any(
         (_finite(_value(q, "ask")) or 0) - (_finite(_value(q, "bid")) or 0) > max_spread + 1e-9
         for q in candidate.quotes
     ):
         reasons.append(f"Bid/ask spread above ${max_spread:g}")
-    max_abs_delta = _finite(settings.get("max_abs_delta"))
+    max_abs_delta = numeric_limit(settings, "max_abs_delta", None)
     if max_abs_delta is not None:
         net_delta = candidate.net_greeks["delta"]
         if net_delta is None or abs(net_delta) > max_abs_delta + 1e-9:
             reasons.append("Net delta unknown or above limit")
-    minimum_protection = _finite(settings.get("min_em_protection", 0)) or 0
+    minimum_protection = numeric_limit(settings, "min_em_protection", 0) or 0
     if minimum_protection > 0:
         short_strikes = [_strike(quote) for quote, leg in zip(candidate.quotes, candidate.legs)
                          if leg.action.upper().startswith("SELL")]
@@ -396,10 +429,14 @@ def qualification(candidate: Candidate, settings: dict[str, Any]) -> tuple[str, 
     if settings.get("cash_only", False):
         if any(leg.settlement != "CASH" for leg in candidate.legs):
             reasons.append("Cash settlement unverified or unavailable")
-    avoid_days = int(settings.get("earnings_avoid_days", 0) or 0)
-    if avoid_days > 0 and not candidate.is_index:
+    avoid_limit = numeric_limit(settings, "earnings_avoid_days", 0)
+    avoid_days = int(avoid_limit or 0)
+    if (filter_enabled(settings, "earnings_avoid_days") and not candidate.is_index
+            and (avoid_days > 0 or modern)):
         earnings_date = candidate.earnings_date
-        if not isinstance(earnings_date, date):
+        if modern and avoid_limit is None:
+            reasons.append("Earnings exclusion setting unavailable")
+        elif not isinstance(earnings_date, date):
             reasons.append("Earnings date unverified")
         elif abs((earnings_date - candidate.expiry).days) <= avoid_days:
             reasons.append(f"Earnings within {avoid_days} days of expiration")
@@ -414,7 +451,7 @@ def rescore(candidate: Candidate, settings: dict[str, Any]) -> Candidate:
     """Apply changed filters/capital limit to existing quotes with no market I/O."""
     score = _score(candidate.analysis, candidate.liquidity_score,
                    candidate.reliability_score, candidate.execution_score,
-                   float(settings.get("max_risk", 500)), candidate.legs)
+                   score_budget(settings), candidate.legs)
     return replace(candidate, score=score, reasons=qualification(candidate, settings))
 
 
@@ -456,14 +493,14 @@ def scan_symbol(
     attempted = 0
     skipped_models: dict[str, int] = {}
     truncated = False
-    dte_min = int(settings.get("min_dte", 1) or 0)
-    dte_max = int(settings.get("max_dte", 45) or 45)
-    selected = settings.get("strategy", settings.get("strategies", "Automatic"))
+    dte_min, dte_max = expiry_bounds(settings)
+    selected = selected_strategy(settings)
     selected_names = ({selected} if isinstance(selected, str) else set(selected)) if selected and selected != "Automatic" else None
     is_index = bool(settings.get("is_index", False))
     earnings_date = settings.get("earnings_date")
     market_date = valuation_time.astimezone(_ET).date()
-    eligible_expiries = [expiry for expiry in expiries if dte_min <= (expiry - market_date).days <= dte_max]
+    eligible_expiries = [expiry for expiry in expiries
+                        if expiry_allowed((expiry - market_date).days, dte_min, dte_max)]
     expiry_budget = max(1, MAX_COMBINATIONS_PER_SYMBOL // max(1, len(eligible_expiries)))
     strategy_budget = max(1, expiry_budget // (len(selected_names) if selected_names else 9))
     for expiry in eligible_expiries:
@@ -543,7 +580,7 @@ def scan_symbol(
                 quotes, atm_pair, valuation_time, bounded=strike_scope_bounded,
             )
             composite_score = _score(analysis, liquidity_score, reliability_score,
-                                     execution_score, float(settings.get("max_risk", 500)), legs)
+                                     execution_score, score_budget(settings), legs)
             research_only = any(_value(q, "research_only", False) for q in quotes)
             research_reasons = ()
             if any(leg.action == "SELL" and leg.exercise_style == "AMERICAN" for leg in legs):
@@ -552,7 +589,7 @@ def scan_symbol(
                 reliability_score = min(50.0, max(0.0, reliability_score - 30))
                 reliability_notes = (*reliability_notes, *research_reasons)
                 composite_score = _score(analysis, liquidity_score, reliability_score,
-                                         execution_score, float(settings.get("max_risk", 500)), legs)
+                                         execution_score, score_budget(settings), legs)
             provisional = Candidate(symbol, spot_value, name, expiry, legs, analysis,
                                     composite_score, (), atm_iv,
                                     expected_move, liquidity_score, quotes,
@@ -578,7 +615,7 @@ def scan_symbol(
             notes = (*candidate.reliability_notes, "overall combination coverage limited")
             score = _score(candidate.analysis, candidate.liquidity_score,
                            reliability, candidate.execution_score,
-                           float(settings.get("max_risk", 500)), candidate.legs)
+                           score_budget(settings), candidate.legs)
             adjusted.append(replace(candidate, reliability_score=reliability,
                                     reliability_notes=notes, score=score))
         results = adjusted
@@ -705,11 +742,13 @@ def _priority_at(ordinal: int, prefix: tuple[int, ...], excluded: tuple[int, ...
 
 def _deep_leg_rejection(q: Any, settings: dict[str, Any]) -> str | None:
     oi, volume = _finite(q.open_interest), _finite(q.volume)
-    if oi is None or oi < float(settings.get("min_oi", 100)):
+    if filter_enabled(settings, "min_oi") and (oi is None or oi < float(settings.get("min_oi", 100))):
         return "Open interest below selected minimum or unavailable"
-    if volume is None or volume < float(settings.get("min_volume", 20)):
-        return "Option volume below selected minimum or unavailable"
-    maximum_spread = _finite(settings.get("max_spread"))
+    if filter_enabled(settings, "min_volume"):
+        minimum_volume = numeric_limit(settings, "min_volume", 20)
+        if volume is None or minimum_volume is None or volume < minimum_volume:
+            return "Option volume below selected minimum or unavailable"
+    maximum_spread = numeric_limit(settings, "max_spread", None)
     if maximum_spread is not None and q.ask - q.bid > maximum_spread + 1e-9:
         return "Bid/ask spread above selected maximum"
     if settings.get("cash_only", False) and q.settlement != "CASH":
@@ -739,11 +778,10 @@ def _deep_units(rows: Sequence[Any], spot: float, valuation_time: datetime,
     valid = [row for _, row in sorted(unique.items(), key=lambda item: repr(item[0]))]
     contract_rejections = Counter()
     groups = {}
-    minimum = int(settings.get("min_dte", 1) or 0)
-    maximum = int(settings.get("max_dte", 45) or 45)
+    minimum, maximum = expiry_bounds(settings)
     market_date = valuation_time.astimezone(_ET).date()
     for row in valid:
-        if not minimum <= (row.expiration - market_date).days <= maximum:
+        if not expiry_allowed((row.expiration - market_date).days, minimum, maximum):
             continue
         settlement = _value(row, "settlement_time")
         root = str(_value(row, "root_symbol", "") or "")
@@ -751,7 +789,7 @@ def _deep_units(rows: Sequence[Any], spot: float, valuation_time: datetime,
             diagnostics.append(f"{row.expiration} / {root or 'UNKNOWN'}: verified future settlement unavailable")
             continue
         groups.setdefault((row.expiration, root, settlement), []).append(row)
-    selected = settings.get("strategy", settings.get("strategies", "Automatic"))
+    selected = selected_strategy(settings)
     names = None if selected == "Automatic" or not selected else ({selected} if isinstance(selected, str) else set(selected))
     units = []
     for key, contracts in sorted(groups.items()):
@@ -896,16 +934,20 @@ def _deep_prefilter(name: str, quotes: tuple[Any, ...], sides: tuple[str, ...],
             payoff += (1 if side == "BUY" else -1) * quantity * intrinsic * 100
         values.append(payoff)
     risk = -min(values)
-    budget = float(settings.get("max_risk", 500))
+    budget = numeric_limit(settings, "max_risk", 500)
     # Leave floating-point boundary cases to exact model qualification.
-    tolerance = max(1e-9, abs(risk) * 1e-10, abs(budget) * 1e-10)
-    if risk <= 0 or risk > budget + tolerance:
+    tolerance = max(1e-9, abs(risk) * 1e-10, abs(budget or 0) * 1e-10)
+    if not math.isfinite(risk) or risk <= 0:
+        return "Maximum expiration loss is invalid or unbounded"
+    if filter_enabled(settings, "max_risk") and (budget is None or risk > budget + tolerance):
         return "Maximum expiration loss above selected budget or invalid"
-    relax = settings.get("mode") == "High Probability Mode" and settings.get("relax_rr", False)
+    relax = (not is_modern(settings) and settings.get("mode") == "High Probability Mode"
+             and settings.get("relax_rr", False))
     tail = sum((1 if side == "BUY" else -1) * quantity for q, side, quantity in zip(quotes, sides, quantities) if q.kind == "CALL")
     ratio = math.inf if tail > 0 and name in {"Long straddle", "Long strangle"} else max(values) / risk
-    minimum_ratio = float(settings.get("min_rr", 2))
-    if not relax and ratio + max(1e-9, abs(ratio) * 1e-10) < minimum_ratio:
+    minimum_ratio = numeric_limit(settings, "min_rr", 2)
+    if filter_enabled(settings, "min_rr") and not relax and (minimum_ratio is None
+            or ratio + max(1e-9, abs(ratio) * 1e-10) < minimum_ratio):
         return "Reward/risk below selected minimum"
     return None
 
@@ -992,7 +1034,7 @@ def scan_page(symbol: str, spot: float, rows: Sequence[Any], valuation_time: dat
         if assignment:
             reliability = min(50.0, max(0.0, reliability - 30))
             notes = (*notes, *research_reasons)
-        score = _score(analysis, liquidity, reliability, execution, float(settings.get("max_risk", 500)), legs)
+        score = _score(analysis, liquidity, reliability, execution, score_budget(settings), legs)
         candidate = Candidate(symbol, value, unit["name"], unit["expiry"], legs, analysis, score, (), iv,
                               analysis.expected_move, liquidity, quotes, _net_greeks(legs),
                               settings.get("earnings_date"), bool(settings.get("is_index", False)),

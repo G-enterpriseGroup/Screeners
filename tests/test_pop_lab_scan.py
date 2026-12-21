@@ -614,5 +614,157 @@ class PopLabScanTests(unittest.TestCase):
         self.assertFalse(first.complete)
 
 
+class ModernFilterScanTests(unittest.TestCase):
+    @staticmethod
+    def settings(**changes):
+        return {**BASE_SETTINGS, "filter_policy_version": 2,
+                "min_pop_enabled": False, "min_rr_enabled": False,
+                "max_risk_enabled": False, "min_volume_enabled": False,
+                "earnings_avoid_days_enabled": False, "strategy_enabled": False,
+                **changes}
+
+    @staticmethod
+    def candidate():
+        return next(c for c in PopLabScanTests()._xsp().candidates
+                    if c.strategy == "Iron condor"
+                    and [leg.strike for leg in c.legs] == [660, 665, 733, 738])
+
+    def test_independent_threshold_switches_requalify_and_rescore(self):
+        candidate = self.candidate()
+        for key, threshold, reason in (("min_pop", 99, "POP below"),
+                ("min_rr", 2, "Reward/risk"), ("max_risk", 449, "Maximum loss"),
+                ("min_volume", 301, "Option volume")):
+            with self.subTest(key=key):
+                on = self.settings(**{key: threshold, key + "_enabled": True})
+                off = {**on, key + "_enabled": False}
+                self.assertTrue(any(reason in item for item in qualification(candidate, on)))
+                self.assertEqual(qualification(candidate, off), ())
+                self.assertEqual(rescore(candidate, off).reasons, ())
+                self.assertTrue(math.isfinite(rescore(candidate, off).score))
+
+    def test_rr_switch_overrides_modes_but_legacy_relax_remains_unchanged(self):
+        candidate = self.candidate()
+        for mode in ("Strict Mode", "High Probability Mode", "Custom Mode"):
+            settings = self.settings(mode=mode, relax_rr=True, min_rr_enabled=True)
+            self.assertTrue(any("Reward/risk" in item for item in qualification(candidate, settings)))
+            self.assertEqual(qualification(candidate, {**settings, "min_rr_enabled": False}), ())
+        legacy = {**BASE_SETTINGS, "mode": "High Probability Mode", "relax_rr": True,
+                  "min_pop_enabled": False, "max_risk_enabled": False, "min_rr_enabled": True}
+        self.assertFalse(any("Reward/risk" in item for item in qualification(candidate, legacy)))
+        legacy.update(mode="Strict Mode", min_rr_enabled=False)
+        self.assertTrue(any("Reward/risk" in item for item in qualification(candidate, legacy)))
+
+    def test_missing_volume_is_unknown_and_enabled_zero_is_a_real_threshold(self):
+        candidate = self.candidate()
+        missing = replace(candidate, quotes=tuple(replace(q, volume=None, open_interest=None)
+                                                 for q in candidate.quotes))
+        enabled = self.settings(min_volume_enabled=True, min_volume=0)
+        self.assertTrue(any("Option volume" in item for item in qualification(missing, enabled)))
+        self.assertEqual(qualification(missing, {**enabled, "min_volume_enabled": False}), ())
+        zero = replace(missing, quotes=tuple(replace(q, volume=0) for q in missing.quotes))
+        self.assertEqual(qualification(zero, enabled), ())
+        self.assertTrue(all(q.volume is None for q in missing.quotes))
+
+    def test_removed_limits_cannot_prune_models_or_reject_unknown_optional_data(self):
+        rows = [replace(quote(kind, 706, 1, 3), volume=None, open_interest=None, delta=None)
+                for kind in ("CALL", "PUT")]
+        settings = self.settings(strategy="Long straddle", strategy_enabled=True,
+            min_oi=100000, min_volume=100000, max_spread=.001, max_abs_delta=0,
+            min_em_protection=500, min_dte=10000, max_dte=10000)
+        for engine in (scan_symbol, scan_page):
+            with self.subTest(engine=engine.__name__):
+                result = engine("XSP", 706, rows, VALUATION, settings)
+                self.assertEqual(result.evaluated, 1)
+                self.assertEqual(len(result.candidates), 1)
+                candidate = result.candidates[0]
+                self.assertEqual(candidate.reasons, ())
+                self.assertIsNone(candidate.net_greeks["delta"])
+                self.assertTrue(all(q.open_interest is None for q in candidate.quotes))
+
+    def test_risk_and_pop_off_do_not_accept_invalid_models_or_quotes(self):
+        candidate = self.candidate()
+        for risk in (None, float("inf"), float("nan"), 0, -1):
+            bad = replace(candidate, analysis=replace(candidate.analysis, max_loss=risk))
+            self.assertTrue(any("Maximum loss" in item for item in qualification(bad, self.settings())))
+        for pop in (None, -0.1, 1.1):
+            bad = replace(candidate, analysis=replace(candidate.analysis, pop=pop))
+            self.assertTrue(any("POP unavailable" in item for item in qualification(bad, self.settings())))
+        bad = replace(candidate, quotes=(replace(candidate.quotes[0], bid=2, ask=1), *candidate.quotes[1:]))
+        self.assertTrue(any("Invalid or unverified" in item for item in qualification(bad, self.settings())))
+        invalid_limit = self.settings(max_risk_enabled=True, max_risk=None)
+        self.assertTrue(any("Maximum risk setting" in item for item in qualification(candidate, invalid_limit)))
+
+    def test_earnings_off_unknown_and_on_same_day_are_distinct(self):
+        candidate = replace(self.candidate(), is_index=False, earnings_date=None)
+        self.assertEqual(qualification(candidate, self.settings(earnings_avoid_days=7)), ())
+        enabled = self.settings(earnings_avoid_days_enabled=True, earnings_avoid_days=0)
+        self.assertIn("Earnings date unverified", qualification(candidate, enabled))
+        same_day = replace(candidate, earnings_date=candidate.expiry)
+        self.assertTrue(any("Earnings within 0" in item for item in qualification(same_day, enabled)))
+        next_day = replace(candidate, earnings_date=candidate.expiry + timedelta(days=1))
+        self.assertEqual(qualification(next_day, enabled), ())
+
+    def test_strategy_switch_controls_enumeration_and_existing_candidate_filters(self):
+        candidate = self.candidate()
+        on = self.settings(strategy="Long straddle", strategy_enabled=True)
+        self.assertIn("Strategy outside selected scope", qualification(candidate, on))
+        self.assertEqual(rescore(candidate, {**on, "strategy_enabled": False}).reasons, ())
+        rows = [quote(kind, 706, 1, 1.01) for kind in ("CALL", "PUT")]
+        unsupported = self.settings(strategy="Defined-risk calendar", strategy_enabled=True)
+        for engine in (scan_symbol, scan_page):
+            self.assertFalse(engine("XSP", 706, rows, VALUATION, unsupported).candidates)
+            restored = engine("XSP", 706, rows, VALUATION, {**unsupported, "strategy_enabled": False})
+            self.assertEqual({c.strategy for c in restored.candidates}, {"Long straddle"})
+
+    def test_all_nonelapsed_dates_include_zero_dte_and_beyond_730_days(self):
+        rows = []
+        expected = {VALUATION.date(), VALUATION.date() + timedelta(days=731)}
+        for days in (-1, 0, 731):
+            expiry = VALUATION.date() + timedelta(days=days)
+            settle = VALUATION + timedelta(days=days, hours=2)
+            for kind in ("CALL", "PUT"):
+                q = quote(kind, 706, 1, 1.01)
+                rows.append(replace(q, expiration=expiry, settlement_time=settle,
+                                    osi_key=f"XSP{expiry:%y%m%d}{kind[0]}00706000"))
+        settings = self.settings(strategy="Long straddle", strategy_enabled=True, min_dte=1, max_dte=45)
+        for engine in (scan_symbol, scan_page):
+            result = engine("XSP", 706, rows, VALUATION, settings)
+            self.assertEqual({c.expiry for c in result.candidates}, expected)
+            self.assertTrue(all(c.analysis.max_loss > 0 for c in result.candidates))
+            legacy = {k: v for k, v in settings.items() if k != "filter_policy_version"}
+            self.assertFalse(engine("XSP", 706, rows, VALUATION, legacy).candidates)
+
+    def test_same_switches_resume_exactly_and_changed_switch_fences_cursor(self):
+        rows = [quote("CALL", strike, price, price + .01)
+                for strike, price in ((706, 2), (707, 1.5), (708, 1))]
+        rows.append(quote("PUT", 706, 1, 1.01))
+        settings = self.settings(strategy="Bull call debit spread", strategy_enabled=True)
+        first = scan_page("XSP", 706, rows, VALUATION, settings, max_attempts=1)
+        self.assertFalse(first.complete)
+        tail = scan_page("XSP", 706, rows, VALUATION, settings,
+                         cursor=first.next_cursor, max_attempts=100)
+        fresh = scan_page("XSP", 706, rows, VALUATION, settings, max_attempts=100)
+        self.assertTrue(tail.complete)
+        self.assertEqual(first.candidates + tail.candidates, fresh.candidates)
+        with self.assertRaisesRegex(ValueError, "cursor does not match"):
+            scan_page("XSP", 706, rows, VALUATION, {**settings, "min_pop_enabled": True},
+                      cursor=first.next_cursor)
+
+    def test_partial_modern_settings_use_new_shared_pop_and_volume_defaults(self):
+        candidate = self.candidate()
+        between = replace(candidate, analysis=replace(candidate.analysis, pop=.82))
+        pop_settings = self.settings(min_pop_enabled=True)
+        pop_settings.pop("min_pop")
+        self.assertEqual(qualification(between, pop_settings), ())
+        legacy = {key: value for key, value in pop_settings.items() if key != "filter_policy_version"}
+        self.assertTrue(any("POP below 85" in item for item in qualification(between, legacy)))
+        one = replace(candidate, quotes=tuple(replace(q, volume=1) for q in candidate.quotes))
+        volume_settings = self.settings(min_volume_enabled=True)
+        volume_settings.pop("min_volume")
+        self.assertEqual(qualification(one, volume_settings), ())
+        legacy = {key: value for key, value in volume_settings.items() if key != "filter_policy_version"}
+        self.assertTrue(any("Option volume below 20" in item for item in qualification(one, legacy)))
+
+
 if __name__ == "__main__":
     unittest.main()

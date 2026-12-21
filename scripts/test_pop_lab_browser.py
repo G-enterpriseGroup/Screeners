@@ -91,7 +91,7 @@ candidate = Candidate(
 )
 state = ui._clean_state({
     "watchlists": {"Cash-Settled Indexes": ["XSP"]}, "selected": ["XSP"],
-    "settings": {"mode": "High Probability Mode", "relax_rr": True},
+    "settings": {"mode": "High Probability Mode", "relax_rr": True, "max_risk":800},
 })
 def restored(vault):
     return ui._clean_state(st.session_state.get("_pop_state_" + ui._memory_key(vault), state)), True
@@ -100,7 +100,7 @@ ui._MEMORY = lambda **kwargs: None
 ui._verified_gex = lambda *args: "UNVERIFIED"
 if "_pop_batches" not in st.session_state:
     st.session_state["_pop_batches"] = [ScanResult((candidate,), 1, 4, (), symbol="XSP")]
-    st.session_state["_pop_scope"] = hashlib.sha256(b"XSP:1:45").hexdigest()
+    st.session_state["_pop_scope"] = ui._scope_key(["XSP"], state["settings"])
     st.session_state["_pop_math_signature"] = ("Natural", "Automatic", .65, 0.0, True)
     spot = SpotQuote("XSP", 706.62, "LAST", now, "REALTIME", "INDEX", None)
     st.session_state["_pop_loaded"] = {"XSP": LoadedSymbol(
@@ -177,6 +177,13 @@ def main() -> int:
                         except (ElementClickInterceptedException, StaleElementReferenceException):
                             return False
                     WebDriverWait(driver, 20).until(open_panel)
+                assert driver.find_element(By.CSS_SELECTOR, 'input[aria-label="CUSTOM POP %"]').get_attribute('value') == '80'
+                assert float(driver.find_element(By.CSS_SELECTOR, 'input[aria-label="MAX RISK $"]').get_attribute('value')) == 800
+                for removed in ('MIN DTE','MAX DTE','MIN OPEN INTEREST','MAX SPREAD $','MAX |NET DELTA|',
+                                'MIN MOVE PROTECTION %','CREDIT PROFIT TARGET %','DEBIT PROFIT TARGET %'):
+                    assert not driver.find_elements(By.CSS_SELECTOR, 'input[aria-label="'+removed+'"]'), removed
+                volume = driver.find_element(By.CSS_SELECTOR, 'input[aria-label="MIN VOLUME"]')
+                assert volume.get_property('disabled') and float(volume.get_attribute('value')) == 1
                 observed = driver.execute_script("""
                 const viewport = document.documentElement.clientWidth;
                 const cards = [...document.querySelectorAll('.st-key-pop_lab .pl-card')];
@@ -415,19 +422,16 @@ def main() -> int:
                         focus["outline"] == "rgb(0, 104, 255)"), focus
                 ActionChains(driver).send_keys(Keys.SPACE).perform()
                 WebDriverWait(driver, 20).until(lambda _: cash_switch().is_selected() == initial)
-                mode = driver.find_element(By.CSS_SELECTOR,
-                    '.st-key-pop_lab [data-testid="stSelectbox"] input[aria-label="TRADING MODE"]')
-                driver.execute_script("arguments[0].scrollIntoView({block:'center'})", mode)
-                mode.click()
-                WebDriverWait(driver, 20).until(lambda browser: browser.find_element(
-                    By.XPATH, '//*[@role="option" and contains(.,"Strict Mode")]')).click()
+                ratio_xpath = ("//div[contains(@class,'st-key-pop_lab')]"
+                               "//label[.//input[@role='switch']]"
+                               "[contains(.,'REWARD:RISK FILTER')]")
+                ratio_label = driver.find_element(By.XPATH, ratio_xpath)
+                driver.execute_script("arguments[0].scrollIntoView({block:'center'})", ratio_label)
+                assert not ratio_label.find_element(By.CSS_SELECTOR, 'input[role="switch"]').is_selected()
                 disabled = WebDriverWait(driver, 20).until(lambda browser: browser.execute_script("""
-                    const input=[...document.querySelectorAll('.st-key-pop_lab input[role="switch"]')]
-                        .find(el=>el.closest('label')?.textContent.includes('RELAX REWARD'));
+                    const input=document.querySelector('.st-key-pop_lab input[aria-label="MIN REWARD:RISK"]');
                     if (!input || !input.disabled) return null;
-                    const track=input.closest('label').querySelector(':scope > div');
-                    const thumb=track?.querySelector(':scope > div');
-                    const a=getComputedStyle(track), b=getComputedStyle(thumb);
+                    const a=getComputedStyle(input);
                     const channels=value=>(value.match(/[\\d.]+/g)||[]).map(Number);
                     const luminance=value=>{
                         const rgb=channels(value).slice(0,3).map(v=>{
@@ -437,25 +441,19 @@ def main() -> int:
                     };
                     const ratio=(x,y)=>{const a=luminance(x),b=luminance(y);
                         return (Math.max(a,b)+.05)/(Math.min(a,b)+.05);};
-                    return {disabled:input.disabled,edge:a.outlineColor,
-                            outlineWidth:parseFloat(a.outlineWidth),
-                            thumb:b.backgroundColor,track:a.backgroundColor,
-                            edgeRatio:ratio(a.outlineColor,'rgb(0,0,0)'),
-                            thumbRatio:ratio(b.backgroundColor,a.backgroundColor),
-                            opacity:a.opacity,labelOpacity:getComputedStyle(input.closest('label')).opacity};
+                    return {disabled:input.disabled,value:input.value,
+                            textRatio:ratio(a.webkitTextFillColor||a.color,a.backgroundColor),opacity:a.opacity};
                 """))
-                assert (disabled["outlineWidth"] >= 1 and disabled["edgeRatio"] >= 3
-                        and disabled["thumbRatio"] >= 3
-                        and float(disabled["opacity"]) >= .75
-                        and float(disabled["labelOpacity"]) >= .75), disabled
-                if not mobile:
-                    # Keep the winner/card fixture intact for the next viewport.
-                    mode = driver.find_element(By.CSS_SELECTOR,
-                        '.st-key-pop_lab [data-testid="stSelectbox"] input[aria-label="TRADING MODE"]')
-                    driver.execute_script("arguments[0].scrollIntoView({block:'center'})", mode)
-                    mode.click()
-                    WebDriverWait(driver, 20).until(lambda browser: browser.find_element(
-                        By.XPATH, '//*[@role="option" and contains(.,"High Probability Mode")]')).click()
+                assert (disabled["disabled"] and float(disabled["value"]) == 2
+                        and disabled["textRatio"] >= 4.5 and float(disabled["opacity"]) >= .75), disabled
+                ratio_label.click()
+                WebDriverWait(driver, 20).until(lambda browser: not browser.find_element(
+                    By.CSS_SELECTOR, 'input[aria-label="MIN REWARD:RISK"]').get_property('disabled'))
+                assert float(driver.find_element(By.CSS_SELECTOR,
+                    'input[aria-label="MIN REWARD:RISK"]').get_attribute('value')) == 2
+                driver.find_element(By.XPATH, ratio_xpath).click()
+                WebDriverWait(driver, 20).until(lambda browser: browser.find_element(
+                    By.CSS_SELECTOR, 'input[aria-label="MIN REWARD:RISK"]').get_property('disabled'))
                 if mobile:
                     remove = driver.find_element(By.CSS_SELECTOR,
                         '.st-key-pop_lab [data-testid="stMultiSelect"] [data-tag] button[aria-label^="Remove"]')

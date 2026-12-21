@@ -115,6 +115,23 @@ class WorkerStop(BaseException):
         super().__init__(message)
 
 
+def _failure_frames(traceback):
+    """Keep code locations only; never serialize source, locals or error text."""
+    root = Path(__file__).resolve().parents[1]
+    frames = []
+    while traceback is not None:
+        code = traceback.tb_frame.f_code
+        try:
+            relative = Path(code.co_filename).resolve().relative_to(root)
+        except (ValueError, OSError):
+            pass
+        else:
+            frames.append({"file": relative.as_posix(), "line": traceback.tb_lineno,
+                           "function": code.co_name[:100]})
+        traceback = traceback.tb_next
+    return frames[-12:]
+
+
 def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=5400,
             client_factory=ETradeClient, clock=time.monotonic, checkpoint_seconds=60):
     directory = Path(output_dir)
@@ -270,7 +287,7 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=5400,
         log.event("FAILED", phase=phase, reason=error)
     except Exception as exc:
         error = "Worker failed (" + type(exc).__name__ + "); the last verified checkpoint remains available."
-        log.event("FAILED", phase=phase, reason=error)
+        log.event("FAILED", phase=phase, reason=error, frames=_failure_frames(exc.__traceback__))
     finally:
         log.event("FINISH", status=final_status, error=error)
         cache_updates = {}

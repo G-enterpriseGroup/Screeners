@@ -107,6 +107,33 @@ class BatchClosingClient(RecordedClosingClient):
                                         chain_type=chain_type, force_refresh=force_refresh)
 
 
+class LiveExpiryClient(RecordedClosingClient):
+    """Synthetic live source whose clock can naturally outgrow the spot TTL."""
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.clock = CLOSED - timedelta(hours=6)
+        self.invalid_quote = False
+
+    def get_quote(self, symbol, force_refresh=False):
+        self.calls.append(("quote", symbol, force_refresh))
+        if self.invalid_quote:
+            return {}
+        return quote(status="REALTIME", timestamp=self.clock, security_type="INDX")
+
+    def get_option_chain(self, symbol, year, month, day, *, no_of_strikes,
+                         chain_type, force_refresh=False):
+        expiry = date(year, month, day)
+        self.calls.append(("chain", symbol, expiry, no_of_strikes, chain_type, force_refresh))
+        pairs = [{kind.title(): broker_leg(kind, root=symbol, strikePrice=strike,
+                    bid=2.4, ask=2.5, timeStamp=int(self.clock.timestamp()),
+                    volume=300, openInterest=1000,
+                    osiKey=f"{symbol}{expiry:%y%m%d}{kind[0]}{strike * 1000:08d}")}
+                 for strike in (706, 707, 708) for kind in ("CALL", "PUT")]
+        payload = chain(*pairs, status="REALTIME", timestamp=self.clock)
+        payload["OptionChainResponse"]["SelectedED"] = {"year": year, "month": month, "day": day}
+        return payload
+
+
 def identity(candidate):
     return (candidate.symbol, candidate.strategy, candidate.expiry,
             tuple((leg.action, leg.kind, leg.strike, leg.quantity)
@@ -151,6 +178,247 @@ class PopLabJobTests(unittest.TestCase):
             return tuple(connection.iterdump())
         finally:
             connection.close()
+
+    @staticmethod
+    def modern_settings(**overrides):
+        return {**SETTINGS, "filter_policy_version": 2, "min_pop_enabled": False,
+                "min_rr_enabled": False, "max_risk_enabled": True, "min_volume_enabled": False,
+                "strategy_enabled": True, "scan_depth": "Deep", **overrides}
+
+    def test_live_stale_header_reprepares_before_pending_dates_and_checkpoint_resume(self):
+        for modern in (False, True):
+            with self.subTest(modern=modern):
+                settings = self.modern_settings() if modern else {**SETTINGS, "scan_depth": "Deep"}
+                client = LiveExpiryClient()
+                job = start_job(["XSP"], settings)
+                saved_settings = job.settings()
+                job.advance(client, max_reads=2, max_models=1, now=client.clock)
+                self.assertEqual([call[0] for call in client.calls], ["quote", "expirations"])
+                client.clock += timedelta(minutes=6)
+                before = len(client.calls)
+                refreshed = job.advance(client, max_reads=3, max_models=1, now=client.clock)
+                self.assertEqual([call[0] for call in client.calls[before:]], ["quote", "expirations"])
+                self.assertLessEqual(len(client.calls)-before, 3)
+                self.assertEqual(refreshed["state"], "RUNNING")
+                self.assertEqual(job.observations(["XSP"])["XSP"].spot_quote.quote_time, client.clock)
+                self.assertEqual(job.settings(), saved_settings)
+                with job._connect() as connection:
+                    self.assertEqual(connection.execute("SELECT COUNT(*) FROM units WHERE status='PENDING'").fetchone()[0], 2)
+                    path = Path(self.directory.name) / f"live-resume-{modern}.sqlite"
+                    with sqlite3.connect(path) as backup:
+                        connection.backup(backup)
+                resumed = ScanJob(str(path), job.generation)
+                for _ in range(12):
+                    before = len(client.calls)
+                    summary = resumed.advance(client, max_reads=3, max_models=20, now=client.clock)
+                    self.assertLessEqual(len(client.calls)-before, 3)
+                    if summary["state"].startswith("COMPLETE"):
+                        break
+                self.assertEqual(summary["state"], "COMPLETE")
+                self.assertEqual(summary["failed"], 0)
+                self.assertEqual(summary["done"], 2)
+                self.assertEqual({call[2] for call in client.calls if call[0] == "chain"}, set(EXPIRIES))
+                self.assertEqual(sum(call[0] == "quote" for call in client.calls), 2)
+                self.assertEqual(job.summary()["done"], 0)
+                self.assertTrue(resumed.query() or resumed.query(qualified=False))
+
+    def test_caught_stale_repreparation_failure_retires_only_pending_dates(self):
+        dates = (*EXPIRIES, date(2027, 1, 1))
+        for modern in (False, True):
+            with self.subTest(modern=modern):
+                settings = (self.modern_settings(max_dte=30) if modern
+                            else {**SETTINGS, "scan_depth": "Deep", "max_dte": 30})
+                client = LiveExpiryClient(expiries=dates)
+                job = start_job(["XSP"], settings)
+                saved_settings = job.settings()
+                job.advance(client, max_reads=2, max_models=1, now=client.clock)
+                job.advance(client, max_reads=2, max_models=1, now=client.clock)
+                with job._connect() as connection:
+                    original = {row["expiry"]: dict(row) for row in connection.execute("SELECT * FROM units")}
+                    self.assertEqual([row["status"] for row in original.values()].count("LOADED"), 2)
+                calls = list(client.calls)
+                client.clock += timedelta(minutes=6)
+                with patch.object(pop_lab_jobs, "prepare_symbol", side_effect=RuntimeError("source preparation failed")):
+                    job.advance(client, max_reads=3, max_models=1, now=client.clock)
+                self.assertEqual(client.calls, calls)
+                with job._connect() as connection:
+                    rows = {row["expiry"]: dict(row) for row in connection.execute("SELECT * FROM units")}
+                    self.assertEqual(connection.execute("SELECT status,header FROM symbols").fetchone()[0], "FAILED")
+                    for expiry, previous in original.items():
+                        if previous["status"] == "PENDING":
+                            self.assertEqual(rows[expiry]["status"], "FAILED")
+                            self.assertEqual(rows[expiry]["reason"], "source preparation failed")
+                        else:
+                            self.assertIn(rows[expiry]["status"], {"LOADED", "COMPLETE"})
+                            self.assertEqual(rows[expiry]["source"], previous["source"])
+                            self.assertEqual(rows[expiry]["valuation"], previous["valuation"])
+                            if previous["cursor"] is not None:
+                                self.assertEqual(rows[expiry]["cursor"], previous["cursor"])
+                for _ in range(8):
+                    summary = job.advance(client, max_reads=0, max_models=20, now=client.clock)
+                    if summary["state"].startswith("COMPLETE"):
+                        break
+                self.assertEqual(summary["state"], "COMPLETE WITH DATA GAPS")
+                self.assertEqual((summary["done"], summary["failed"]), (2, 1))
+                self.assertEqual(client.calls, calls)
+                self.assertEqual(job.settings(), saved_settings)
+
+    def test_invalid_packed_stale_repreparation_fails_closed_without_retry_loop(self):
+        for modern in (False, True):
+            with self.subTest(modern=modern):
+                settings = self.modern_settings() if modern else {**SETTINGS, "scan_depth": "Deep"}
+                client = LiveExpiryClient()
+                job = start_job(["XSP"], settings)
+                job.advance(client, max_reads=2, max_models=1, now=client.clock)
+                client.clock += timedelta(minutes=6)
+                client.invalid_quote = True
+                for _ in range(8):
+                    before = len(client.calls)
+                    summary = job.advance(client, max_reads=3, max_models=20, now=client.clock)
+                    self.assertLessEqual(len(client.calls)-before, 3)
+                    if summary["state"].startswith("COMPLETE"):
+                        break
+                self.assertEqual(summary["state"], "COMPLETE WITH DATA GAPS")
+                self.assertEqual((summary["failed"], summary["tickers_failed"]), (2, 1))
+                self.assertEqual([call[0] for call in client.calls], ["quote", "expirations", "quote"])
+                self.assertFalse(job.query())
+                self.assertTrue(all(row["status"] == "FAILED" for row in job.audit()))
+
+    def test_legacy_signatures_and_scope_remain_exactly_compatible(self):
+        from src.pop_lab_background import criteria_signature
+        self.assertEqual(job_signature(["XSP"], SETTINGS), "2c1bd08adf238000fcab2fa33b1da336ca6dbf33a87854443356f3cbf0350c81")
+        self.assertEqual(pop_lab_jobs._source_scope(["XSP"], SETTINGS), "6a02f8bf8a416e1d41d853ca58876f90a44c873eead17a049f6924308a155e3c")
+        self.assertEqual(criteria_signature(["XSP"], SETTINGS), "0b25e92e814c065c39cab76bc2108077e996db4765d0bb5f5c41cfac207ad0fc")
+        source = start_job(["XSP"], dict(SETTINGS))
+        self.complete(source, RecordedClosingClient())
+        replay = replay_recorded_job(source, ["XSP"], dict(SETTINGS))
+        self.assertFalse(replay.summary()["expiration_scope_limited"])
+        self.assertNotIn("expiration_scope_limited", replay.summary()["recorded_coverage"])
+
+    def test_modern_market_job_reads_all_dates_beyond_730_and_preserves_unknown_liquidity(self):
+        today = NOW.astimezone(timezone(timedelta(hours=-5))).date()
+        dates = (*EXPIRIES, today+timedelta(days=731), today+timedelta(days=1095))
+        class SparseClient(RecordedClosingClient):
+            def get_option_chain(self, *args, **kwargs):
+                payload = super().get_option_chain(*args, **kwargs)
+                for pair in payload["OptionChainResponse"]["OptionPair"]:
+                    for raw in pair.values():
+                        raw["volume"] = None
+                        raw["openInterest"] = None
+                return payload
+        client = SparseClient(expiries=dates)
+        settings = self.modern_settings()
+        job = start_job(["XSP"], settings)
+        done = self.complete(job, client)
+        self.assertEqual(done["state"], "COMPLETE")
+        self.assertGreater(done["evaluated"], 0)
+        self.assertEqual({call[2] for call in client.calls if call[0] == "chain"}, set(dates))
+        self.assertEqual(len([call for call in client.calls if call[0] == "chain"]), len(dates))
+        with job._connect() as connection:
+            units = connection.execute("SELECT source FROM units").fetchall()
+            self.assertEqual(len(units), len(dates))
+            for unit in units:
+                loaded = pop_lab_jobs._unpack(unit[0])
+                self.assertTrue(all(not q.issues and q.volume is None and q.open_interest is None for q in loaded.quote_rows))
+                self.assertTrue(all("missing liquidity data" in q.quality_notes for q in loaded.quote_rows))
+
+    def test_modern_volume_switch_distinguishes_unknown_from_observed_zero(self):
+        for volume, enabled, threshold, modeled in ((None, False, 1, True), (0, False, 1, True),
+                (None, True, 0, False), (0, True, 0, True), (0, True, 1, False), (1, True, 1, True)):
+            with self.subTest(volume=volume, enabled=enabled, threshold=threshold):
+                class SparseClient(RecordedClosingClient):
+                    def get_option_chain(self, *args, **kwargs):
+                        payload = super().get_option_chain(*args, **kwargs)
+                        for pair in payload["OptionChainResponse"]["OptionPair"]:
+                            for raw in pair.values():
+                                raw["volume"] = volume
+                                raw["openInterest"] = None
+                        return payload
+                settings = self.modern_settings(min_volume=threshold, min_volume_enabled=enabled)
+                job = start_job(["XSP"], settings)
+                done = self.complete(job, SparseClient(expiries=EXPIRIES[:1]))
+                self.assertEqual(done["evaluated"] > 0, modeled)
+                self.assertEqual(done["qualified"] > 0, modeled)
+                if not modeled:
+                    self.assertTrue(any("Option volume" in key for key in done["rejections"]))
+
+    def test_modern_recorded_broadening_is_private_and_keeps_original_window_through_nested_replay(self):
+        source = start_job(["XSP"], dict(SETTINGS))
+        self.complete(source, RecordedClosingClient())
+        before = self.stable_database_bytes(source)
+        logical = self.logical_database(source)
+        class NoMarket:
+            def __getattr__(self, name): raise AssertionError("Frozen comparison attempted a market read")
+        replay = replay_recorded_job(source, ["XSP"], self.modern_settings())
+        self.assertNotEqual(replay.path, source.path)
+        done = self.complete(replay, NoMarket())
+        self.assertEqual(done["state"], "COMPLETE WITH DATA GAPS")
+        self.assertTrue(done["expiration_scope_limited"])
+        self.assertEqual((done["source_min_dte"], done["source_max_dte"]), (1, 14))
+        self.assertFalse(done["source_coverage_complete"])
+        self.assertEqual(done["recorded_coverage"]["captured_dates"], 2)
+        self.assertEqual(done["recorded_coverage"]["missing_dates"], 0)
+        self.assertTrue(done["recorded_coverage"]["partial"])
+        self.assertEqual({row["expiry"] for row in replay.audit() if row["expiry"]}, {d.isoformat() for d in EXPIRIES})
+        nested = replay_recorded_job(replay, ["XSP"], self.modern_settings(max_risk_enabled=False))
+        nested_done = self.complete(nested, NoMarket())
+        self.assertTrue(nested_done["expiration_scope_limited"])
+        self.assertEqual((nested_done["source_min_dte"], nested_done["source_max_dte"]), (1, 14))
+        self.assertEqual(nested_done["recorded_coverage"], done["recorded_coverage"])
+        self.assertEqual(self.logical_database(source), logical)
+        self.assertEqual(Path(source.path).read_bytes(), before)
+
+    def test_modern_recorded_pause_reopen_resume_keeps_flags_cursor_and_signature(self):
+        source = start_job(["XSP"], dict(SETTINGS))
+        self.complete(source, RecordedClosingClient(dense_symbol="XSP"))
+        settings = self.modern_settings()
+        replay = replay_recorded_job(source, ["XSP"], settings)
+        class NoMarket:
+            def __getattr__(self, name): raise AssertionError("Frozen comparison attempted a market read")
+        replay.advance(NoMarket(), max_reads=8, max_models=1, now=NOW)
+        with replay._connect() as connection:
+            unit = connection.execute("SELECT * FROM units WHERE cursor IS NOT NULL LIMIT 1").fetchone()
+            self.assertIsNotNone(unit)
+            loaded = pop_lab_jobs._unpack(unit["source"])
+            cursor = pop_lab_jobs._unpack(unit["cursor"])
+            before = tuple(connection.execute("SELECT expiry,cursor FROM units ORDER BY expiry").fetchall())
+        replay.set_paused(True)
+        reopened = ScanJob(replay.path, replay.generation)
+        self.assertTrue(reopened.valid())
+        self.assertEqual(reopened.signature(), job_signature(["XSP"], settings))
+        self.assertEqual(reopened.settings(), {k:v for k,v in settings.items() if k != "scan_depth"})
+        self.assertEqual(reopened.advance(NoMarket(), max_reads=8, max_models=10, now=NOW)["state"], "PAUSED")
+        with reopened._connect() as connection:
+            self.assertEqual(tuple(connection.execute("SELECT expiry,cursor FROM units ORDER BY expiry").fetchall()), before)
+        changed = {**reopened.settings(), "min_volume_enabled": True,
+                   "earnings_date": loaded.spot_quote.earnings_date, "is_index": True}
+        with self.assertRaisesRegex(ValueError, "cursor does not match"):
+            pop_lab_jobs.scan_page("XSP", loaded.spot, loaded.quote_rows, datetime.fromisoformat(unit["valuation"]),
+                                   changed, cursor=cursor, max_attempts=1)
+        reopened.set_paused(False)
+        done = self.complete(reopened, NoMarket())
+        self.assertTrue(done["state"].startswith("COMPLETE"))
+        self.assertEqual(reopened.signature(), job_signature(["XSP"], settings))
+
+    def test_modern_replay_preserves_legacy_missing_liquidity_exclusions(self):
+        class MissingCallVolume(RecordedClosingClient):
+            def get_option_chain(self, *args, **kwargs):
+                payload = super().get_option_chain(*args, **kwargs)
+                payload["OptionChainResponse"]["OptionPair"][0]["Call"]["volume"] = None
+                return payload
+        source = start_job(["XSP"], dict(SETTINGS))
+        self.complete(source, MissingCallVolume(expiries=EXPIRIES[:1]))
+        original = self.logical_database(source)
+        replay = replay_recorded_job(source, ["XSP"], self.modern_settings())
+        with replay._connect() as connection:
+            loaded = pop_lab_jobs._unpack(connection.execute("SELECT source FROM units LIMIT 1").fetchone()[0])
+            excluded = [q for q in loaded.quote_rows if q.issues]
+            self.assertEqual(len(excluded), 1)
+            self.assertIn("missing liquidity data", excluded[0].issues)
+            self.assertEqual(excluded[0].volume, None)
+            self.assertTrue(connection.execute("SELECT 1 FROM diagnostics WHERE reason=?",
+                ("RECORDED SOURCE EXCLUSION // missing liquidity data",)).fetchone())
+        self.assertEqual(self.logical_database(source), original)
 
     def ranked_query_fixture(self):
         """Store real modeled contract variants to exercise SQL beyond one page."""

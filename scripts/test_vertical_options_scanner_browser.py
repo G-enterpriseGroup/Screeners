@@ -259,6 +259,49 @@ _QUOTE_DIAGNOSTICS_JS = r'''
    updateRevision:message.update?.revision,retrySeconds:message.update?.retry_seconds,
    markets:message.update?.markets?Object.keys(message.update.markets).length:null};
  }
+ function rectangle(value){
+  return value?{x:value.x,y:value.y,left:value.left,right:value.right,top:value.top,bottom:value.bottom,
+   width:value.width,height:value.height}:null;
+ }
+ const NativeIntersectionObserver=window.IntersectionObserver;
+ if(typeof NativeIntersectionObserver==="function"){
+  const nativePrototype=NativeIntersectionObserver.prototype;
+  const nativeObserve=nativePrototype.observe,nativeDisconnect=nativePrototype.disconnect;
+  const observerIDs=new WeakMap();let observerSequence=0;
+  window.IntersectionObserver=class extends NativeIntersectionObserver{
+   constructor(callback,...args){
+    if(typeof callback!=="function"){super(callback,...args);return;}
+    const observerID=++observerSequence;
+    super(function(...callbackArgs){
+     try{
+      const entries=callbackArgs[0];
+      if(location.pathname.includes("raj_vo_")||entries.some(entry=>entry.target?.id==="scroll")){
+       record("intersection-callback",{observerID,count:entries.length,truncated:entries.length>16,
+        viewport:{width:window.innerWidth,height:window.innerHeight},
+        entries:entries.slice(0,16).map((entry,index)=>({index,time:entry.time,
+         target:entry.target?.id?.slice(0,64)||entry.target?.nodeName,isIntersecting:entry.isIntersecting,
+         intersectionRatio:entry.intersectionRatio,intersection:rectangle(entry.intersectionRect),
+         root:rectangle(entry.rootBounds),bounding:rectangle(entry.boundingClientRect)}))});
+      }
+     }catch(_){}
+     return Reflect.apply(callback,this,callbackArgs);
+    },...args);
+    observerIDs.set(this,observerID);
+   }
+   observe(...args){
+    const result=Reflect.apply(nativeObserve,this,args);
+    try{if(location.pathname.includes("raj_vo_")||args[0]?.id==="scroll")
+     record("intersection-observe",{observerID:observerIDs.get(this),target:args[0]?.id?.slice(0,64)||args[0]?.nodeName});
+    }catch(_){}
+    return result;
+   }
+   disconnect(...args){
+    const result=Reflect.apply(nativeDisconnect,this,args);
+    try{if(location.pathname.includes("raj_vo_"))record("intersection-disconnect",{observerID:observerIDs.get(this)});}catch(_){}
+    return result;
+   }
+  };
+ }
  window.addEventListener("message",event=>{
   try{
    const data=event.data;if(!data||typeof data!=="object")return;
@@ -303,6 +346,8 @@ _QUOTE_DIAGNOSTICS_JS = r'''
   };
  }
  document.addEventListener("visibilitychange",()=>record("visibility"));
+ window.addEventListener("pagehide",event=>record("pagehide",{persisted:event.persisted}));
+ window.addEventListener("pageshow",event=>record("pageshow",{persisted:event.persisted}));
 })();
 '''
 
@@ -316,13 +361,26 @@ def quote_diagnostics(driver) -> list[dict]:
             source = str(frame.get_attribute("src") or "")
             if not any(name in source for name in ("raj_vo_spread_scroller_v1", "raj_vo_quote_bridge_v1")):
                 continue
+            outer = driver.execute_script("""
+                const ancestors=[];
+                for(let node=arguments[0];node&&ancestors.length<16;node=node.parentElement){
+                  const style=getComputedStyle(node);
+                  ancestors.push({tag:node.tagName,id:node.id,rect:node.getBoundingClientRect().toJSON(),
+                    clientWidth:node.clientWidth,clientHeight:node.clientHeight,
+                    overflowX:style.overflowX,overflowY:style.overflowY,
+                    display:style.display,visibility:style.visibility,clipPath:style.clipPath});
+                }
+                return {viewport:{width:innerWidth,height:innerHeight},ancestors};
+            """, frame)
             driver.switch_to.frame(frame)
-            results.append(driver.execute_script("""
+            details = driver.execute_script("""
                 const scroll=document.getElementById('scroll'),panel=document.getElementById('filter-panel');
                 return {surface:location.pathname,events:window.__voQuoteDiagnostics||[],hidden:document.hidden,
                   panelHidden:panel?.hidden,busy:scroll?.getAttribute('aria-busy'),
                   clip:scroll?.getBoundingClientRect().toJSON(),rows:document.querySelectorAll('.row').length};
-            """))
+            """)
+            details["outer"] = outer
+            results.append(details)
         except Exception as error:
             results.append({"surface": "retired-frame", "error": type(error).__name__})
         finally:
@@ -1796,7 +1854,12 @@ def test() -> None:
             assert {"90", "110"}.issubset(set(coverage["strikes"])), coverage
 
             select_results_view(driver, "BEST PER YEAR")
-            wait.until(lambda _: driver.find_element(By.XPATH, '//label[contains(., "BEST PER YEAR")]//input').is_selected())
+            def best_per_year_selected(_):
+                try:
+                    return driver.find_element(By.XPATH, '//label[contains(., "BEST PER YEAR")]//input').is_selected()
+                except StaleElementReferenceException:
+                    return False
+            wait.until(best_per_year_selected)
             wait.until(lambda _: grouped_page_if_ready(driver, 60, per_year=20))
             wait.until(lambda _: grid_snapshot(driver)["rows"][0]["selected"] == "true")
             assert checked_count(driver) == 1
