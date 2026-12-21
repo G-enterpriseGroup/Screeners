@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from scripts.run_pop_lab_scan import MarketOnlyClient, ScanLog, WorkerStop, run_job
+from scripts.run_pop_lab_scan import MarketOnlyClient, ScanLog, WorkerStop, _failure_frames, run_job
 from src.etrade_client import ETradeError
 from src.pop_lab_background import BackgroundError
 from tests.test_pop_lab_background import fixture, credentials
@@ -234,6 +234,45 @@ class WorkerTests(unittest.TestCase):
             log.event("failure", message="broker echoed private-oauth")
             self.assertNotIn("private-oauth", log.text())
             self.assertIn("[REDACTED]", log.text())
+
+    def test_unexpected_scan_failure_logs_locations_without_error_text_or_locals(self):
+        import json
+        from src.pop_lab_jobs import start_job
+        store, _ = fixture()
+        manifest = store.submit(["XSP"], {**SETTINGS, "scan_depth": "Quick"}, credentials(), "owner")
+        job = start_job(["XSP"], {**SETTINGS, "scan_depth": "Quick"})
+        def broken_advance(client, **kwargs):
+            unknown_private_value = "unregistered-private-value"
+            raise TypeError(unknown_private_value)
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(store, "restore_job", return_value=job), \
+             patch.object(type(job), "advance", side_effect=broken_advance):
+            done = run_job(store, manifest["job_id"], output_dir=directory,
+                           client_factory=lambda *a: BatchClosingClient(expiries=self.expiries))
+            text = (Path(directory)/"scan.log.txt").read_text()
+        failure = next(json.loads(line) for line in text.splitlines()
+                       if json.loads(line)["stage"] == "FAILED")
+        self.assertEqual(done["status"], "failed")
+        self.assertTrue(done["checkpoint"])
+        self.assertEqual(failure["phase"], "scan")
+        self.assertIn("TypeError", failure["reason"])
+        self.assertEqual(failure["frames"][-1]["function"], "broken_advance")
+        self.assertEqual(failure["frames"][-1]["file"], "tests/test_pop_lab_worker.py")
+        self.assertTrue(all(set(frame) == {"file", "line", "function"}
+                            and isinstance(frame["line"], int) for frame in failure["frames"]))
+        self.assertNotIn("unregistered-private-value", text + done["error"])
+        self.assertNotIn(str(Path.home()), text)
+
+    def test_failure_locations_exclude_external_dynamic_frames(self):
+        namespace = {}
+        exec(compile("def external():\n raise TypeError('unlogged-private-value')", "/outside/private-path.py", "exec"), namespace)
+        try:
+            namespace["external"]()
+        except TypeError as exc:
+            frames = _failure_frames(exc.__traceback__)
+        self.assertTrue(frames)
+        self.assertTrue(all("outside" not in frame["file"] for frame in frames))
+        self.assertEqual(frames[-1]["function"], "test_failure_locations_exclude_external_dynamic_frames")
 
     def test_cancellation_during_discovery_and_before_chain_is_not_source_failure(self):
         for during in ("discovery", "chain"):

@@ -123,6 +123,39 @@ class PopBackgroundUiTests(unittest.TestCase):
             self.assertEqual(store.restores,2)
             self.assertEqual(second.session_state["_pop_job"].generation,self.browser.generation)
 
+    def test_current_switches_do_not_leak_into_legacy_saved_run_criteria(self):
+        from dataclasses import replace
+        from src.pop_lab_scan import qualification
+        store=FakeStore(self.job)
+        a,b,c,d=self._patches(store)
+        with a,b,c,d,patch("src.pop_lab_ui._render_job_results") as render:
+            app=self._app()
+            self.assertFalse(app.exception,[repr(x) for x in app.exception])
+        displayed=render.call_args.args[1]["settings"]
+        self.assertNotIn("filter_policy_version",displayed)
+        self.assertNotIn("min_volume_enabled",displayed)
+        self.assertEqual(displayed,{**self.job.settings(),"scan_depth":"Quick"})
+        candidate=self.job.query()[0]
+        missing=replace(candidate,quotes=tuple(replace(q,volume=None) for q in candidate.quotes))
+        self.assertTrue(any("volume" in reason for reason in qualification(missing,displayed)))
+
+    def test_recorded_bounded_source_caption_is_visible_with_no_new_market_reads(self):
+        store=FakeStore(self.job)
+        base=ScanJob.summary
+        def summary(job):
+            result=base(job)
+            if job.path==self.job.path:
+                result.update(expiration_scope_limited=True,source_min_dte=1,source_max_dte=120)
+            return result
+        a,b,c,d=self._patches(store)
+        with a,b,c,d,patch.object(ScanJob,"summary",summary):
+            app=self._app()
+            self.assertFalse(app.exception,[repr(x) for x in app.exception])
+        captions=" ".join(item.value for item in app.caption)
+        self.assertIn("original 1–120 DTE window",captions)
+        self.assertIn("outside that window were not captured",captions)
+        self.assertFalse(any(button.key=="pop_preview_order" for button in app.button))
+
     def test_first_checkpoint_rerun_converges_and_cancel_controls_change_immediately(self):
         store = FakeStore(self.job,"queued")
         store.publish_on_poll = True

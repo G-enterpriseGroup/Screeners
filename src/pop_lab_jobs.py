@@ -28,6 +28,7 @@ from src.pop_lab_data import (CLOSING_STATUSES, ChainSnapshot, LoadedSymbol, Opt
                               prepared_spot_is_current)
 from src.pop_lab_math import Analysis, Leg
 from src.pop_lab_scan import Candidate, _quote_is_modelable, qualification, scan_page
+from src.pop_lab_filters import expiry_bounds, is_modern
 
 _TYPES = {cls.__name__: cls for cls in
           (ChainSnapshot, LoadedSymbol, OptionQuote, SpotQuote, Analysis, Leg, Candidate)}
@@ -95,6 +96,8 @@ def _lock(path: str) -> threading.RLock:
 
 
 def _source_scope(symbols: list[str], settings: dict[str, Any]) -> str:
+    if is_modern(settings):
+        return _key((symbols, "all-nonexpired-expirations-v2", bool(settings.get("allow_closing"))))
     return _key((symbols, settings.get("min_dte"), settings.get("max_dte"),
                  bool(settings.get("allow_closing"))))
 
@@ -174,7 +177,7 @@ class ScanJob:
                           last_data=self._meta(connection, "last_data"))
             pending = states.get("PENDING", 0) or result["pending"] or result["active"]
             finished = ("QUICK COMPLETE // LIMITED COVERAGE" if depth == "Quick" else "COMPLETE")
-            if result["failed"] or result["tickers_failed"]:
+            if result["failed"] or result["tickers_failed"] or self._meta(connection, "expiration_scope_limited"):
                 finished += " WITH DATA GAPS"
             result["state"] = ("PAUSED" if result["paused"] and pending else
                                "RUNNING" if pending else
@@ -187,6 +190,9 @@ class ScanJob:
             result["recorded_coverage"] = self._meta(connection, "recorded_coverage") or {}
             result["source_coverage"] = self._meta(connection, "source_coverage") or {}
             result["source_coverage_complete"] = bool(self._meta(connection, "source_coverage_complete"))
+            result["expiration_scope_limited"] = bool(self._meta(connection, "expiration_scope_limited"))
+            result["source_min_dte"] = self._meta(connection, "source_min_dte")
+            result["source_max_dte"] = self._meta(connection, "source_max_dte")
             result["source_research"] = bool(self._meta(connection, "source_research"))
             result["research"] = bool(result["research"] or result["source_research"])
             result["rejections"] = dict(connection.execute(
@@ -319,7 +325,7 @@ class ScanJob:
             header = LoadedSymbol(symbol, spot.price, (), (), warnings, spot.quote_time, spot, (),
                                   research_only=spot.research_only)
             return header, reads, True
-        header = prepare_symbol(client, symbol, int(settings["min_dte"]), int(settings["max_dte"]),
+        header = prepare_symbol(client, symbol, *expiry_bounds(settings),
             now=now, force_refresh=True, allow_closing=bool(settings.get("allow_closing")),
             prepared_spot=spot, refresh_expirations=False)
         return header, reads + needed, True
@@ -364,7 +370,7 @@ class ScanJob:
                                     connection.commit()
                                     break
                             else:
-                                header = prepare_symbol(client, symbol, int(settings["min_dte"]), int(settings["max_dte"]),
+                                header = prepare_symbol(client, symbol, *expiry_bounds(settings),
                                     now=now, force_refresh=True, allow_closing=bool(settings.get("allow_closing")))
                             status = "READY" if header.spot is not None and header.expiries else "FAILED"
                             reason = "; ".join(header.warnings)
@@ -391,7 +397,8 @@ class ScanJob:
                         header = _unpack(header_row[0])
                         self._set(connection, "activity", f"{symbol} // loading {expiry}")
                         try:
-                            loaded = load_expiration(client, header, date.fromisoformat(expiry), now=now, force_refresh=True)
+                            loaded = load_expiration(client, header, date.fromisoformat(expiry), now=now, force_refresh=True,
+                                                     require_liquidity=not is_modern(settings))
                             stamp = now or datetime.now(timezone.utc)
                             if loaded.data_updated:
                                 prior = self._meta(connection, "last_data")
@@ -609,9 +616,22 @@ def replay_recorded_job(previous: ScanJob, symbols: list[str], settings: dict[st
             ordered = [row[0] for row in connection.execute("SELECT symbol FROM symbols ORDER BY rank")]
             if (ordered != symbols or not isinstance(old_settings, dict)
                     or copied._meta(connection, "signature") != job_signature(symbols, old_settings)
-                    or copied._meta(connection, "source_scope") != _source_scope(symbols, old_settings)
-                    or _source_scope(symbols, old_settings) != _source_scope(symbols, settings)):
+                    or copied._meta(connection, "source_scope") != _source_scope(symbols, old_settings)):
                 raise ValueError("Recorded symbols, DTE range or closing source scope do not match")
+            same_scope = _source_scope(symbols, old_settings) == _source_scope(symbols, settings)
+            if not same_scope and (not is_modern(settings)
+                    or bool(old_settings.get("allow_closing")) != bool(settings.get("allow_closing"))):
+                raise ValueError("Recorded symbols, DTE range or closing source scope do not match")
+            inherited_scope_limit = bool(copied._meta(connection, "expiration_scope_limited"))
+            if inherited_scope_limit:
+                source_bounds = (copied._meta(connection, "source_min_dte"),
+                                 copied._meta(connection, "source_max_dte"))
+                if (not any(value is not None for value in source_bounds)
+                        or any(value is not None and (type(value) is not int or value < 0) for value in source_bounds)):
+                    raise ValueError("Recorded original expiration scope is malformed")
+            else:
+                source_bounds = expiry_bounds(old_settings)
+            scope_limited = inherited_scope_limit or is_modern(settings) and source_bounds != (None, None)
             versions = {key: copied._meta(connection, key) for key in ("engine_schema", "model_version")}
             if any(value is not None for value in versions.values()):
                 from src.pop_lab_background import _check_version
@@ -656,12 +676,17 @@ def replay_recorded_job(previous: ScanJob, symbols: list[str], settings: dict[st
                     captured.add((symbol, day))
             if not captured:
                 raise ValueError("No validated recorded closing option source is available to compare")
+            if not same_scope:
+                # Broaden only the private copy's requested policy. Its actual
+                # captured inventory stays fixed and its original DTE window
+                # remains an explicit unknown-coverage boundary.
+                copied._set(connection, "source_scope", _source_scope(symbols, settings))
         job = start_job(symbols, settings, previous=copied, refresh=False)
         captured_symbols = {symbol for symbol, _ in captured}
         complete_symbols = {symbol for symbol in headers if any(key[0] == symbol for key in known)
                             and all(key in captured for key in known if key[0] == symbol)}
         missing = known-captured
-        partial = len(complete_symbols) != len(symbols) or bool(missing)
+        partial = len(complete_symbols) != len(symbols) or bool(missing) or scope_limited
         coverage = dict(requested_tickers=len(symbols), captured_tickers=len(headers),
             complete_tickers=len(complete_symbols), missing_tickers=len(symbols)-len(complete_symbols),
             known_dates=len(known), captured_dates=len(captured), missing_dates=len(missing), complete=not partial,
@@ -669,6 +694,12 @@ def replay_recorded_job(previous: ScanJob, symbols: list[str], settings: dict[st
         recorded = dict(requested_symbols=len(symbols), captured_symbols=len(captured_symbols),
             captured_dates=len(captured), missing_symbols=len(symbols)-len(captured_symbols),
             missing_dates=len(missing), partial=partial)
+        scope_metadata = dict(expiration_scope_limited=scope_limited,
+                              source_min_dte=source_bounds[0] if scope_limited else None,
+                              source_max_dte=source_bounds[1] if scope_limited else None)
+        if is_modern(settings) or scope_limited:
+            coverage.update(scope_metadata)
+            recorded.update(scope_metadata)
         with job._connect() as connection:
             connection.execute("DELETE FROM results")
             connection.execute("DELETE FROM diagnostics")
@@ -698,7 +729,8 @@ def replay_recorded_job(previous: ScanJob, symbols: list[str], settings: dict[st
                     recorded_coverage=recorded, source_coverage_complete=not partial, source_research=True,
                     settings=_scanner_settings(settings), depth="Deep", signature=job_signature(symbols, settings),
                     source_origin_signature=origin_signature,
-                    source_origin_generation=previous.generation, activity="Recorded comparison // ready").items():
+                    source_origin_generation=previous.generation, activity="Recorded comparison // ready",
+                    **scope_metadata).items():
                 job._set(connection, key, value)
         return job
     except (sqlite3.Error, KeyError, TypeError, ValueError, RuntimeError, zlib.error) as exc:

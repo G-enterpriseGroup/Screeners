@@ -140,7 +140,7 @@ def _render_fixture():
     quotes = tuple(SimpleNamespace(symbol="XSP", strike=leg.strike, kind=leg.kind,
                                    expiration=expiry, bid=leg.bid, ask=leg.ask, issues=(),
                                    root_symbol="XSP", osi_key=f"XSP{expiry:%y%m%d}P00660000",
-                                   open_interest=500, volume=50,
+                                   open_interest=500, volume=50, multiplier=100,
                                    quote_time=now, quote_type="REALTIME") for leg in legs)
     candidate = Candidate("XSP", 706.62, "Iron condor", expiry, legs, analysis, 30.0, (),
                           atm_iv, analysis.expected_move, 95.0, quotes,
@@ -629,7 +629,7 @@ class PopLabUiTests(unittest.TestCase):
         numerical = SimpleNamespace(pop=.86,pop_disagreement_pp=0.,samples=100,consistent_at_99_percent=True)
         try:
             with patch.object(ui.st,"dataframe",side_effect=dataframe), patch.object(ui,"_show_chart"), \
-                 patch.object(ui,"_selected_checks",return_value=(numerical,None)):
+                 patch.object(ui,"_selected_checks",return_value=numerical):
                 app = AppTest.from_string("from src.pop_lab_ui import _show_results,_clean_state\n"
                                           "from tests.test_pop_lab_ui import _row_choice_fixture\n"
                                           "coverage=dict(state='COMPLETE',requested=1,prepared=1,qualified=2,evaluated=2,contracts=8,source_research=True)\n"
@@ -673,7 +673,7 @@ class PopLabUiTests(unittest.TestCase):
         numerical = SimpleNamespace(pop=.86,pop_disagreement_pp=0.,samples=100,consistent_at_99_percent=True)
         try:
             with patch.object(ui.st,"dataframe",side_effect=dataframe), patch.object(ui,"_show_chart"), \
-                 patch.object(ui,"_selected_checks",return_value=(numerical,None)):
+                 patch.object(ui,"_selected_checks",return_value=numerical):
                 app = AppTest.from_string("import streamlit as st\n"
                                           "from src.pop_lab_ui import _show_results,_clean_state\n"
                                           "from src.pop_lab_scan import ScanResult\n"
@@ -747,7 +747,7 @@ class PopLabUiTests(unittest.TestCase):
         globals()["_hidden_selection_fixture"] = fixture
         numerical = SimpleNamespace(pop=.86,pop_disagreement_pp=0.,samples=100,consistent_at_99_percent=True)
         try:
-            with patch.object(ui,"_show_chart"), patch.object(ui,"_selected_checks",return_value=(numerical,None)):
+            with patch.object(ui,"_show_chart"), patch.object(ui,"_selected_checks",return_value=numerical):
                 app = AppTest.from_string("from src.pop_lab_ui import _show_results,_clean_state\n"
                                           "from src.pop_lab_scan import ScanResult\n"
                                           "from tests.test_pop_lab_ui import _hidden_selection_fixture\n"
@@ -796,6 +796,126 @@ class PopLabUiTests(unittest.TestCase):
         self.assertTrue(state["settings"]["allow_closing"])
         self.assertEqual(state["settings"]["scan_depth"], "Quick")
         self.assertEqual(ui._tickers("xsp,spy\nQQQ\nXSP; BAD!, RUT"), ["XSP", "SPY", "QQQ", "RUT"])
+
+    def test_legacy_preferences_drop_removed_filters_and_keep_current_pop_and_risk(self) -> None:
+        old = {"min_pop":80, "max_risk":800, "mode":"High Probability Mode", "relax_rr":True,
+               "min_rr":2, "min_dte":90, "max_dte":91, "min_oi":99999, "min_volume":99999,
+               "max_spread":.01, "max_abs_delta":0, "min_em_protection":500,
+               "credit_target":99, "debit_target":999, "earnings_avoid_days":0}
+        settings = ui._clean_state({"settings":old})["settings"]
+        self.assertEqual((settings["min_pop"], settings["max_risk"], settings["min_rr"]), (80,800,2))
+        self.assertEqual(settings["filter_policy_version"],2)
+        self.assertTrue(settings["min_pop_enabled"] and settings["max_risk_enabled"])
+        self.assertFalse(settings["min_rr_enabled"])
+        self.assertEqual((settings["min_volume_enabled"],settings["min_volume"]),(False,1))
+        self.assertEqual((settings["earnings_avoid_days_enabled"],settings["earnings_avoid_days"]),(False,7))
+        for key in ("min_dte","max_dte","min_oi","max_spread","max_abs_delta","min_em_protection","credit_target","debit_target"):
+            self.assertIsNone(settings[key],key)
+        self.assertIn("All available unexpired expirations",ui._criteria_caption(settings))
+        self.assertNotIn("90–91",ui._criteria_caption(settings))
+        positive=ui._clean_state({"settings":{**old,"earnings_avoid_days":9}})["settings"]
+        self.assertTrue(positive["earnings_avoid_days_enabled"])
+        self.assertEqual(positive["earnings_avoid_days"],9)
+
+    def test_optional_filters_retain_values_across_off_on_and_render_no_removed_controls(self) -> None:
+        initial=ui._clean_state({"execution":"Browser session","settings":{
+            **ui.DEFAULT_SETTINGS,"max_risk":800,"min_volume":37,"min_volume_enabled":True,
+            "earnings_avoid_days":9,"earnings_avoid_days_enabled":True,"strategy":"Long straddle"}})
+        def restored(vault):
+            return ui._clean_state(ui.st.session_state.get("_pop_state_"+ui._memory_key(vault),initial)),True
+        with patch.object(ui,"_load",side_effect=restored),patch.object(ui,"_MEMORY",return_value=None), \
+             patch.object(ui,"load_symbol",side_effect=AssertionError("Filter edit read market data")):
+            app=AppTest.from_string("from src.pop_lab_ui import render_pop_lab\nrender_pop_lab(None,vault_key='toggle-values')").run(timeout=30)
+            self.assertFalse(app.exception,[repr(x) for x in app.exception])
+            retired={"MIN DTE","MAX DTE","MIN OPEN INTEREST","MAX SPREAD $","MAX |NET DELTA|",
+                     "MIN MOVE PROTECTION %","CREDIT PROFIT TARGET %","DEBIT PROFIT TARGET %"}
+            self.assertFalse(retired & {item.label for item in app.number_input})
+            self.assertFalse(any(item.label=="TRADING MODE" for item in app.selectbox))
+            values={"min_pop":80,"min_rr":2.0,"max_risk":800.,"min_volume":37,"earnings_avoid_days":9,"strategy":"Long straddle"}
+            for enabled in (False,True):
+                for key,value in values.items():
+                    next(t for t in app.get("toggle") if t.key==f"pop_control_{key}_enabled_0").set_value(enabled).run(timeout=30)
+                    self.assertFalse(app.exception,[repr(x) for x in app.exception])
+                app.run(timeout=30)
+                state=app.session_state["_pop_state_"+ui._memory_key("toggle-values")]["settings"]
+                for key,value in values.items():
+                    self.assertEqual(state[key],value,key)
+                    control=(app.selectbox(key="pop_control_strategy_0") if key=="strategy" else
+                             app.number_input(key="pop_lab_threshold" if key=="min_pop" else f"pop_control_{key}_0"))
+                    self.assertEqual(control.disabled,not enabled,key)
+                self.assertEqual(app.button(key="pop_preset_80").disabled,not enabled)
+                self.assertNotIn("_pop_job",app.session_state)
+
+    def test_legacy_unsupported_switches_cannot_silently_disable_migrated_filters(self) -> None:
+        old={"min_pop":80,"max_risk":800,"strategy":"Long strangle","assignment_free":False,"cash_only":True,
+             "min_pop_enabled":False,"max_risk_enabled":False,"strategy_enabled":False,"min_rr_enabled":False}
+        for version in (None,1,2.0,"2",True):
+            with self.subTest(version=version):
+                settings=ui._clean_state({"settings":{**old,"filter_policy_version":version}})["settings"]
+                self.assertTrue(all(settings[key] for key in ("min_pop_enabled","max_risk_enabled","strategy_enabled","min_rr_enabled")))
+                self.assertEqual((settings["min_pop"],settings["max_risk"],settings["strategy"]),(80,800,"Long strangle"))
+                self.assertFalse(settings["assignment_free"])
+                self.assertTrue(settings["cash_only"])
+        modern=ui._clean_state({"settings":{**old,"filter_policy_version":2}})["settings"]
+        self.assertFalse(any(modern[key] for key in ("min_pop_enabled","max_risk_enabled","strategy_enabled","min_rr_enabled")))
+
+    def test_disabled_filters_change_real_qualification_without_erasing_their_values(self) -> None:
+        candidate,_=_render_fixture()
+        settings=ui._clean_state({"settings":{**ui.DEFAULT_SETTINGS,"min_rr_enabled":False,"max_risk":800}})["settings"]
+        self.assertFalse(ui.qualification(candidate,settings))
+        high={**settings,"min_pop":99}
+        self.assertTrue(any("POP below" in reason for reason in ui.qualification(candidate,high)))
+        self.assertFalse(ui.qualification(candidate,{**high,"min_pop_enabled":False}))
+        low={**settings,"max_risk":1}
+        self.assertTrue(any("Maximum loss" in reason for reason in ui.qualification(candidate,low)))
+        self.assertFalse(ui.qualification(candidate,{**low,"max_risk_enabled":False}))
+        missing=replace(candidate,quotes=tuple(SimpleNamespace(**{**vars(q),"volume":None}) for q in candidate.quotes))
+        volume={**settings,"min_volume":1,"min_volume_enabled":True}
+        self.assertTrue(any("volume" in reason for reason in ui.qualification(missing,volume)))
+        self.assertFalse(ui.qualification(missing,{**volume,"min_volume_enabled":False}))
+
+    def test_saved_source_window_note_never_claims_unrecorded_expirations(self) -> None:
+        self.assertEqual(ui._source_window_note({"expiration_scope_limited":False}),"")
+        note=ui._source_window_note({"expiration_scope_limited":True,"source_min_dte":1,"source_max_dte":120})
+        self.assertIn("original 1–120 DTE window",note)
+        self.assertIn("outside that window were not captured",note)
+        self.assertNotIn("None",ui._source_window_note({"expiration_scope_limited":True}))
+
+    def test_strategy_toggle_reenumerates_legacy_in_memory_sources_without_market_reads(self) -> None:
+        candidate,batch=_render_fixture()
+        initial=ui._clean_state({"execution":"Browser session","selected":["XSP"],
+            "watchlists":{"Cash-Settled Indexes":["XSP"]},"settings":{
+                **ui.DEFAULT_SETTINGS,"strategy":"Iron condor","min_rr_enabled":False}})
+        stamp=candidate.analysis.valuation_time
+        loaded=LoadedSymbol("XSP",candidate.spot,candidate.quotes,(candidate.expiry,),(),stamp,
+            SpotQuote("XSP",candidate.spot,"LAST",stamp,"REALTIME","INDEX",None),(),True)
+        globals()["_strategy_toggle_sources"]=(initial,batch,loaded)
+        def restored(vault):
+            return ui._clean_state(ui.st.session_state.get("_pop_state_"+ui._memory_key(vault),initial)),True
+        script=("import streamlit as st\nfrom src import pop_lab_ui as ui\n"
+                "from tests.test_pop_lab_ui import _strategy_toggle_sources\n"
+                "state,batch,loaded=_strategy_toggle_sources\n"
+                "st.session_state.setdefault('_pop_scope',ui._scope_key(['XSP'],state['settings']))\n"
+                "st.session_state.setdefault('_pop_math_signature',('Natural','Iron condor',.65,0.,True))\n"
+                "st.session_state.setdefault('_pop_batches',[batch])\n"
+                "st.session_state.setdefault('_pop_loaded',{'XSP':loaded})\n"
+                "ui.render_pop_lab(None,vault_key='strategy-toggle')\n")
+        try:
+            with patch.object(ui,"_load",side_effect=restored),patch.object(ui,"_MEMORY",return_value=None), \
+                 patch.object(ui,"scan_symbol",return_value=batch) as scan,patch.object(ui,"_preview"), \
+                 patch.object(ui,"_show_chart"),patch.object(ui,"_selected_checks",return_value=SimpleNamespace(
+                     pop=.86,pop_disagreement_pp=0,samples=100,consistent_at_99_percent=True)), \
+                 patch.object(ui,"load_symbol",side_effect=AssertionError("Strategy edit downloaded quotes")):
+                app=AppTest.from_string(script).run(timeout=30)
+                self.assertFalse(app.exception,[repr(x) for x in app.exception]);scan.assert_not_called()
+                for enabled,count,effective in ((False,1,"Automatic"),(True,2,"Iron condor")):
+                    next(t for t in app.get("toggle") if t.key=="pop_control_strategy_enabled_0").set_value(enabled).run(timeout=30)
+                    self.assertFalse(app.exception,[repr(x) for x in app.exception])
+                    self.assertEqual(scan.call_count,count)
+                    self.assertEqual(ui.selected_strategy(scan.call_args.args[4]),effective)
+                    self.assertEqual(app.selectbox(key="pop_control_strategy_0").value,"Iron condor")
+        finally:
+            del globals()["_strategy_toggle_sources"]
 
     def test_clean_state_clamps_inputs_and_keeps_custom_watchlists(self) -> None:
         restored = ui._clean_state({
@@ -1081,6 +1201,13 @@ class PopLabUiTests(unittest.TestCase):
                 self.assertEqual(job.summary()["state"], "PAUSED")
                 self.assertEqual(job.settings()["min_pop"], 70)
                 self.assertEqual(client.calls, before)
+                next(t for t in app.get("toggle") if t.key=="pop_control_min_volume_enabled_0").set_value(True).run(timeout=30)
+                self.assertFalse(app.exception,[repr(x) for x in app.exception])
+                job=app.session_state["_pop_job"]
+                self.assertEqual(job.summary()["state"],"PAUSED")
+                self.assertTrue(job.settings()["min_volume_enabled"])
+                self.assertEqual(job.settings()["min_volume"],1)
+                self.assertEqual(client.calls,before)
                 app.run(timeout=30)
                 self.assertEqual(client.calls, before)
                 app.button(key="pop_pause").click().run(timeout=30)
@@ -1111,7 +1238,7 @@ class PopLabUiTests(unittest.TestCase):
                                     consistent_at_99_percent=True)
         try:
             with patch.object(ui, "_verified_gex", return_value="UNVERIFIED"), \
-                 patch.object(ui, "_show_chart"), patch.object(ui, "_selected_checks", return_value=(numerical,None)):
+                 patch.object(ui, "_show_chart"), patch.object(ui, "_selected_checks", return_value=numerical):
                 app = AppTest.from_string("from src.pop_lab_ui import _show_results, _clean_state\n"
                                           "from tests.test_pop_lab_ui import _american_ui_fixture\n"
                                           "candidate,batch=_american_ui_fixture\n"
@@ -1175,7 +1302,7 @@ class PopLabUiTests(unittest.TestCase):
         try:
             with patch.object(ui, "_verified_gex", return_value="UNVERIFIED"), \
                  patch.object(ui, "_show_chart"), \
-                 patch.object(ui, "_selected_checks", return_value=(numerical, None)):
+                 patch.object(ui, "_selected_checks", return_value=numerical):
                 app = AppTest.from_string(script).run(timeout=20)
             self.assertFalse(app.exception, [repr(x) for x in app.exception])
             details = [block for block in app.expander if block.label == "DATA DETAILS / SCAN COVERAGE"]
@@ -1262,7 +1389,7 @@ class PopLabUiTests(unittest.TestCase):
         initial = ui._clean_state({"watchlists": {"Cash-Settled Indexes": ["XSP"]},
                                    "selected": ["XSP"],
                                    "settings": {"mode": "High Probability Mode", "relax_rr": True}})
-        scope = hashlib.sha256(b"XSP:1:45").hexdigest()
+        scope = ui._scope_key(["XSP"], initial["settings"])
         mock_client = SimpleNamespace(is_offline=False, list_accounts=Mock(return_value=[]),
                                       get_quote=Mock(), get_option_chain=Mock(),
                                       get_option_expirations=Mock())
@@ -1419,6 +1546,25 @@ class PopLabUiTests(unittest.TestCase):
             analysis=SimpleNamespace(valuation_time=now, entry_debit=1.10, max_loss=110),
         )
         return candidate
+
+    def test_preview_risk_cap_off_still_rejects_invalid_loss_before_all_broker_reads(self) -> None:
+        candidate,_=_render_fixture()
+        client=SimpleNamespace(is_offline=False,list_accounts=Mock(return_value=[]),get_quote=Mock(),
+            get_option_chain=Mock(),get_option_expirations=Mock(),preview_order=Mock(),place_order=Mock())
+        with patch.object(ui.st,"session_state",{"_pop_current_max_risk":None}), \
+             patch.object(ui.st,"error"),patch.object(ui.st,"warning"):
+            for loss in (None,float("inf"),float("-inf"),float("nan"),0,-1,True,"unverified"):
+                with self.subTest(loss=loss):
+                    invalid=replace(candidate,analysis=SimpleNamespace(max_loss=loss))
+                    ui._preview(client,invalid,1,1)
+            ui._preview(client,candidate,2,1)
+            for name in ("list_accounts","get_quote","get_option_chain","get_option_expirations","preview_order","place_order"):
+                getattr(client,name).assert_not_called()
+            ui._preview(client,candidate,1,1)
+            client.list_accounts.assert_called_once_with(force_refresh=True)
+            client.get_quote.assert_not_called()
+            client.preview_order.assert_not_called()
+            client.place_order.assert_not_called()
 
     def test_preview_preserves_butterfly_center_ratio_and_never_places(self) -> None:
         candidate = self._butterfly()

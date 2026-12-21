@@ -153,6 +153,63 @@ def spot_record(symbol, *, price=100, status="REALTIME", timestamp=NOW):
 
 
 class POpLabDataTests(unittest.TestCase):
+    def test_optional_liquidity_keeps_unknown_values_as_quality_notes_without_relaxing_prices(self):
+        for volume, interest in ((None, 125), (21, None), (None, None), (0, 0)):
+            with self.subTest(volume=volume, interest=interest):
+                payload = chain({"Call": broker_leg(volume=volume, openInterest=interest)})
+                original = deepcopy(payload)
+                observed = normalize_chain(payload, "XSP", EXPIRY, now=NOW, require_liquidity=False)
+                self.assertEqual(len(observed.options), 1)
+                row = observed.options[0]
+                self.assertEqual((row.volume, row.open_interest), (volume, interest))
+                self.assertFalse(row.issues)
+                self.assertEqual("missing liquidity data" in row.quality_notes, volume is None or interest is None)
+                legacy = normalize_chain(payload, "XSP", EXPIRY, now=NOW)
+                self.assertEqual(bool(legacy.rejected), volume is None or interest is None)
+                self.assertEqual(payload, original)
+        for overrides in ({"bid": 0}, {"bid": 2, "ask": 1}, {"adjustedFlag": True},
+                          {"OptionGreeks": {"iv": None}}, {"timeStamp": int((NOW+timedelta(days=1)).timestamp())}):
+            with self.subTest(overrides=overrides):
+                snapshot = normalize_chain(chain({"Call": broker_leg(volume=None, **overrides)}),
+                                           "XSP", EXPIRY, now=NOW, require_liquidity=False)
+                self.assertFalse(snapshot.options)
+                self.assertTrue(snapshot.rejected[0].issues)
+
+    def test_optional_liquidity_is_forwarded_for_incremental_and_legacy_loaders(self):
+        class MissingLiquidity(IncrementalClient):
+            def get_option_chain(self, *args, **kwargs):
+                payload = super().get_option_chain(*args, **kwargs)
+                for pair in payload["OptionChainResponse"]["OptionPair"]:
+                    for raw in pair.values():
+                        raw["volume"] = None
+                        raw["openInterest"] = None
+                return payload
+        client = MissingLiquidity()
+        header = prepare_symbol(client, "XSP", None, None, now=NOW)
+        loaded = load_expiration(client, header, EXPIRY, now=NOW, require_liquidity=False)
+        self.assertTrue(loaded.complete)
+        self.assertTrue(all(not row.issues and row.volume is None and row.open_interest is None for row in loaded.quote_rows))
+        strict = load_expiration(client, header, EXPIRY, now=NOW)
+        self.assertTrue(all("missing liquidity data" in row.issues for row in strict.quote_rows))
+        legacy_loader = load_symbol(client, "XSP", None, None, now=NOW, require_liquidity=False)
+        self.assertTrue(legacy_loader.complete)
+        self.assertTrue(all(not row.issues and row.volume is None for row in legacy_loader.quote_rows))
+
+    def test_unbounded_expiry_inventory_retains_zero_dte_and_dates_beyond_730(self):
+        client = IncrementalClient()
+        today = NOW.astimezone(pop_lab_data.ET).date()
+        client.dates = tuple(today+timedelta(days=days) for days in (-1, 0, 1, 730, 731, 1095))
+        expected = tuple(sorted({EXPIRY, *(day for day in client.dates if day >= today)}))
+        prepared = prepare_symbol(client, "XSP", None, None, now=NOW)
+        self.assertEqual(prepared.expiries, expected)
+        self.assertFalse(any(call[0] == "chain" for call in client.calls))
+        loaded = load_symbol(client, "XSP", None, None, now=NOW)
+        self.assertEqual(loaded.expiries, expected)
+        self.assertEqual({row[2] for row in client.calls if row[0] == "chain"}, set(expected))
+        self.assertTrue(loaded.complete)
+        bounded = prepare_symbol(client, "XSP", 1, 45, now=NOW)
+        self.assertEqual(bounded.expiries, tuple(day for day in expected if 1 <= (day-today).days <= 45))
+
     def test_class_share_batch_canonicalizes_only_known_aliases_without_mutating_sources(self):
         records = [spot_record("BF.B", price=30), spot_record("AAPL", price=200),
                    spot_record("BRK.B", price=500)]

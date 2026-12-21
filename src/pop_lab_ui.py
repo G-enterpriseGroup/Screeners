@@ -29,6 +29,7 @@ from src.option_book import build_preview_payload, preview_details
 from src.pop_lab_data import load_symbol, normalize_spot, verify_contract
 from src.pop_lab_scan import ScanResult, qualification, rescore, scan_symbol
 from src.pop_lab_jobs import ScanJob, job_signature, start_job
+from src.pop_lab_filters import expiry_bounds, filter_enabled, is_modern, numeric_limit, selected_strategy
 from src.pop_lab_universe import SCAN_UNIVERSE_MODES, resolve_scan_universe, universe_metadata, universe_watchlists
 from src.theme import install_native_switch_theme
 
@@ -44,10 +45,13 @@ DEFAULT_WATCHLISTS = {
 }
 DEFAULT_SETTINGS = {
     "min_pop": 80, "min_rr": 2.0, "max_risk": 500.0, "max_contracts": 1,
-    "min_dte": 1, "max_dte": 45, "min_oi": 100, "min_volume": 20,
-    "max_spread": 0.25, "max_abs_delta": 0.5, "min_em_protection": 0.0,
-    "credit_target": 50, "debit_target": 10, "assignment_free": True,
-    "cash_only": False, "earnings_avoid_days": 0, "mode": "Strict Mode",
+    "filter_policy_version": 2, "min_pop_enabled": True, "min_rr_enabled": True,
+    "max_risk_enabled": True, "min_volume_enabled": False,
+    "earnings_avoid_days_enabled": False, "strategy_enabled": True,
+    "min_dte": None, "max_dte": None, "min_oi": None, "min_volume": 1,
+    "max_spread": None, "max_abs_delta": None, "min_em_protection": None,
+    "credit_target": None, "debit_target": None, "assignment_free": True,
+    "cash_only": False, "earnings_avoid_days": 7, "mode": "Strict Mode",
     "relax_rr": False, "strategy": "Automatic", "pricing": "Natural",
     "refresh_seconds": 60, "auto_refresh": False, "fee_per_contract": 0.65,
     "slippage_per_contract": 0.0,
@@ -83,6 +87,8 @@ def _tickers(raw: Any) -> list[str]:
 
 def _clean_state(raw: Any) -> dict[str, Any]:
     raw = raw if isinstance(raw, dict) else {}
+    supplied = raw.get("settings") if isinstance(raw.get("settings"), dict) else {}
+    modern = is_modern(supplied)
     settings = dict(DEFAULT_SETTINGS)
     if isinstance(raw.get("settings"), dict):
         for key, default in DEFAULT_SETTINGS.items():
@@ -99,18 +105,30 @@ def _clean_state(raw: Any) -> dict[str, Any]:
                 settings[key] = value
     settings["min_pop"] = max(1, min(99, int(settings["min_pop"])))
     settings["max_contracts"] = max(1, min(100, int(settings["max_contracts"])))
-    settings["min_dte"] = max(0, min(365, int(settings["min_dte"])))
-    settings["max_dte"] = max(settings["min_dte"], min(730, int(settings["max_dte"])))
+    settings["filter_policy_version"] = 2
+    for key in ("min_dte", "max_dte", "min_oi", "max_spread", "max_abs_delta", "min_em_protection",
+                "credit_target", "debit_target"):
+        settings[key] = None
     settings["refresh_seconds"] = max(30, min(3600, int(settings["refresh_seconds"])))
     for key, lower, upper in (("min_rr", 0, 100), ("max_risk", 1, 100000),
-                              ("min_oi", 0, 100000), ("min_volume", 0, 100000),
-                              ("max_spread", .01, 100), ("max_abs_delta", 0, 100),
-                              ("min_em_protection", 0, 500), ("credit_target", 1, 100),
-                              ("debit_target", 1, 1000), ("earnings_avoid_days", 0, 90),
+                              ("min_volume", 0, 100000), ("earnings_avoid_days", 0, 90),
                               ("fee_per_contract", 0, 100), ("slippage_per_contract", 0, 100)):
         settings[key] = max(lower, min(upper, settings[key]))
-    for key in ("min_oi", "min_volume", "credit_target", "debit_target", "earnings_avoid_days"):
+    for key in ("min_volume", "earnings_avoid_days"):
         settings[key] = int(settings[key])
+    if not modern:
+        for key in ("min_pop_enabled", "max_risk_enabled", "strategy_enabled"):
+            settings[key] = True
+        settings["min_rr_enabled"] = not (supplied.get("mode") == "High Probability Mode"
+                                          and supplied.get("relax_rr") is True)
+        settings["min_volume_enabled"], settings["min_volume"] = False, 1
+        try:
+            earnings = float(supplied.get("earnings_avoid_days", 0))
+        except (ValueError, TypeError):
+            earnings = 0
+        settings["earnings_avoid_days_enabled"] = math.isfinite(earnings) and earnings > 0
+        if not settings["earnings_avoid_days_enabled"]:
+            settings["earnings_avoid_days"] = 7
     if settings["mode"] not in ("Strict Mode", "High Probability Mode", "Custom Mode"):
         settings["mode"] = "Strict Mode"
     if settings["strategy"] not in STRATEGIES:
@@ -189,9 +207,13 @@ def _settings_controls(saved: dict[str, Any]) -> dict[str, Any]:
     def widget_key(name: str) -> str:
         return f"pop_control_{name}_{generation}"
     with st.expander("SCANNER SETTINGS", expanded=False):
+        criteria = st.container(key="pop_lab_criteria", gap=None)
+        first = criteria.columns((1, 2, 1), gap="small")
+        settings["min_pop_enabled"] = first[0].toggle("POP FILTER", value=settings["min_pop_enabled"], key=widget_key("min_pop_enabled"))
+        install_native_switch_theme(widget_key("min_pop_enabled"))
         presets = st.container(key="pop_lab_presets", gap=None).columns(8, gap="small")
         for col, pop in zip(presets, (50, 60, 70, 75, 80, 85, 90, 95)):
-            if col.button(f"{pop}%", key=f"pop_preset_{pop}", width="stretch"):
+            if col.button(f"{pop}%", key=f"pop_preset_{pop}", width="stretch", disabled=not settings["min_pop_enabled"]):
                 st.session_state["pop_lab_threshold"] = pop
                 st.session_state["pop_lab_slider"] = pop
         if "pop_lab_threshold" not in st.session_state:
@@ -202,44 +224,46 @@ def _settings_controls(saved: dict[str, Any]) -> dict[str, Any]:
             st.session_state["pop_lab_threshold"] = st.session_state["pop_lab_slider"]
         def from_number() -> None:
             st.session_state["pop_lab_slider"] = st.session_state["pop_lab_threshold"]
-        criteria = st.container(key="pop_lab_criteria", gap=None)
-        first = criteria.columns((2, 1, 1, 1), gap="small")
-        first[0].slider("MINIMUM POP", 1, 99, key="pop_lab_slider", on_change=from_slider)
-        settings["min_pop"] = first[1].number_input("CUSTOM POP %", 1, 99,
-                                                       key="pop_lab_threshold", on_change=from_number)
-        settings["min_rr"] = first[2].number_input("MIN REWARD:RISK", 0.0, 100.0, float(settings["min_rr"]), step=0.1, key=widget_key("min_rr"))
-        settings["max_risk"] = first[3].number_input("MAX RISK $", 1.0, 100000.0, float(settings["max_risk"]), step=50.0, key=widget_key("max_risk"))
-        second = criteria.columns(4, gap="small")
-        settings["mode"] = second[0].selectbox("TRADING MODE", ("Strict Mode", "High Probability Mode", "Custom Mode"), index=("Strict Mode", "High Probability Mode", "Custom Mode").index(settings["mode"]), key=widget_key("mode"))
-        settings["strategy"] = second[1].selectbox("STRATEGY", STRATEGIES, index=STRATEGIES.index(settings["strategy"]), key=widget_key("strategy"))
-        settings["pricing"] = second[2].selectbox("QUALIFICATION PRICE", ("Natural", "Midpoint"), index=("Natural", "Midpoint").index(settings["pricing"]), key=widget_key("pricing"))
-        settings["max_contracts"] = second[3].number_input("MAX CONTRACTS", 1, 100, int(settings["max_contracts"]), key=widget_key("max_contracts"))
-        third = criteria.columns(5, gap="small")
-        for col, label, key, lower, upper in zip(third,
-                ("MIN DTE", "MAX DTE", "MIN OPEN INTEREST", "MIN VOLUME", "MAX SPREAD $"),
-                ("min_dte", "max_dte", "min_oi", "min_volume", "max_spread"),
-                (0, 1, 0, 0, 0.01), (365, 730, 100000, 100000, 100.0)):
-            if key == "max_spread":
-                settings[key] = col.number_input(label, float(lower), float(upper), float(settings[key]), step=0.05, key=widget_key(key))
-            else:
-                settings[key] = col.number_input(label, int(lower), int(upper), int(settings[key]), key=widget_key(key))
-        fourth = criteria.columns(5, gap="small")
-        settings["max_abs_delta"] = fourth[0].number_input("MAX |NET DELTA|", 0.0, 100.0, float(settings["max_abs_delta"]), step=0.05, key=widget_key("max_abs_delta"))
-        settings["min_em_protection"] = fourth[1].number_input("MIN MOVE PROTECTION %", 0.0, 500.0, float(settings["min_em_protection"]), step=1.0, key=widget_key("min_em_protection"))
-        settings["credit_target"] = fourth[2].number_input("CREDIT PROFIT TARGET %", 1, 100, int(settings["credit_target"]), key=widget_key("credit_target"))
-        settings["debit_target"] = fourth[3].number_input("DEBIT PROFIT TARGET %", 1, 1000, int(settings["debit_target"]), key=widget_key("debit_target"))
-        settings["earnings_avoid_days"] = fourth[4].number_input("AVOID EARNINGS ±DAYS", 0, 90, int(settings["earnings_avoid_days"]), key=widget_key("earnings_avoid_days"))
-        flags = criteria.columns(5, gap="small", vertical_alignment="bottom")
+        first[1].slider("MINIMUM POP", 1, 99, key="pop_lab_slider", on_change=from_slider,
+                        disabled=not settings["min_pop_enabled"])
+        settings["min_pop"] = first[2].number_input("CUSTOM POP %", 1, 99,
+            key="pop_lab_threshold", on_change=from_number, disabled=not settings["min_pop_enabled"])
+        numbers = criteria.columns(3, gap="small")
+        for col, key, title, label, lower, upper, step in (
+                (numbers[0], "min_rr", "REWARD:RISK FILTER", "MIN REWARD:RISK", 0.0, 100.0, 0.1),
+                (numbers[1], "max_risk", "RISK FILTER", "MAX RISK $", 1.0, 100000.0, 50.0),
+                (numbers[2], "min_volume", "VOLUME FILTER", "MIN VOLUME", 0, 100000, 1)):
+            flag = key + "_enabled"
+            settings[flag] = col.toggle(title, value=settings[flag], key=widget_key(flag))
+            install_native_switch_theme(widget_key(flag))
+            settings[key] = col.number_input(label, lower, upper, type(lower)(settings[key]), step=step,
+                                            key=widget_key(key), disabled=not settings[flag])
+        optional = criteria.columns((2, 1), gap="small")
+        settings["strategy_enabled"] = optional[0].toggle("STRATEGY FILTER", value=settings["strategy_enabled"], key=widget_key("strategy_enabled"))
+        install_native_switch_theme(widget_key("strategy_enabled"))
+        settings["strategy"] = optional[0].selectbox("STRATEGY", STRATEGIES, index=STRATEGIES.index(settings["strategy"]),
+            key=widget_key("strategy"), disabled=not settings["strategy_enabled"])
+        settings["earnings_avoid_days_enabled"] = optional[1].toggle("EARNINGS FILTER", value=settings["earnings_avoid_days_enabled"], key=widget_key("earnings_avoid_days_enabled"))
+        install_native_switch_theme(widget_key("earnings_avoid_days_enabled"))
+        settings["earnings_avoid_days"] = optional[1].number_input("AVOID EARNINGS ±DAYS", 0, 90,
+            int(settings["earnings_avoid_days"]), key=widget_key("earnings_avoid_days"), disabled=not settings["earnings_avoid_days_enabled"])
+        flags = criteria.columns(2, gap="small", vertical_alignment="bottom")
         settings["assignment_free"] = flags[0].toggle("ASSIGNMENT-FREE", value=settings["assignment_free"], key=widget_key("assignment_free"))
         settings["cash_only"] = flags[1].toggle("CASH-SETTLED ONLY", value=settings["cash_only"], key=widget_key("cash_only"))
-        settings["relax_rr"] = flags[2].toggle("RELAX REWARD:RISK", value=settings["relax_rr"], disabled=settings["mode"] != "High Probability Mode", key=widget_key("relax_rr"))
-        settings["auto_refresh"] = flags[3].toggle("AUTO REFRESH", value=settings["auto_refresh"], key=widget_key("auto_refresh"))
-        for name in ("assignment_free", "cash_only", "relax_rr", "auto_refresh"):
+        for name in ("assignment_free", "cash_only"):
             install_native_switch_theme(widget_key(name))
-        settings["refresh_seconds"] = flags[4].number_input("REFRESH SECONDS", 30, 3600, int(settings["refresh_seconds"]), step=30, key=widget_key("refresh_seconds"))
-        costs = criteria.columns(2, gap="small")
-        settings["fee_per_contract"] = costs[0].number_input("ESTIMATED FEE PER LEG $", 0.0, 100.0, float(settings["fee_per_contract"]), step=0.05, key=widget_key("fee_per_contract"))
-        settings["slippage_per_contract"] = costs[1].number_input("ESTIMATED SLIPPAGE PER LEG $", 0.0, 100.0, float(settings["slippage_per_contract"]), step=0.05, key=widget_key("slippage_per_contract"))
+        st.caption("All available unexpired expirations. No DTE, open-interest, spread, delta or protection filter.")
+        st.caption("PRICING & COSTS")
+        costs = criteria.columns(4, gap="small")
+        settings["pricing"] = costs[0].selectbox("QUALIFICATION PRICE", ("Natural", "Midpoint"), index=("Natural", "Midpoint").index(settings["pricing"]), key=widget_key("pricing"))
+        settings["max_contracts"] = costs[1].number_input("MAX CONTRACTS", 1, 100, int(settings["max_contracts"]), key=widget_key("max_contracts"))
+        settings["fee_per_contract"] = costs[2].number_input("ESTIMATED FEE PER LEG $", 0.0, 100.0, float(settings["fee_per_contract"]), step=0.05, key=widget_key("fee_per_contract"))
+        settings["slippage_per_contract"] = costs[3].number_input("ESTIMATED SLIPPAGE PER LEG $", 0.0, 100.0, float(settings["slippage_per_contract"]), step=0.05, key=widget_key("slippage_per_contract"))
+        refresh = criteria.columns(2, gap="small")
+        settings["auto_refresh"] = refresh[0].toggle("AUTO REFRESH", value=settings["auto_refresh"], key=widget_key("auto_refresh"))
+        install_native_switch_theme(widget_key("auto_refresh"))
+        settings["refresh_seconds"] = refresh[1].number_input("REFRESH SECONDS", 30, 3600, int(settings["refresh_seconds"]), step=30,
+            key=widget_key("refresh_seconds"), disabled=not settings["auto_refresh"])
         settings["allow_closing"] = st.toggle("INCLUDE CLOSING QUOTES // RESEARCH ONLY",
             value=settings["allow_closing"], key=widget_key("allow_closing"),
             help="Use the latest available E*TRADE closing snapshot when live quotes are unavailable. Results are labeled NOT LIVE; broker preview is disabled.")
@@ -251,13 +275,47 @@ def _settings_controls(saved: dict[str, Any]) -> dict[str, Any]:
             st.session_state["pop_lab_threshold"] = DEFAULT_SETTINGS["min_pop"]
             st.session_state["pop_lab_slider"] = DEFAULT_SETTINGS["min_pop"]
         st.button("RESET TO DEFAULTS", key="pop_reset", on_click=request_reset)
-        if settings["mode"] == "High Probability Mode" and settings["relax_rr"]:
-            st.warning("Reward:risk relaxation is ON. Its failure is shown on each trade.")
         if settings["pricing"] == "Midpoint":
             st.warning("Midpoint is an estimate, not an executable fill. Qualification uses midpoint only by your selection.")
-        if settings["strategy"] in ("Hedged straddle", "Hedged strangle", "Defined-risk calendar", "Defined-risk diagonal"):
+        if selected_strategy(settings) in ("Hedged straddle", "Hedged strangle", "Defined-risk calendar", "Defined-risk diagonal"):
             st.warning("This multi-expiration structure is unavailable: interim losses, assignment and margin exposure cannot yet be capped from these quotes. No trade will qualify.")
     return settings
+
+
+def _criteria_caption(settings: dict[str, Any]) -> str:
+    parts = []
+    for key, label, default in (("min_pop", "POP", 80), ("max_risk", "expiration risk", 500),
+                                ("min_rr", "R:R", 2), ("min_volume", "volume", 20)):
+        value = numeric_limit(settings, key, default)
+        if key == "min_rr" and not is_modern(settings) and settings.get("mode") == "High Probability Mode" and settings.get("relax_rr"):
+            value = None
+        if value is None:
+            parts.append(label + " OFF")
+        elif key == "min_pop":
+            parts.append(f"POP ≥ {value:g}%")
+        elif key == "max_risk":
+            parts.append(f"expiration risk ≤ ${value:,.0f}")
+        else:
+            parts.append(f"{label} ≥ {value:g}")
+    lower, upper = expiry_bounds(settings)
+    dates = "All available unexpired expirations" if lower is None and upper is None else f"{lower}–{upper} DTE"
+    return " · ".join([*parts, f"{settings.get('pricing', 'Natural')} prices", dates])
+
+
+def _scope_key(symbols: list[str], settings: dict[str, Any]) -> str:
+    lower, upper = expiry_bounds(settings)
+    text = "|".join(symbols) + ":" + str(lower) + ":" + str(upper)
+    if not settings["allow_closing"]:
+        text += ":live-only"
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _source_window_note(summary: dict[str, Any]) -> str:
+    if not summary.get("expiration_scope_limited"):
+        return ""
+    lower, upper = summary.get("source_min_dte"), summary.get("source_max_dte")
+    bounds = f"{lower}–{upper} DTE window" if lower is not None and upper is not None else "limited expiration window"
+    return f"Saved quotes cover the original {bounds}; expirations outside that window were not captured."
 
 
 def _watchlist_controls(state: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
@@ -331,6 +389,9 @@ def _style() -> None:
       }
       .st-key-pop_lab :is([data-testid="stTextInput"],[data-testid="stNumberInput"],[data-testid="stSelectbox"],[data-testid="stMultiSelect"]) input::placeholder{
         color:#b9b9b9!important;-webkit-text-fill-color:#b9b9b9!important;opacity:1!important
+      }
+      .st-key-pop_lab .st-key-pop_lab_criteria [data-testid="stNumberInput"] input:disabled{
+        background:#151515!important;color:#b9b9b9!important;-webkit-text-fill-color:#b9b9b9!important;opacity:1!important
       }
       .st-key-pop_lab :is([data-testid="stNumberInputContainer"],[data-testid="stSelectbox"],[data-testid="stMultiSelect"]) [role="group"],
       .st-key-pop_lab [data-testid="stNumberInputContainer"]{
@@ -586,15 +647,9 @@ def _show_chart(candidate: Any) -> None:
 
 
 @st.cache_data(ttl=300, max_entries=64, show_spinner=False)
-def _selected_checks(analysis: Any, legs: tuple[Any, ...], credit_target: int, debit_target: int):
-    from src.pop_lab_math import profit_target_touch, validate_candidate
-    numerical = validate_candidate(analysis, legs)
-    try:
-        target = profit_target_touch(analysis, legs, credit_target_pct=credit_target,
-                                     debit_target_pct=debit_target)
-    except ValueError:
-        target = None
-    return numerical, target
+def _selected_checks(analysis: Any, legs: tuple[Any, ...]):
+    from src.pop_lab_math import validate_candidate
+    return validate_candidate(analysis, legs)
 
 
 def _optionstrat_url(candidate: Any) -> str:
@@ -684,8 +739,13 @@ def _preview(client: Any, candidate: Any, quantity: int, max_contracts: int) -> 
     if _research_only(candidate):
         st.warning("RESEARCH ONLY // NOT LIVE // Run a fresh live scan before broker preview.")
         return
+    loss = candidate.analysis.max_loss
+    if isinstance(loss, bool) or not isinstance(loss, (int, float)) or not math.isfinite(loss) or loss <= 0:
+        st.error("Preview blocked: maximum loss is invalid or unavailable.")
+        return
+    budget = st.session_state.get("_pop_current_max_risk", 500)
     if (quantity < 1 or quantity > max_contracts or len(candidate.legs) > 4
-            or candidate.analysis.max_loss * quantity > st.session_state.get("_pop_current_max_risk", 500)):
+            or budget is not None and loss * quantity > budget):
         st.error("Preview blocked: unsupported quantity or number of legs.")
         return
     if getattr(client, "is_offline", False) or st.session_state.get("_etrade_offline_mode"):
@@ -844,7 +904,7 @@ def _data_details(batches: list[Any], warnings: tuple[str, ...], research: list[
                 st.caption("Quick checks the earliest eligible expiration and up to 128 prioritized combinations per ticker. Other dates and remaining combinations are available in Deep.")
                 st.caption(f"QUICK LIMITED COVERAGE // {coverage.get('limited', 0):,} date cursors have remaining combinations; {coverage.get('deferred', 0):,} dates deferred to Deep. A Quick scan is not an exhaustive search.")
             else:
-                st.caption("All modelable strikes in loaded chains; all eligible single-expiration dates within your DTE range. OTM iron condors require short put ≤ spot ≤ short call. Pending work is checkpointed; this is not a scan of every possible options strategy.")
+                st.caption("All modelable strikes in loaded chains and eligible single-expiration dates. OTM iron condors require short put ≤ spot ≤ short call. Pending work is checkpointed; this is not a scan of every possible options strategy.")
             for reason, count in coverage.get("rejections", {}).items():
                 st.caption(f"{reason}: {count:,}")
             for note in coverage.get("coverage_notes", ()):
@@ -951,7 +1011,10 @@ def _show_results(client: Any, state: dict[str, Any], batches: list[Any], last_u
     rejected = [(c, reasons) for c, reasons in checked if reasons]
     if recorded:
         st.caption("SAVED CHECKPOINT // Recorded quotes and model time; not live. Rows match the saved scan criteria. Broker preview is disabled.")
-    st.session_state["_pop_current_max_risk"] = float(settings["max_risk"])
+    if coverage and _source_window_note(coverage):
+        st.caption(_source_window_note(coverage))
+    st.session_state["_pop_current_max_risk"] = numeric_limit(settings, "max_risk", 500)
+    pop_label = f"{settings['min_pop']}%" if filter_enabled(settings, "min_pop") else "OFF"
     research = [loaded for loaded in (st.session_state.get("_pop_loaded") or {}).values()
                 if getattr(loaded, "research_only", False)]
     if research or any(_closing_quotes(c) for c in all_candidates) or (coverage and coverage.get("source_research")):
@@ -1003,7 +1066,7 @@ def _show_results(client: Any, state: dict[str, Any], batches: list[Any], last_u
         _metric_cards([("Scan matches", f"{coverage['qualified']:,}"),
                        ("Shortlist entries", f"{coverage.get('shortlist_count', len(winners)):,}"),
                        ("Tickers checked", f"{checked_count:,} / {coverage['requested']:,}"),
-                       ("Minimum POP", f"{settings['min_pop']}%")])
+                       ("Minimum POP", pop_label)])
         st.caption(f"{coverage.get('view_count', len(winners)):,} entries in this view // matches use their recorded scan time. Progress above continues independently.")
         if not coverage["qualified"] and coverage.get("rejections"):
             st.caption("Leading exclusions: " + " · ".join(f"{reason}: {count:,}" for reason, count in list(coverage["rejections"].items())[:3]))
@@ -1012,7 +1075,7 @@ def _show_results(client: Any, state: dict[str, Any], batches: list[Any], last_u
                    ("Contracts analyzed", str(contracts)),
                    ("Combinations evaluated", str(sum(b.evaluated for b in batches))),
                    ("Qualified", str(len(winners))),
-                   ("Minimum POP", str(settings["min_pop"]) + "%"),
+                   ("Minimum POP", pop_label),
                    ("Highest available POP", (_number(max((c.analysis.pop*100 for c in all_candidates), default=None)) + "%") if all_candidates else "—"),
                    ("Best reward:risk", "UNBOUNDED" if any(math.isinf(c.effective_reward_risk) for c in all_candidates)
                     else _number(max((c.analysis.reward_risk for c in all_candidates
@@ -1090,14 +1153,10 @@ def _show_results(client: Any, state: dict[str, Any], batches: list[Any], last_u
         _show_chart(chosen)
         st.caption("Light green: one standard deviation; dark green: expiration profit; red: expiration loss. "
                    "Model probabilities are estimates, not historical win rates. The model uses one ATM IV and zero carry.")
-        numerical, target = _selected_checks(chosen.analysis, chosen.legs,
-                                             int(settings["credit_target"]), int(settings["debit_target"]))
+        numerical = _selected_checks(chosen.analysis, chosen.legs)
         _metric_cards([("MC expiration POP", f"{numerical.pop*100:.2f}%"),
                        ("Analytic vs MC", f"{numerical.pop_disagreement_pp:+.2f} pp"),
-                       ("Model numerical check", "CONSISTENT" if numerical.consistent_at_99_percent else "DISAGREES"),
-                       ("Target hit estimate", f"{target.probability*100:.1f}%" if target else "UNAVAILABLE")])
-        if target:
-            st.caption(f"Profit target ${target.target_dollars:.2f} // {target.label}; {target.samples:,} paths / {target.steps} observations.")
+                       ("Model numerical check", "CONSISTENT" if numerical.consistent_at_99_percent else "DISAGREES")])
         st.caption(f"MC is a {numerical.samples:,}-sample numerical check under the same model; it does not measure historical win rate or calibrate skew.")
         if getattr(chosen.analysis, "stress_pop", None):
             st.dataframe(pd.DataFrame([{"Scenario": k, "Modeled POP %": round(v*100, 2)}
@@ -1131,7 +1190,10 @@ def _show_results(client: Any, state: dict[str, Any], batches: list[Any], last_u
     elif _reasons(chosen, settings):
         st.warning("Preview is limited to trades meeting the selected filters.")
     elif len(chosen.legs) <= 4:
-        allowed = min(int(settings["max_contracts"]), int(float(settings["max_risk"]) // chosen.analysis.max_loss))
+        budget = numeric_limit(settings, "max_risk", 500)
+        allowed = int(settings["max_contracts"])
+        if budget is not None:
+            allowed = min(allowed, int(budget // chosen.analysis.max_loss))
         if allowed < 1:
             st.warning("Maximum risk limit prevents broker preview for this quantity.")
             return
@@ -1264,9 +1326,7 @@ def render_pop_lab(client: Any, *, vault_key: str = "") -> None:
             st.caption("DEEP // All eligible dates and supported combinations from returned strikes. Broad lists take longer; results appear while work continues.")
         settings["universe_mode"] = st.selectbox("SCAN UNIVERSE", SCAN_UNIVERSE_MODES,
             index=SCAN_UNIVERSE_MODES.index(settings["universe_mode"]), key=f"pop_universe_mode_{depth_generation}")
-        rr = "relaxed R:R" if settings["mode"] == "High Probability Mode" and settings["relax_rr"] else f"R:R ≥ {settings['min_rr']:g}"
-        st.caption(f"{settings['min_pop']}% minimum POP · expiration risk ≤ ${settings['max_risk']:,.0f} · "
-                   f"{settings['pricing']} prices · {rr} · {settings['min_dte']}–{settings['max_dte']} DTE")
+        st.caption(_criteria_caption(settings))
         watch, symbols = _watchlist_controls(state)
         state = _save(vault_key, state, {**state, "settings": settings, **watch,
                                        "workspace": workspace, "execution": execution})
@@ -1279,10 +1339,7 @@ def render_pop_lab(client: Any, *, vault_key: str = "") -> None:
         if settings["universe_mode"] != "Selected watchlist" and dynamic.get("key") == discovery_key:
             symbols = dynamic["symbols"]
             st.caption(f"{len(symbols):,} dynamically selected stocks // provider earnings dates and available market-cap ranking.")
-        scope_text = "|".join(symbols) + ":" + str(settings["min_dte"]) + ":" + str(settings["max_dte"])
-        if not settings["allow_closing"]:
-            scope_text += ":live-only"
-        scope = hashlib.sha256(scope_text.encode()).hexdigest()
+        scope = _scope_key(symbols, settings)
         if st.session_state.get("_pop_scope") != scope:
             st.session_state["_pop_scope"] = scope
             st.session_state.pop("_pop_batches", None)
@@ -1298,7 +1355,7 @@ def render_pop_lab(client: Any, *, vault_key: str = "") -> None:
             st.session_state["_pop_job"] = job
             st.session_state.pop("pop_selected_result", None)
             st.session_state.pop("_pop_selected_candidate", None)
-        math_signature = (settings["pricing"], settings["strategy"], settings["fee_per_contract"],
+        math_signature = (settings["pricing"], selected_strategy(settings), settings["fee_per_contract"],
                           settings["slippage_per_contract"], settings["assignment_free"])
         if st.session_state.get("_pop_math_signature") != math_signature:
             st.session_state["_pop_math_signature"] = math_signature

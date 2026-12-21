@@ -20,6 +20,8 @@ import time as _time
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
+from src.pop_lab_filters import expiry_allowed
+
 ET = ZoneInfo("America/New_York")
 INDEX_ROOTS = frozenset({"XSP", "SPX", "SPXW", "RUT", "RUTW", "XND", "NDX", "NDXP", "MRUT"})
 RELATED_ROOTS = {"SPX": {"SPX", "SPXW"}, "RUT": {"RUT", "RUTW"}, "NDX": {"NDX", "NDXP"}}
@@ -284,7 +286,7 @@ def normalize_spot(payload: dict[str, Any], symbol: str, *, now: datetime | None
 
 def normalize_chain(payload: dict[str, Any], symbol: str, expiry: date, *, now: datetime | None = None,
                     security_type: str | None = None, spot_time: datetime | None = None,
-                    research_only: bool = False) -> ChainSnapshot:
+                    research_only: bool = False, require_liquidity: bool = True) -> ChainSnapshot:
     now = _now(now)
     symbol = _canonical_underlying(symbol)
     response = payload.get("OptionChainResponse", payload)
@@ -366,7 +368,7 @@ def normalize_chain(payload: dict[str, Any], symbol: str, expiry: date, *, now: 
             if greek.get("currentValue") is False:
                 metadata_issues.append("broker Greeks are not current")
             if _count(raw.get("volume")) is None or _count(raw.get("openInterest")) is None:
-                issues.append("missing liquidity data")
+                (issues if require_liquidity else quality_notes).append("missing liquidity data")
             if chain_freshness:
                 target = issues if chain_freshness == "quote timestamp is in the future" else metadata_issues
                 target.append(f"option chain: {chain_freshness}")
@@ -604,7 +606,7 @@ def verify_contract(client: Any, row: OptionQuote, *, now: datetime | None = Non
                    issues=tuple(dict.fromkeys(issues)))
 
 
-def prepare_symbol(client: Any, symbol: str, min_dte: int, max_dte: int, *, now: datetime | None = None,
+def prepare_symbol(client: Any, symbol: str, min_dte: int | None, max_dte: int | None, *, now: datetime | None = None,
                    force_refresh: bool = False, allow_closing: bool = False,
                    prepared_spot: SpotQuote | None = None, refresh_expirations: bool | None = None) -> LoadedSymbol:
     """Read one underlying and its eligible expiry inventory, without chains."""
@@ -637,9 +639,10 @@ def prepare_symbol(client: Any, symbol: str, min_dte: int, max_dte: int, *, now:
         now = _now(requested_now)
         today = now.astimezone(ET).date()
         eligible = tuple(day for day in _expiration_dates(expirations)
-                         if min_dte <= (day - today).days <= max_dte)
+                         if expiry_allowed((day - today).days, min_dte, max_dte))
         if not eligible:
-            warnings.append("No E*TRADE expirations inside the selected DTE range")
+            warnings.append("No nonexpired E*TRADE expirations returned" if min_dte is None and max_dte is None
+                            else "No E*TRADE expirations inside the selected DTE range")
         return LoadedSymbol(symbol, spot.price, (), eligible, tuple(warnings), spot.quote_time,
                             spot, (), research_only=spot.research_only)
     except Exception as exc:
@@ -650,7 +653,7 @@ def prepare_symbol(client: Any, symbol: str, min_dte: int, max_dte: int, *, now:
 
 
 def load_expiration(client: Any, prepared: LoadedSymbol, expiry: date, *, now: datetime | None = None,
-                    force_refresh: bool = False) -> LoadedSymbol:
+                    force_refresh: bool = False, require_liquidity: bool = True) -> LoadedSymbol:
     """Read exactly one requested expiry using a still-valid prepared spot."""
     requested_now = now
     now = _now(now)
@@ -681,7 +684,7 @@ def load_expiration(client: Any, prepared: LoadedSymbol, expiry: date, *, now: d
         now = _now(requested_now)
         snapshot = normalize_chain(payload, prepared.symbol, expiry, now=now,
                                    security_type=spot.security_type, spot_time=spot.quote_time,
-                                   research_only=spot.research_only)
+                                   research_only=spot.research_only, require_liquidity=require_liquidity)
         if fallback:
             snapshot = replace(snapshot, options=(), rejected=tuple(
                 replace(row, issues=tuple(dict.fromkeys((*row.issues, "cached/offline chain fallback"))))
@@ -701,9 +704,10 @@ def load_expiration(client: Any, prepared: LoadedSymbol, expiry: date, *, now: d
         return replace(result, warnings=(*prepared.warnings, f"{expiry}: option chain unavailable: {exc}"))
 
 
-def load_symbol(client: Any, symbol: str, min_dte: int, max_dte: int, *, now: datetime | None = None,
+def load_symbol(client: Any, symbol: str, min_dte: int | None, max_dte: int | None, *, now: datetime | None = None,
                 force_refresh: bool = False, progress: Callable[[int, int], None] | None = None,
-                max_expirations: int | None = None, allow_closing: bool = False) -> LoadedSymbol:
+                max_expirations: int | None = None, allow_closing: bool = False,
+                require_liquidity: bool = True) -> LoadedSymbol:
     """Fetch one symbol via existing live/cached client; never place broker orders."""
     now = _now(now)
     symbol = _canonical_underlying(symbol)
@@ -732,9 +736,10 @@ def load_symbol(client: Any, symbol: str, min_dte: int, max_dte: int, *, now: da
                                 spot.quote_time, spot, (), research_only=True)
         return LoadedSymbol(symbol, None, (), (), (f"E*TRADE market data unavailable: {exc}",), None, None, ())
     today = now.astimezone(ET).date()
-    eligible = tuple(day for day in all_dates if min_dte <= (day - today).days <= max_dte)
+    eligible = tuple(day for day in all_dates if expiry_allowed((day - today).days, min_dte, max_dte))
     if not eligible:
-        warnings.append("No E*TRADE expirations inside the selected DTE range")
+        warnings.append("No nonexpired E*TRADE expirations returned" if min_dte is None and max_dte is None
+                        else "No E*TRADE expirations inside the selected DTE range")
     selected = eligible
     truncated = False
     if max_expirations is not None:
@@ -753,7 +758,7 @@ def load_symbol(client: Any, symbol: str, min_dte: int, max_dte: int, *, now: da
             fallback = _cached_source_invalid(client)
             snapshot = normalize_chain(payload, symbol, expiry, now=now,
                                        security_type=spot.security_type, spot_time=spot.quote_time,
-                                       research_only=spot.research_only)
+                                       research_only=spot.research_only, require_liquidity=require_liquidity)
             if fallback:
                 saw_fallback = True
                 snapshot = replace(snapshot, options=(), rejected=tuple(
