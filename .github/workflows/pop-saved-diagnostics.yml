@@ -1,0 +1,55 @@
+name: P.O.P saved checkpoint diagnostics
+run-name: P.O.P read-only saved checkpoint diagnosis
+on:
+  push:
+    branches: [codex/pop-saved-scan-diagnostics]
+    paths:
+      - scripts/diagnose_pop_saved_job.py
+      - tests/test_pop_saved_diagnostics.py
+      - .github/workflows/pop-saved-diagnostics.yml
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: pop-saved-checkpoint-diagnostics
+  cancel-in-progress: false
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      POP_LAB_GITHUB_TOKEN: ${{ github.token }}
+      POP_LAB_RUNNER_KEY: ${{ secrets.POP_LAB_RUNNER_KEY }}
+      POP_JOB_ID: 09e4921f627845b8a0a8bcea324d26e2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 921f0c524b4f6f2c7a312ebfd8f85b14d21ce917
+          path: legacy-source
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 1445dab34f6c248f662f4c7d2e940897be91eed9
+          path: current-source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install existing read-only worker dependencies
+        run: python -m pip install 'requests>=2.32,<3' 'requests-oauthlib>=2,<3' 'cryptography>=43,<47' 'numpy>=2,<3'
+      - name: Inspect exact saved state with released engine
+        run: python scripts/diagnose_pop_saved_job.py --job-id "$POP_JOB_ID" --source-root legacy-source --output-dir pop-diagnostics/legacy
+      - name: Inspect exact saved state with current engine
+        if: always()
+        run: python scripts/diagnose_pop_saved_job.py --job-id "$POP_JOB_ID" --source-root current-source --output-dir pop-diagnostics/current
+      - name: Retain sanitized diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pop-saved-diagnostic-${{ github.run_id }}
+          path: pop-diagnostics/
+          if-no-files-found: warn
+          retention-days: 7

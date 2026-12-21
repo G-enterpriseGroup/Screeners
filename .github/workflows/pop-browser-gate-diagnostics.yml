@@ -1,0 +1,43 @@
+name: P.O.P standalone browser gate diagnostics
+on:
+  push:
+    branches: [codex/pop-saved-scan-diagnostics]
+    paths:
+      - scripts/probe_vertical_browser_gate.py
+      - .github/workflows/pop-browser-gate-diagnostics.yml
+permissions:
+  contents: read
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout diagnostic runner
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Checkout exact browser source
+        uses: actions/checkout@v4
+        with:
+          ref: 1445dab34f6c248f662f4c7d2e940897be91eed9
+          path: current-source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install existing browser gate dependencies
+        run: python -m pip install -r current-source/requirements.txt selenium==4.36.0
+      - name: Run unchanged standalone browser gate
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p browser-diagnostics
+          python scripts/probe_vertical_browser_gate.py --source-root current-source --output-dir browser-diagnostics 2>&1 | tee browser-diagnostics/run.log
+      - name: Retain failure and browser evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pop-browser-gate-diagnostic-${{ github.run_id }}
+          path: browser-diagnostics/
+          if-no-files-found: warn
+          retention-days: 7
