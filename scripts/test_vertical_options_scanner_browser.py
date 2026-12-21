@@ -1115,21 +1115,24 @@ def test() -> None:
             expected_labels = ["MIN RISK:REWARD 1:"]
             def ready_scanner_form(_):
                 # Streamlit can mount stForm before its inputs hydrate on CI.
-                apps = driver.find_elements(By.CSS_SELECTOR, '[data-testid="stApp"]')
-                if (not apps or apps[0].get_attribute("data-test-script-state") != "notRunning"
-                        or driver.find_elements(By.CSS_SELECTOR, '[data-stale="true"]')):
+                try:
+                    apps = driver.find_elements(By.CSS_SELECTOR, '[data-testid="stApp"]')
+                    if (not apps or apps[0].get_attribute("data-test-script-state") != "notRunning"
+                            or driver.find_elements(By.CSS_SELECTOR, '[data-stale="true"]')):
+                        return False
+                    forms = [item for item in driver.find_elements(By.CSS_SELECTOR, '[data-testid="stForm"]')
+                             if item.is_displayed()]
+                    if not forms:
+                        return False
+                    active = forms[-1]  # A retiring Streamlit form may still exist hidden.
+                    labels = driver.execute_script(
+                        "return [...arguments[0].querySelectorAll('input')]"
+                        ".filter(input=>!input.disabled&&input.type==='text')"
+                        ".map(input=>input.getAttribute('aria-label'))", active,
+                    )
+                    return active if labels == expected_labels else False
+                except StaleElementReferenceException:
                     return False
-                forms = [item for item in driver.find_elements(By.CSS_SELECTOR, '[data-testid="stForm"]')
-                         if item.is_displayed()]
-                if not forms:
-                    return False
-                active = forms[-1]  # A retiring Streamlit form may still exist hidden.
-                labels = driver.execute_script(
-                    "return [...arguments[0].querySelectorAll('input')]"
-                    ".filter(input=>!input.disabled&&input.type==='text')"
-                    ".map(input=>input.getAttribute('aria-label'))", active,
-                )
-                return active if labels == expected_labels else False
             form = wait.until(ready_scanner_form)
             assert not driver.find_elements(By.CSS_SELECTOR, 'input[aria-label="Target Breakeven"]')
             assert not driver.find_elements(By.CSS_SELECTOR, 'input[aria-label="Max Cost"]')
