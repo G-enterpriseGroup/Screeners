@@ -215,7 +215,11 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=5400,
             if summary["state"] not in {"RUNNING", "PAUSED"}:
                 final_status = "complete"
                 break
-            if clock()-saved >= checkpoint_seconds:
+            elapsed = clock()-saved
+            first_progress = not manifest.get("checkpoint") and (
+                summary.get("qualified", 0) > 0 or summary.get("quick_checked", 0) > 0
+                or summary.get("done", 0) > 0 or summary.get("prepared", 0) > 0 and elapsed >= 10)
+            if first_progress or elapsed >= checkpoint_seconds:
                 try:
                     manifest = recorder.flush(manifest)
                 except BackgroundError:
