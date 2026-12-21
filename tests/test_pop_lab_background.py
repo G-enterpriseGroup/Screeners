@@ -140,6 +140,103 @@ class BackgroundTests(unittest.TestCase):
             with self.assertRaises(BackgroundError): store._api("GET", "/contents/pop-lab/v1/check.enc")
         request.assert_called_once(); sleep.assert_not_called()
 
+    def test_worker_slow_read_recovers_without_changing_request(self):
+        for method in ("GET", "HEAD"):
+            for failure in (Response(502), requests.Timeout("private failure text"), requests.ConnectionError("private failure text")):
+                with self.subTest(method=method, failure=type(failure).__name__):
+                    store, http = fixture(); store.rate_wait = True
+                    elapsed, calls = [0.], []
+                    def request(*args, **kwargs):
+                        calls.append((args, deepcopy(kwargs)))
+                        if len(calls) == 1:
+                            elapsed[0] += 45
+                            if isinstance(failure, Exception):
+                                raise failure
+                            return failure
+                        return Response(200)
+                    def sleep_for(seconds):
+                        elapsed[0] += seconds
+                    with patch.object(http, "request", side_effect=request), \
+                         patch("src.pop_lab_background.time.monotonic", side_effect=lambda: elapsed[0]), \
+                         patch("src.pop_lab_background.time.sleep", side_effect=sleep_for) as sleep:
+                        response = store._api(method, "/git/blobs/" + "a"*40, conditional_etag='"verified"')
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(len(calls), 2)
+                    self.assertEqual(calls[0], calls[1])
+                    self.assertEqual(calls[0][1]["timeout"], (5, 45))
+                    self.assertEqual(calls[0][1]["headers"]["If-None-Match"], '"verified"')
+                    self.assertIs(calls[0][1]["allow_redirects"], False)
+                    sleep.assert_called_once_with(.5)
+
+    def test_worker_persistent_slow_reads_keep_three_attempt_bound(self):
+        for method in ("GET", "HEAD"):
+            with self.subTest(method=method):
+                store, http = fixture(); store.rate_wait = True
+                elapsed = [0.]
+                def request(*args, **kwargs):
+                    elapsed[0] += 45
+                    return Response(502)
+                def sleep_for(seconds):
+                    elapsed[0] += seconds
+                with patch.object(http, "request", side_effect=request) as calls, \
+                     patch("src.pop_lab_background.time.monotonic", side_effect=lambda: elapsed[0]), \
+                     patch("src.pop_lab_background.time.sleep", side_effect=sleep_for) as sleep:
+                    with self.assertRaisesRegex(BackgroundError, "temporarily unavailable.*502") as error:
+                        store._api(method, "/git/blobs/" + "a"*40)
+                self.assertEqual(calls.call_count, 3)
+                self.assertEqual([call.args[0] for call in sleep.call_args_list], [.5, 1.])
+                self.assertEqual(elapsed[0], 136.5)
+                self.assertEqual(error.exception.diagnostic["operation"], "git_blob")
+                self.assertEqual(error.exception.diagnostic["category"], "service")
+
+    def test_worker_read_window_includes_planned_backoff(self):
+        for elapsed_before_backoff, expected_calls in ((179.4, 2), (179.5, 1), (181., 1)):
+            with self.subTest(elapsed=elapsed_before_backoff):
+                store, http = fixture(); store.rate_wait = True
+                elapsed = [0.]
+                def request(*args, **kwargs):
+                    if elapsed[0] == 0:
+                        elapsed[0] = elapsed_before_backoff
+                        return Response(502)
+                    return Response(200)
+                def sleep_for(seconds):
+                    elapsed[0] += seconds
+                with patch.object(http, "request", side_effect=request) as calls, \
+                     patch("src.pop_lab_background.time.monotonic", side_effect=lambda: elapsed[0]), \
+                     patch("src.pop_lab_background.time.sleep", side_effect=sleep_for) as sleep:
+                    if expected_calls == 2:
+                        self.assertEqual(store._api("GET", "/git/blobs/" + "a"*40).status_code, 200)
+                    else:
+                        with self.assertRaises(BackgroundError):
+                            store._api("GET", "/git/blobs/" + "a"*40)
+                self.assertEqual(calls.call_count, expected_calls)
+                self.assertEqual([call.args[0] for call in sleep.call_args_list], [.5] if expected_calls == 2 else [])
+
+    def test_worker_slow_mutations_keep_the_original_retry_policy(self):
+        for method, suffix in (("PUT", "/contents/pop-lab/v1/check.enc"),
+                               ("POST", "/actions/workflows/pop-lab-scan.yml/dispatches")):
+            with self.subTest(method=method):
+                store, http = fixture(); store.rate_wait = True
+                with patch.object(http, "request", return_value=Response(502)) as calls, \
+                     patch("src.pop_lab_background.time.monotonic", side_effect=[0., 9.]), \
+                     patch("src.pop_lab_background.time.sleep") as sleep:
+                    with self.assertRaises(BackgroundError):
+                        store._api(method, suffix, json={"content": "ciphertext"})
+                calls.assert_called_once(); sleep.assert_not_called()
+
+    def test_worker_read_auth_denials_and_ssl_are_never_retried(self):
+        failures = (Response(401), Response(403, {"message": "Resource not accessible by integration"}),
+                    Response(403, {"message": "Unknown denial"}), requests.exceptions.SSLError("private certificate text"))
+        for failure in failures:
+            with self.subTest(failure=type(failure).__name__, status=getattr(failure, "status_code", None)):
+                store, http = fixture(); store.rate_wait = True
+                behavior = {"side_effect": failure} if isinstance(failure, Exception) else {"return_value": failure}
+                with patch.object(http, "request", **behavior) as calls, patch("src.pop_lab_background.time.sleep") as sleep:
+                    with self.assertRaises(BackgroundError) as error:
+                        store._api("GET", "/git/blobs/" + "a"*40)
+                calls.assert_called_once(); sleep.assert_not_called()
+                self.assertNotIn("private certificate text", str(error.exception))
+
     def test_dispatch_server_or_network_failure_is_never_blindly_replayed(self):
         for failure in (Response(502), requests.ConnectionError("credential-like-text-must-not-leak")):
             with self.subTest(failure=type(failure).__name__):
