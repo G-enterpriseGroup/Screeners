@@ -211,7 +211,7 @@ def _settings_controls(saved: dict[str, Any]) -> dict[str, Any]:
         first = criteria.columns((1, 2, 1), gap="small")
         settings["min_pop_enabled"] = first[0].toggle("POP FILTER", value=settings["min_pop_enabled"], key=widget_key("min_pop_enabled"))
         install_native_switch_theme(widget_key("min_pop_enabled"))
-        presets = st.container(key="pop_lab_presets", gap=None).columns(8, gap="small")
+        presets = criteria.container(key="pop_lab_presets", gap=None).columns(8, gap="small")
         for col, pop in zip(presets, (50, 60, 70, 75, 80, 85, 90, 95)):
             if col.button(f"{pop}%", key=f"pop_preset_{pop}", width="stretch", disabled=not settings["min_pop_enabled"]):
                 st.session_state["pop_lab_threshold"] = pop
@@ -252,8 +252,8 @@ def _settings_controls(saved: dict[str, Any]) -> dict[str, Any]:
         settings["cash_only"] = flags[1].toggle("CASH-SETTLED ONLY", value=settings["cash_only"], key=widget_key("cash_only"))
         for name in ("assignment_free", "cash_only"):
             install_native_switch_theme(widget_key(name))
-        st.caption("All available unexpired expirations. No DTE, open-interest, spread, delta or protection filter.")
-        st.caption("PRICING & COSTS")
+        criteria.caption("All available unexpired expirations. No DTE, open-interest, spread, delta or protection filter.")
+        criteria.caption("PRICING & COSTS")
         costs = criteria.columns(4, gap="small")
         settings["pricing"] = costs[0].selectbox("QUALIFICATION PRICE", ("Natural", "Midpoint"), index=("Natural", "Midpoint").index(settings["pricing"]), key=widget_key("pricing"))
         settings["max_contracts"] = costs[1].number_input("MAX CONTRACTS", 1, 100, int(settings["max_contracts"]), key=widget_key("max_contracts"))
@@ -472,8 +472,8 @@ def _style() -> None:
       .st-key-pop_lab .pl-results-label{color:#fb8b1e;font-weight:800;border-bottom:1px solid #fb8b1e;padding:4px 0}
       .st-key-pop_lab_memory_reader,.st-key-pop_lab_memory_writer{display:none!important}
       @media(max-width:600px){
-        .st-key-pop_lab .st-key-pop_lab_presets [data-testid="stHorizontalBlock"]{display:grid!important;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px!important}
         .st-key-pop_lab .st-key-pop_lab_criteria [data-testid="stHorizontalBlock"]{display:grid!important;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px!important}
+        .st-key-pop_lab .st-key-pop_lab_presets [data-testid="stHorizontalBlock"]{display:grid!important;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px!important}
         .st-key-pop_lab :is(.st-key-pop_lab_presets,.st-key-pop_lab_criteria) [data-testid="stColumn"]{width:100%!important;min-width:0!important;flex:none!important}
         .st-key-pop_lab .st-key-pop_lab_criteria [data-testid="stWidgetLabel"]{min-height:3.5em}
         .st-key-pop_lab .pl-cards{grid-template-columns:repeat(2,minmax(0,1fr))}
