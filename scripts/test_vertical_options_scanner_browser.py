@@ -75,9 +75,8 @@ def observed_quote_refresh(*args, **kwargs):
     record("quote-callback", enabled=state.get("enabled"), revision=state.get("revision"),
            scope=state.get("scope"), markets=state.get("markets"), next_due=state.get("next_due"))
 vo._refresh_live_quotes = observed_quote_refresh
-if os.environ.get("VO_SCANNER_PARTIAL_TEST"):
-    import src.vertical_options_ui as vo
-    vo._SCAN_BATCH_EXPIRATIONS = 1
+original_scan_batch_expirations = getattr(vo, "_fixture_original_scan_batch_expirations", vo._SCAN_BATCH_EXPIRATIONS)
+vo._fixture_original_scan_batch_expirations = original_scan_batch_expirations
 
 LOG = Path(os.environ["VO_SCANNER_TEST_LOG"])
 EXPIRIES = [date(date.today().year + offset, 6, 20) for offset in (1, 2, 3)]
@@ -128,6 +127,8 @@ class StubETrade:
         }]}}
 
     def get_option_expirations(self, symbol):
+        vo._SCAN_BATCH_EXPIRATIONS = (1 if os.environ.get("VO_SCANNER_PARTIAL_TEST") and symbol == "QQQ"
+                                      else original_scan_batch_expirations)
         record("expirations", symbol=symbol)
         long_expiries = ([date(day.year, month, 20) for day in EXPIRIES for month in (3, 6, 12)]
                         if symbol == "MULTIEXP" else EXPIRIES)
@@ -1056,7 +1057,16 @@ def test() -> None:
                        and item["placeholderColor"] == "rgb(251, 139, 30)"
                        and item["placeholderOpacity"] == "1"
                        for item in optional_field_styles), optional_field_styles
-            assert form.find_element(By.CSS_SELECTOR, 'input[aria-label="MIN RISK:REWARD 1:"]').get_attribute("value") == "2"
+            def read_initial_ratio(_):
+                try:
+                    active = ready_scanner_form(_)
+                    if not active:
+                        return False
+                    return active, active.find_element(By.CSS_SELECTOR, 'input[aria-label="MIN RISK:REWARD 1:"]').get_attribute("value")
+                except StaleElementReferenceException:
+                    return False
+            form, initial_ratio = wait.until(read_initial_ratio)
+            assert initial_ratio == "2"
             # Nonblocking bootstrap displays the scanner immediately. The
             # read-only recovery fragment picks up delayed browser storage later.
             initial_reads = [event for event in events(event_path) if event["event"] == "preference-read"]
