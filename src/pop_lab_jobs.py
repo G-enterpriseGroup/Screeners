@@ -354,7 +354,10 @@ class ScanJob:
                     turn = int(self._meta(connection, "turn") or 0)
                     unit = connection.execute("SELECT * FROM units WHERE status='LOADED' ORDER BY turn,symbol,expiry LIMIT 1").fetchone()
                     pending_symbol = connection.execute("SELECT * FROM symbols WHERE status='PENDING' ORDER BY rank LIMIT 1").fetchone()
-                    pending_unit = connection.execute("SELECT * FROM units WHERE status='PENDING' ORDER BY turn,symbol,expiry LIMIT 1").fetchone()
+                    pending_unit = connection.execute("""SELECT units.* FROM units
+                        JOIN symbols ON symbols.symbol=units.symbol
+                        WHERE units.status='PENDING' AND symbols.header IS NOT NULL
+                        ORDER BY units.turn,units.symbol,units.expiry LIMIT 1""").fetchone()
                     do_read = reads < max_reads and (not unit if quick else not unit or turn % 2 == 0)
                     discover = (not pending_unit if quick else reads+2 <= max_reads and
                                 (not pending_unit or turn % 4 == 0))
@@ -389,6 +392,8 @@ class ScanJob:
                                                        (symbol, expiry.isoformat()))
                         except Exception as exc:
                             connection.execute("UPDATE symbols SET status='FAILED',reason=? WHERE symbol=?", (str(exc), symbol))
+                            connection.execute("UPDATE units SET status='FAILED',reason=? WHERE symbol=? AND status='PENDING'",
+                                               (str(exc), symbol))
                         if not quick:
                             reads += 2
                     elif do_read and pending_unit:

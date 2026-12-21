@@ -245,7 +245,7 @@ def render_background_scan(client: Any, state: dict, symbols: list[str], *, vaul
         # Saved jobs own their original policy; current toggle defaults must
         # never leak into a legacy checkpoint that predates those switches.
         settings = {**restored.settings(), "scan_depth": restored.summary().get("depth", "Deep")}
-        summary = restored.summary()
+        summary = {**restored.summary(), "worker_status": manifest["status"]}
         if manifest["status"] in {"failed", "partial", "cancelled"} and summary["state"] == "RUNNING":
             summary = {**summary, "state": "PAUSED"}
         ui._render_job_results(client, {**state, "settings": settings}, restored, summary, vault_key, recorded=True)

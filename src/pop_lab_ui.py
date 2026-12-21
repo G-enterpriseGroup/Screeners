@@ -1028,9 +1028,17 @@ def _show_results(client: Any, state: dict[str, Any], batches: list[Any], last_u
         else:
             st.warning("EXPIRATION-ONLY RESEARCH // American shorts can be assigned early. Displayed maximum loss is an expiration payoff, not a cap on interim assignment or margin exposure. Broker preview disabled.")
     if coverage:
+        worker_status = coverage.get("worker_status")
+        search_running = coverage["state"] == "RUNNING" and (
+            worker_status is None or worker_status in {"queued", "discovering", "running"})
+        search_paused = coverage["state"] == "PAUSED" or worker_status == "paused"
         if not coverage.get("qualified"):
-            if coverage["state"] in ("RUNNING", "PAUSED"):
+            if worker_status in {"failed", "partial", "cancelled"}:
+                st.info("SCAN STOPPED // No matches were saved before this run stopped.")
+            elif search_running:
                 st.info("SEARCH IN PROGRESS // Matches will appear as each batch finishes.")
+            elif search_paused:
+                st.info("SCAN PAUSED // Resume to continue checking the remaining batches.")
             elif coverage.get("depth") == "Quick":
                 st.info("NO MATCHES IN QUICK COVERAGE // Deep can check additional dates and combinations under the same filters.")
             else:
@@ -1067,7 +1075,9 @@ def _show_results(client: Any, state: dict[str, Any], batches: list[Any], last_u
                        ("Shortlist entries", f"{coverage.get('shortlist_count', len(winners)):,}"),
                        ("Tickers checked", f"{checked_count:,} / {coverage['requested']:,}"),
                        ("Minimum POP", pop_label)])
-        st.caption(f"{coverage.get('view_count', len(winners)):,} entries in this view // matches use their recorded scan time. Progress above continues independently.")
+        progress_note = (" Progress above continues independently." if search_running else
+                         " Scan paused; resume to continue." if search_paused and worker_status not in {"failed", "partial", "cancelled"} else "")
+        st.caption(f"{coverage.get('view_count', len(winners)):,} entries in this view // matches use their recorded scan time." + progress_note)
         if not coverage["qualified"] and coverage.get("rejections"):
             st.caption("Leading exclusions: " + " · ".join(f"{reason}: {count:,}" for reason, count in list(coverage["rejections"].items())[:3]))
     else:

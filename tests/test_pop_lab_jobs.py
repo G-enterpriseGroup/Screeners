@@ -107,6 +107,33 @@ class BatchClosingClient(RecordedClosingClient):
                                         chain_type=chain_type, force_refresh=force_refresh)
 
 
+class LiveExpiryClient(RecordedClosingClient):
+    """Synthetic live source whose clock can naturally outgrow the spot TTL."""
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.clock = CLOSED - timedelta(hours=6)
+        self.invalid_quote = False
+
+    def get_quote(self, symbol, force_refresh=False):
+        self.calls.append(("quote", symbol, force_refresh))
+        if self.invalid_quote:
+            return {}
+        return quote(status="REALTIME", timestamp=self.clock, security_type="INDX")
+
+    def get_option_chain(self, symbol, year, month, day, *, no_of_strikes,
+                         chain_type, force_refresh=False):
+        expiry = date(year, month, day)
+        self.calls.append(("chain", symbol, expiry, no_of_strikes, chain_type, force_refresh))
+        pairs = [{kind.title(): broker_leg(kind, root=symbol, strikePrice=strike,
+                    bid=2.4, ask=2.5, timeStamp=int(self.clock.timestamp()),
+                    volume=300, openInterest=1000,
+                    osiKey=f"{symbol}{expiry:%y%m%d}{kind[0]}{strike * 1000:08d}")}
+                 for strike in (706, 707, 708) for kind in ("CALL", "PUT")]
+        payload = chain(*pairs, status="REALTIME", timestamp=self.clock)
+        payload["OptionChainResponse"]["SelectedED"] = {"year": year, "month": month, "day": day}
+        return payload
+
+
 def identity(candidate):
     return (candidate.symbol, candidate.strategy, candidate.expiry,
             tuple((leg.action, leg.kind, leg.strike, leg.quantity)
@@ -157,6 +184,105 @@ class PopLabJobTests(unittest.TestCase):
         return {**SETTINGS, "filter_policy_version": 2, "min_pop_enabled": False,
                 "min_rr_enabled": False, "max_risk_enabled": True, "min_volume_enabled": False,
                 "strategy_enabled": True, "scan_depth": "Deep", **overrides}
+
+    def test_live_stale_header_reprepares_before_pending_dates_and_checkpoint_resume(self):
+        for modern in (False, True):
+            with self.subTest(modern=modern):
+                settings = self.modern_settings() if modern else {**SETTINGS, "scan_depth": "Deep"}
+                client = LiveExpiryClient()
+                job = start_job(["XSP"], settings)
+                saved_settings = job.settings()
+                job.advance(client, max_reads=2, max_models=1, now=client.clock)
+                self.assertEqual([call[0] for call in client.calls], ["quote", "expirations"])
+                client.clock += timedelta(minutes=6)
+                before = len(client.calls)
+                refreshed = job.advance(client, max_reads=3, max_models=1, now=client.clock)
+                self.assertEqual([call[0] for call in client.calls[before:]], ["quote", "expirations"])
+                self.assertLessEqual(len(client.calls)-before, 3)
+                self.assertEqual(refreshed["state"], "RUNNING")
+                self.assertEqual(job.observations(["XSP"])["XSP"].spot_quote.quote_time, client.clock)
+                self.assertEqual(job.settings(), saved_settings)
+                with job._connect() as connection:
+                    self.assertEqual(connection.execute("SELECT COUNT(*) FROM units WHERE status='PENDING'").fetchone()[0], 2)
+                    path = Path(self.directory.name) / f"live-resume-{modern}.sqlite"
+                    with sqlite3.connect(path) as backup:
+                        connection.backup(backup)
+                resumed = ScanJob(str(path), job.generation)
+                for _ in range(12):
+                    before = len(client.calls)
+                    summary = resumed.advance(client, max_reads=3, max_models=20, now=client.clock)
+                    self.assertLessEqual(len(client.calls)-before, 3)
+                    if summary["state"].startswith("COMPLETE"):
+                        break
+                self.assertEqual(summary["state"], "COMPLETE")
+                self.assertEqual(summary["failed"], 0)
+                self.assertEqual(summary["done"], 2)
+                self.assertEqual({call[2] for call in client.calls if call[0] == "chain"}, set(EXPIRIES))
+                self.assertEqual(sum(call[0] == "quote" for call in client.calls), 2)
+                self.assertEqual(job.summary()["done"], 0)
+                self.assertTrue(resumed.query() or resumed.query(qualified=False))
+
+    def test_caught_stale_repreparation_failure_retires_only_pending_dates(self):
+        dates = (*EXPIRIES, date(2027, 1, 1))
+        for modern in (False, True):
+            with self.subTest(modern=modern):
+                settings = (self.modern_settings(max_dte=30) if modern
+                            else {**SETTINGS, "scan_depth": "Deep", "max_dte": 30})
+                client = LiveExpiryClient(expiries=dates)
+                job = start_job(["XSP"], settings)
+                saved_settings = job.settings()
+                job.advance(client, max_reads=2, max_models=1, now=client.clock)
+                job.advance(client, max_reads=2, max_models=1, now=client.clock)
+                with job._connect() as connection:
+                    original = {row["expiry"]: dict(row) for row in connection.execute("SELECT * FROM units")}
+                    self.assertEqual([row["status"] for row in original.values()].count("LOADED"), 2)
+                calls = list(client.calls)
+                client.clock += timedelta(minutes=6)
+                with patch.object(pop_lab_jobs, "prepare_symbol", side_effect=RuntimeError("source preparation failed")):
+                    job.advance(client, max_reads=3, max_models=1, now=client.clock)
+                self.assertEqual(client.calls, calls)
+                with job._connect() as connection:
+                    rows = {row["expiry"]: dict(row) for row in connection.execute("SELECT * FROM units")}
+                    self.assertEqual(connection.execute("SELECT status,header FROM symbols").fetchone()[0], "FAILED")
+                    for expiry, previous in original.items():
+                        if previous["status"] == "PENDING":
+                            self.assertEqual(rows[expiry]["status"], "FAILED")
+                            self.assertEqual(rows[expiry]["reason"], "source preparation failed")
+                        else:
+                            self.assertIn(rows[expiry]["status"], {"LOADED", "COMPLETE"})
+                            self.assertEqual(rows[expiry]["source"], previous["source"])
+                            self.assertEqual(rows[expiry]["valuation"], previous["valuation"])
+                            if previous["cursor"] is not None:
+                                self.assertEqual(rows[expiry]["cursor"], previous["cursor"])
+                for _ in range(8):
+                    summary = job.advance(client, max_reads=0, max_models=20, now=client.clock)
+                    if summary["state"].startswith("COMPLETE"):
+                        break
+                self.assertEqual(summary["state"], "COMPLETE WITH DATA GAPS")
+                self.assertEqual((summary["done"], summary["failed"]), (2, 1))
+                self.assertEqual(client.calls, calls)
+                self.assertEqual(job.settings(), saved_settings)
+
+    def test_invalid_packed_stale_repreparation_fails_closed_without_retry_loop(self):
+        for modern in (False, True):
+            with self.subTest(modern=modern):
+                settings = self.modern_settings() if modern else {**SETTINGS, "scan_depth": "Deep"}
+                client = LiveExpiryClient()
+                job = start_job(["XSP"], settings)
+                job.advance(client, max_reads=2, max_models=1, now=client.clock)
+                client.clock += timedelta(minutes=6)
+                client.invalid_quote = True
+                for _ in range(8):
+                    before = len(client.calls)
+                    summary = job.advance(client, max_reads=3, max_models=20, now=client.clock)
+                    self.assertLessEqual(len(client.calls)-before, 3)
+                    if summary["state"].startswith("COMPLETE"):
+                        break
+                self.assertEqual(summary["state"], "COMPLETE WITH DATA GAPS")
+                self.assertEqual((summary["failed"], summary["tickers_failed"]), (2, 1))
+                self.assertEqual([call[0] for call in client.calls], ["quote", "expirations", "quote"])
+                self.assertFalse(job.query())
+                self.assertTrue(all(row["status"] == "FAILED" for row in job.audit()))
 
     def test_legacy_signatures_and_scope_remain_exactly_compatible(self):
         from src.pop_lab_background import criteria_signature
