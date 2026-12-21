@@ -158,6 +158,7 @@ class BackgroundStore:
         # write returns 409/422 and the caller rereads before publishing again.
         # Dispatch POSTs have an ambiguous outcome on failure and are not replayed.
         retryable = method in {"GET", "HEAD"} or method == "PUT" and suffix.startswith("/contents/")
+        retry_window = 180 if self.rate_wait and method in {"GET", "HEAD"} else 8
         started = time.monotonic()
         diagnostic = {}
         for attempt in range(3 if retryable else 1):
@@ -166,11 +167,11 @@ class BackgroundStore:
                     headers=headers, timeout=(5, 45), allow_redirects=False, **kwargs)
             except requests.RequestException as exc:
                 temporary = isinstance(exc, (requests.ConnectionError, requests.Timeout)) and not isinstance(exc, requests.exceptions.SSLError)
-                if temporary and retryable and attempt < 2 and time.monotonic()-started + .5 * 2**attempt < 8:
+                if temporary and retryable and attempt < 2 and time.monotonic()-started + .5 * 2**attempt < retry_window:
                     time.sleep(.5 * 2**attempt)
                     continue
                 raise BackgroundError("GitHub background service is temporarily unavailable; saved checkpoints are preserved. Retry or resume the saved job.") from None
-            if response.status_code in {500, 502, 503, 504} and retryable and attempt < 2 and time.monotonic()-started + .5 * 2**attempt < 8:
+            if response.status_code in {500, 502, 503, 504} and retryable and attempt < 2 and time.monotonic()-started + .5 * 2**attempt < retry_window:
                 time.sleep(.5 * 2**attempt)
                 continue
             if response.status_code not in {200, 201, 204, 304, 404, 409, 422}:
