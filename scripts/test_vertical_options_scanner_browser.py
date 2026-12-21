@@ -1796,7 +1796,12 @@ def test() -> None:
             assert {"90", "110"}.issubset(set(coverage["strikes"])), coverage
 
             select_results_view(driver, "BEST PER YEAR")
-            wait.until(lambda _: driver.find_element(By.XPATH, '//label[contains(., "BEST PER YEAR")]//input').is_selected())
+            def best_per_year_selected(_):
+                try:
+                    return driver.find_element(By.XPATH, '//label[contains(., "BEST PER YEAR")]//input').is_selected()
+                except StaleElementReferenceException:
+                    return False
+            wait.until(best_per_year_selected)
             wait.until(lambda _: grouped_page_if_ready(driver, 60, per_year=20))
             wait.until(lambda _: grid_snapshot(driver)["rows"][0]["selected"] == "true")
             assert checked_count(driver) == 1
