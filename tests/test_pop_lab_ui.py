@@ -118,11 +118,13 @@ def _render_fixture():
     """Consistent live-time synthetic condor with POP between 85 and 90%."""
     eastern = ZoneInfo("America/New_York")
     now = datetime.now(eastern)
-    expiry = date(2026, 12, 18)
-    settlement = datetime(2026, 12, 18, 16, tzinfo=eastern)
-    # Keep the fixture's total volatility fixed as the expiry approaches, so
-    # its intended 85–90% POP remains stable during the regression window.
-    reference = datetime(2026, 12, 14, 16, tzinfo=eastern)
+    days_to_expiry = (4 - now.weekday()) % 7
+    if days_to_expiry < 3:
+        days_to_expiry += 7
+    expiry = now.date() + timedelta(days=days_to_expiry)
+    settlement = datetime(expiry.year, expiry.month, expiry.day, 16, tzinfo=eastern)
+    # Preserve the same four-day total volatility without a calendar expiry.
+    reference = settlement - timedelta(days=4)
     remaining = max((settlement - now).total_seconds(), 1)
     atm_iv = .30 * math.sqrt((settlement - reference).total_seconds() / remaining)
     payoffs = (PayoffLeg("BUY", "PUT", 660), PayoffLeg("SELL", "PUT", 665),
@@ -137,7 +139,7 @@ def _render_fixture():
                  for leg in payoffs)
     quotes = tuple(SimpleNamespace(symbol="XSP", strike=leg.strike, kind=leg.kind,
                                    expiration=expiry, bid=leg.bid, ask=leg.ask, issues=(),
-                                   root_symbol="XSP", osi_key="XSP261218P00660000",
+                                   root_symbol="XSP", osi_key=f"XSP{expiry:%y%m%d}P00660000",
                                    open_interest=500, volume=50,
                                    quote_time=now, quote_type="REALTIME") for leg in legs)
     candidate = Candidate("XSP", 706.62, "Iron condor", expiry, legs, analysis, 30.0, (),
@@ -1358,7 +1360,7 @@ class PopLabUiTests(unittest.TestCase):
                 root_symbol=root, issues=(),
                 osi_key=f"{root:<6}{expiry:%y%m%d}{leg.kind[0]}{round(leg.strike*1000):08d}",
             ) for leg in legs)
-            return replace(base, strategy=strategy, symbol=symbol, legs=legs, quotes=quotes)
+            return replace(base, strategy=strategy, symbol=symbol, expiry=expiry, legs=legs, quotes=quotes)
 
         condor = candidate("Iron condor", (("BUY", "PUT", 660, 1), ("SELL", "PUT", 665, 1),
                                             ("SELL", "CALL", 733, 1), ("BUY", "CALL", 738, 1)))

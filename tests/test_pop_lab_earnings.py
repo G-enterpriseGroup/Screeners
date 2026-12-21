@@ -7,11 +7,16 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 import json
 import math
+import hashlib
+import gzip
+import io
+from unittest.mock import patch
 import unittest
 from urllib.parse import parse_qs, urlparse
 
-from src.pop_lab_earnings import (IV_DEFINITION, earnings_study, load_free_history,
-                                 merge_history_snapshots, parse_history_import, replay_candidate)
+from src.pop_lab_earnings import (CBOE_IV_INDICES, IV_DEFINITION, _cboe_iv, _download, _yahoo_events,
+                                 earnings_study, load_free_history, merge_history_snapshots,
+                                 parse_history_import, replay_candidate)
 from src.pop_lab_math import Leg, analyze
 from src.pop_lab_scan import Candidate
 
@@ -38,19 +43,52 @@ def normalized(raw=None):
     return parse_history_import(json.dumps(raw or fixture()),format="json",iv_unit="decimal",now=NOW)
 
 
-def free_responses():
-    raw = fixture()
-    html = "<h1>Apple Inc. (AAPL)</h1><table><tr><th>Announcement Date</th><th>Fiscal Quarter End</th></tr><tr><td>2026-11-02</td><td>2026-09-30</td></tr></table>"
+def yahoo_html(symbol="AAPL", rows=None):
+    rows = rows or [(symbol,"November 2, 2026 at 4 PM EST","2.1"),
+                    (symbol,"January 28, 2027 at 4 PM EST","-")]
+    return "<table><tr>" + "".join(f"<th>{h}</th>" for h in
+        ("Symbol","Company","Earnings Date","EPS Estimate","Reported EPS","Surprise (%)")) + "</tr>" + "".join(
+        f"<tr><td>{ticker}</td><td>Fixture Company</td><td>{stamp}</td><td>2</td><td>{eps}</td><td>-</td></tr>"
+        for ticker,stamp,eps in rows) + "</table>"
+
+
+def free_responses(symbol="AAPL"):
+    raw = fixture(symbol=symbol)
+    html = yahoo_html(symbol,[(symbol,"November 2, 2026 at 4 PM EST","2.1")])
     times = [int(datetime.combine(date.fromisoformat(r["date"]),datetime.min.time(),timezone.utc).timestamp())+15*3600
              for r in raw["prices"]]
-    chart = {"chart":{"result":[{"meta":{"symbol":"AAPL"},"timestamp":times,
+    chart = {"chart":{"result":[{"meta":{"symbol":symbol},"timestamp":times,
         "indicators":{"quote":[{"open":[r["open"] for r in raw["prices"]],
                                   "close":[r["close"] for r in raw["prices"]]}]},"events":{"splits":{}}}],"error":None}}
-    return {"iv":[{"x":r["date"]+"T00:00:00Z","value":r["iv"]} for r in raw["iv"]],
+    cboe = "DATE,OPEN,HIGH,LOW,CLOSE\n" + "\n".join(
+        date.fromisoformat(r["date"]).strftime("%m/%d/%Y") + "," + ",".join([str(r["iv"]*100)]*4) for r in raw["iv"])
+    return {"iv":[{"x":r["date"]+"T00:00:00Z","value":r["iv"]} for r in raw["iv"]], "cboe":cboe,
             "events":html,"prices":chart}
 
 
+def free_reply(replies,url):
+    return replies["cboe" if "_History.csv" in url else "iv" if "option-statistic-chart" in url else
+                   "events" if "/calendar/earnings" in url else "prices"]
+
+
 class PopEarningsResearchTests(unittest.TestCase):
+    def test_public_downloader_decodes_real_gzip_shape_with_bounded_output(self):
+        class Response(io.BytesIO):
+            def __init__(self,body,encoding):
+                super().__init__(body)
+                self.headers={"Content-Encoding":encoding}
+        body=yahoo_html().encode()
+        for wire,encoding in ((body,"identity"),(gzip.compress(body),"gzip"),(gzip.compress(body),"")):
+            with self.subTest(encoding=encoding),patch("src.pop_lab_earnings.urlopen",return_value=Response(wire,encoding)) as request:
+                self.assertEqual(_download("https://finance.yahoo.com/calendar/earnings?symbol=AAPL"),body.decode())
+                self.assertEqual(request.call_args.kwargs["timeout"],12)
+                self.assertEqual(request.call_args.args[0].get_header("Accept"),"text/html")
+                self.assertEqual(request.call_args.args[0].get_header("User-agent"),"Mozilla/5.0")
+        for wire,encoding in ((gzip.compress(b"x"*5_000_001),"gzip"),
+                              (gzip.compress(body)[:-4],"gzip"),(body,"br")):
+            with self.subTest(encoding=encoding),patch("src.pop_lab_earnings.urlopen",return_value=Response(wire,encoding)),self.assertRaises(ValueError):
+                _download("https://finance.yahoo.com/calendar/earnings?symbol=AAPL")
+
     def test_history_backlog_keeps_older_observations_and_fresh_source_corrections(self):
         old = normalized()
         new = copy.deepcopy(old)
@@ -65,16 +103,16 @@ class PopEarningsResearchTests(unittest.TestCase):
         self.assertEqual(merge_history_snapshots(old,different),different)
 
     def test_free_loader_uses_verified_public_endpoints_once_and_reports_real_coverage(self):
-        replies, calls = free_responses(), []
+        replies, calls = free_responses("MSFT"), []
         def fetch(url):
             calls.append(url)
-            return replies["iv" if "option-statistic-chart" in url else "events" if "earnings-history" in url else "prices"]
-        snapshot = load_free_history("aapl",now=NOW,fetch=fetch)
+            return free_reply(replies,url)
+        snapshot = load_free_history("msft",now=NOW,fetch=fetch)
         self.assertEqual(len(calls),3)
-        self.assertEqual(parse_qs(urlparse(calls[0]).query),{"ticker":["AAPL"],"perType":["30-Day"],"identifier":["iv-mean"]})
+        self.assertEqual(parse_qs(urlparse(calls[0]).query),{"ticker":["MSFT"],"perType":["30-Day"],"identifier":["iv-mean"]})
         self.assertEqual(len(snapshot["iv"]),64)
         self.assertEqual(len(snapshot["events"]),1)
-        self.assertEqual(snapshot["events"][0]["timing"],"UNKNOWN")
+        self.assertEqual(snapshot["events"][0]["timing"],"AMC")
         self.assertTrue(snapshot["corporate_actions_checked"])
         self.assertFalse(snapshot["stale"])
         self.assertFalse(snapshot["errors"])
@@ -87,7 +125,7 @@ class PopEarningsResearchTests(unittest.TestCase):
     def test_source_failures_keep_same_symbol_prior_observations_and_success_timestamps(self):
         replies = free_responses()
         def valid(url):
-            return replies["iv" if "option-statistic-chart" in url else "events" if "earnings-history" in url else "prices"]
+            return free_reply(replies,url)
         previous = load_free_history("AAPL",now=NOW,fetch=valid)
         saved = copy.deepcopy(previous)
         calls = []
@@ -107,11 +145,11 @@ class PopEarningsResearchTests(unittest.TestCase):
 
     def test_login_challenge_schema_change_and_wrong_symbol_never_become_observations(self):
         replies = free_responses()
-        replies["events"] = replies["events"].replace("(AAPL)","(MSFT)")
+        replies["events"] = replies["events"].replace("<td>AAPL</td>","<td>MSFT</td>")
         replies["prices"]["chart"]["result"][0]["meta"]["symbol"]="MSFT"
-        replies["iv"]={"error":"Login required"}
+        replies["cboe"]="<html>Login required</html>"
         def fetch(url):
-            return replies["iv" if "option-statistic-chart" in url else "events" if "earnings-history" in url else "prices"]
+            return free_reply(replies,url)
         result=load_free_history("AAPL",now=NOW,fetch=fetch)
         self.assertTrue(result["stale"])
         self.assertEqual([len(result[t]) for t in ("events","iv","prices")],[0,0,0])
@@ -119,14 +157,181 @@ class PopEarningsResearchTests(unittest.TestCase):
 
     def test_future_daily_values_and_unclosed_current_price_bar_are_not_used(self):
         replies=free_responses()
-        replies["iv"]=[{"x":"2027-01-01T00:00:00Z","value":.5}]
+        replies["cboe"]="DATE,OPEN,HIGH,LOW,CLOSE\n01/01/2027,50,50,50,50\n"
         times=replies["prices"]["chart"]["result"][0]["timestamp"]
         times[-1]=int(datetime(2026,12,16,15,tzinfo=timezone.utc).timestamp())
         def fetch(url):
-            return replies["iv" if "option-statistic-chart" in url else "events" if "earnings-history" in url else "prices"]
+            return free_reply(replies,url)
         result=load_free_history("AAPL",now=NOW.replace(hour=17),fetch=fetch)
         self.assertFalse(result["iv"])
         self.assertFalse(any(r["date"]=="2026-12-16" for r in result["prices"]))
+
+    def test_official_cboe_allowlist_uses_full_observed_history_and_no_alphaquery_read(self):
+        self.assertEqual(CBOE_IV_INDICES,{"AAPL":"VXAPL","AMZN":"VXAZN","GOOG":"VXGOG","GS":"VXGS","IBM":"VXIBM"})
+        self.assertNotIn("GOOGL",CBOE_IV_INDICES)
+        self.assertNotIn("MSFT",CBOE_IV_INDICES)
+        for symbol,index in CBOE_IV_INDICES.items():
+            with self.subTest(symbol=symbol):
+                replies,calls=free_responses(symbol),[]
+                def fetch(url):
+                    calls.append(url)
+                    return free_reply(replies,url)
+                snapshot=load_free_history(symbol,now=NOW,fetch=fetch)
+                self.assertEqual(len(calls),3)
+                self.assertEqual(calls[0],f"https://cdn-api.cboe.com/api/global/us_indices/daily_prices/{index}_History.csv")
+                self.assertFalse(any("alphaquery" in url for url in calls))
+                self.assertEqual(len(snapshot["iv"]),len(fixture()["iv"]))
+                self.assertGreater(len(snapshot["iv"]),64)
+                self.assertEqual(snapshot["iv"][0]["iv"],.4)
+                self.assertEqual({r["definition"] for r in snapshot["iv"]},{f"Cboe {index} 30-day volatility index close"})
+                self.assertEqual(snapshot["sources"][0]["name"],f"Cboe {index}")
+                receipt=snapshot["raw_sources"][0]
+                self.assertEqual(receipt["sha256"],hashlib.sha256(replies["cboe"].encode()).hexdigest())
+                self.assertEqual(receipt["content"],replies["cboe"])
+                self.assertFalse(snapshot["stale"])
+
+    def test_yahoo_provider_time_eps_and_expected_event_provenance_are_preserved(self):
+        replies=free_responses()
+        replies["events"]=yahoo_html()
+        result=load_free_history("AAPL",now=NOW,fetch=lambda url:free_reply(replies,url))
+        past,future=result["events"]
+        self.assertEqual(past["event_date"],"2026-11-02")
+        self.assertEqual(past["announcement_time"],"2026-11-02T16:00:00-05:00")
+        self.assertEqual(past["provider_time"],"November 2, 2026 at 4 PM EST")
+        self.assertEqual((past["timing"],past["reported"],past["reported_eps"]),("AMC",True,2.1))
+        self.assertIn("not independently verified",past["timing_basis"])
+        self.assertFalse(future["reported"])
+        self.assertIsNone(future["reported_eps"])
+        self.assertEqual(result["sources"][1]["url"],"https://finance.yahoo.com/calendar/earnings?symbol=AAPL")
+        self.assertEqual(result["raw_sources"][1]["content"],replies["events"])
+
+    def test_yahoo_timing_boundaries_and_dst_are_conservative(self):
+        rows=[("AAPL","July 30, 2026 at 9:29 AM EDT","2"),
+              ("AAPL","July 29, 2026 at 9:30 AM EDT","2"),
+              ("AAPL","July 28, 2026 at 3:59 PM EDT","2"),
+              ("AAPL","July 27, 2026 at 4 PM EDT","2")]
+        events=_yahoo_events(yahoo_html(rows=rows),"AAPL",NOW)
+        self.assertEqual([row["timing"] for row in events],["BMO","UNKNOWN","UNKNOWN","AMC"])
+        self.assertTrue(all(row["announcement_time"].endswith("-04:00") for row in events))
+        missing=yahoo_html(rows=[("AAPL","July 30, 2026 at 4 PM EDT","-")])
+        self.assertFalse(_yahoo_events(missing,"AAPL",NOW)[0]["reported"])
+
+    def test_yahoo_wrong_ticker_timezone_schema_and_future_reports_fail_closed(self):
+        cases=[yahoo_html("MSFT"),"<table></table>","<html>Sign in</html>",
+               yahoo_html().replace("Earnings Date","Report date")]
+        for stamp in ("July 30, 2026 at 4 PM EST","November 2, 2026 at 4 PM EDT",
+                      "November 2, 2026 at 4 PM PST","November 2, 2026 at 4 PM",
+                      "January 28, 2027 at 4 PM EST"):
+            cases.append(yahoo_html(rows=[("AAPL",stamp,"2.1")]))
+        for body in cases:
+            with self.subTest(body=body[:100]),self.assertRaises(ValueError):
+                _yahoo_events(body,"AAPL",NOW)
+        with self.assertRaisesRegex(ValueError,"Future"):
+            _yahoo_events(yahoo_html(rows=[("AAPL","December 16, 2026 at 4:01 PM EST","2")]),"AAPL",NOW)
+
+    def test_conflicting_duplicate_yahoo_events_are_excluded_and_identical_deduplicated(self):
+        replies=free_responses()
+        replies["events"]=yahoo_html(rows=[("AAPL","November 2, 2026 at 4 PM EST","2"),
+                                         ("AAPL","November 2, 2026 at 4 PM EST","3")])
+        result=load_free_history("AAPL",now=NOW,fetch=lambda url:free_reply(replies,url))
+        self.assertFalse(result["events"])
+        self.assertTrue(result["stale"])
+        replies["events"]=replies["events"].replace("<td>3</td>","<td>2</td>")
+        result=load_free_history("AAPL",now=NOW,fetch=lambda url:free_reply(replies,url))
+        self.assertEqual(len(result["events"]),1)
+
+    def test_cboe_schema_mapping_and_invalid_bars_do_not_become_iv(self):
+        good="DATE,OPEN,HIGH,LOW,CLOSE\n12/15/2026,39.5,40,39,39.38\n"
+        self.assertAlmostEqual(_cboe_iv(good,"AMZN","VXAZN")[0]["iv"],.3938)
+        for symbol,index in (("AAPL","VXAZN"),("MSFT","VXAPL"),("GOOGL","VXGOG")):
+            with self.subTest(symbol=symbol),self.assertRaises(ValueError):
+                _cboe_iv(good,symbol,index)
+        for bad in (good.replace("CLOSE","LAST"),good.replace("39.38","nan"),
+                    good.replace("39.38","0"),good.replace("39.38","41"),good+"bad-date,1,1,1,1\n"):
+            with self.subTest(bad=bad),self.assertRaises(ValueError):
+                _cboe_iv(bad,"AAPL","VXAPL")
+
+    def test_cboe_future_unclosed_and_duplicate_dates_are_explicit_data_gaps(self):
+        replies=free_responses()
+        replies["cboe"]=("DATE,OPEN,HIGH,LOW,CLOSE\n12/14/2026,30,30,30,30\n"
+                          "12/15/2026,28,28,28,28\n12/15/2026,29,29,29,29\n"
+                          "12/16/2026,25,25,25,25\n12/17/2026,20,20,20,20\n")
+        result=load_free_history("AAPL",now=NOW.replace(hour=20),fetch=lambda url:free_reply(replies,url))
+        self.assertEqual([row["date"] for row in result["iv"]],["2026-12-14"])
+        self.assertTrue(any("conflicting duplicate" in e for e in result["errors"]))
+        self.assertTrue(any("session has not closed" in e for e in result["errors"]))
+        self.assertTrue(any("future observation" in e for e in result["errors"]))
+
+    def test_alphaquery_outage_does_not_block_yahoo_dates_or_observed_stock_gaps(self):
+        replies,calls=free_responses("MSFT"),[]
+        def fetch(url):
+            calls.append(url)
+            if "alphaquery" in url:
+                raise OSError("HTTP503")
+            return free_reply(replies,url)
+        result=load_free_history("MSFT",now=NOW,fetch=fetch)
+        self.assertEqual(len(calls),3)
+        self.assertFalse(result["iv"])
+        self.assertTrue(result["events"][0]["reported"])
+        self.assertTrue(result["prices"])
+        study=earnings_study(result,"MSFT",now=NOW)
+        self.assertEqual(study["gap_summary"]["n"],1)
+        self.assertEqual(study["gap_summary"]["event_window_n"],1)
+        self.assertFalse(any(row.get("crush_pp") is not None for row in study["events"]))
+
+    def test_yahoo_ohlc_is_split_adjusted_and_split_history_is_not_applied_twice(self):
+        replies=free_responses()
+        chart=replies["prices"]["chart"]["result"][0]
+        chart["events"]["splits"]={"observed-split":{
+            "date":int(datetime(2026,11,3,15,tzinfo=timezone.utc).timestamp()),"numerator":2,"denominator":1}}
+        first_open=chart["indicators"]["quote"][0]["open"][0]
+        result=load_free_history("AAPL",now=NOW,fetch=lambda url:free_reply(replies,url))
+        self.assertTrue(all(row["adjustment"]=="split_adjusted" for row in result["prices"]))
+        self.assertEqual(result["prices"][0]["open"],first_open)
+        self.assertEqual(result["splits"],[{"symbol":"AAPL","date":"2026-11-03","ratio":2.,"source":"Yahoo public daily chart"}])
+        self.assertTrue(result["corporate_actions_checked"])
+        # Observed adjusted stock returns remain usable; they are not nominal
+        # historical spot inputs for choosing archived option strikes.
+        self.assertEqual(earnings_study(result,"AAPL",now=NOW)["gap_summary"]["n"],1)
+
+    def test_corrected_yahoo_refresh_retires_only_its_legacy_raw_price_group(self):
+        previous=normalized()
+        for row in previous["prices"]:
+            row.update(source="Yahoo public daily chart",adjustment="raw")
+        other={**previous["prices"][0],"source":"Independent nominal provider","close":99.}
+        previous["prices"].append(other)
+        previous["splits"]=[{"symbol":"AAPL","date":"2026-09-02","ratio":2.,"source":"Prior observed splits"}]
+        saved=copy.deepcopy(previous)
+        replies=free_responses()
+        result=load_free_history("AAPL",now=NOW,fetch=lambda url:free_reply(replies,url),previous=previous)
+        self.assertFalse(any(row["source"]=="Yahoo public daily chart" and row["adjustment"]=="raw" for row in result["prices"]))
+        self.assertTrue(any(row["source"]=="Yahoo public daily chart" and row["adjustment"]=="split_adjusted" for row in result["prices"]))
+        self.assertIn(other,result["prices"])
+        self.assertIn(previous["splits"][0],result["splits"])
+        self.assertEqual(previous,saved)
+
+    def test_new_cboe_series_retains_old_source_group_without_relabeling_its_success_time(self):
+        previous=normalized()
+        previous["sources"]=[{"table":"iv","name":"AlphaQuery","url":"https://www.alphaquery.com/old",
+                              "last_success":(NOW-timedelta(days=2)).isoformat()}]
+        previous["raw_sources"]=[{"table":"iv","url":"https://www.alphaquery.com/old",
+                                  "fetched_at":(NOW-timedelta(days=2)).isoformat(),"sha256":"old-observed-sha","content":"old-observed-response"}]
+        saved=copy.deepcopy(previous)
+        replies=free_responses()
+        result=load_free_history("AAPL",now=NOW,fetch=lambda url:free_reply(replies,url),previous=previous)
+        self.assertEqual({row["source"] for row in result["iv"]},{"Fixture IV","Cboe VXAPL official daily history"})
+        self.assertEqual(result["sources"][-1],previous["sources"][0])
+        self.assertEqual(result["raw_sources"][-1],previous["raw_sources"][0])
+        def failed_cboe(url):
+            if "cboe.com" in url:
+                raise OSError("Cboe temporarily unavailable")
+            return free_reply(replies,url)
+        retained=load_free_history("AAPL",now=NOW,fetch=failed_cboe,previous=previous)
+        self.assertEqual(retained["iv"],previous["iv"])
+        self.assertIsNone(retained["sources"][0]["last_success"])
+        self.assertEqual(retained["sources"][0]["rows"],0)
+        self.assertEqual(retained["sources"][0]["retained_rows"],len(previous["iv"]))
+        self.assertEqual(previous,saved)
 
     def test_import_requires_explicit_units_and_provenance_and_preserves_decimal_precision(self):
         raw=fixture()
@@ -245,6 +450,35 @@ class PopEarningsResearchTests(unittest.TestCase):
         self.assertIsNone(result["crush_summary"][0]["mean_crush_pp"])
         raw["events"][0]["reported"]=True
         self.assertFalse(normalized(raw)["events"])
+
+    def test_today_verified_report_survives_source_study_without_future_iv(self):
+        replies=free_responses()
+        replies["events"]=yahoo_html(rows=[("AAPL","December 16, 2026 at 4 PM EST","2.1")])
+        snapshot=load_free_history("AAPL",now=NOW,fetch=lambda url:free_reply(replies,url))
+        self.assertTrue(snapshot["events"][0]["reported"])
+        self.assertEqual(snapshot["events"][0]["announcement_time"],"2026-12-16T16:00:00-05:00")
+        study=earnings_study(snapshot,"AAPL",now=NOW)
+        row=study["events"][0]
+        self.assertEqual(row["status"],"OBSERVED EVENT")
+        for offset in (1,7,29):
+            self.assertIsNone(row[f"iv_after_{offset}_pct"])
+            self.assertEqual(row[f"iv_after_{offset}_status"],"NOT YET OCCURRED")
+        self.assertIsNone(row["crush_pp"])
+        self.assertEqual(study["crush_summary"][0]["n"],0)
+
+    def test_today_report_requires_past_aware_time_and_eps_at_frozen_cutoff(self):
+        snapshot=normalized()
+        base={"symbol":"AAPL","event_date":"2026-12-16","timing":"AMC","reported":True,
+              "source":"Observed calendar","announcement_time":NOW.isoformat(),"reported_eps":0.}
+        snapshot["events"]=[base]
+        self.assertEqual(earnings_study(snapshot,"AAPL",now=NOW)["events"][0]["status"],"OBSERVED EVENT")
+        for changes in ({"announcement_time":(NOW+timedelta(microseconds=1)).isoformat()},
+                        {"announcement_time":"2026-12-16T16:00:00"},
+                        {"announcement_time":None},{"reported_eps":None},{"reported_eps":math.nan},
+                        {"reported":False},{"reported":"false"},{"event_date":"2026-12-17"}):
+            with self.subTest(changes=changes):
+                snapshot["events"]=[{**base,**changes}]
+                self.assertEqual(earnings_study(snapshot,"AAPL",now=NOW)["events"][0]["status"],"UPCOMING / UNVERIFIED")
 
     def test_unknown_and_during_announcement_timing_exclude_overnight_gap_only(self):
         for timing in ("UNKNOWN","DURING"):
