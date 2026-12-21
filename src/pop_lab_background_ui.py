@@ -60,7 +60,7 @@ def render_background_scan(client: Any, state: dict, symbols: list[str], *, vaul
         return
     namespace = "_pop_background_" + hashlib.sha256(vault_key.encode()).hexdigest()[:24]
     local = st.session_state.setdefault(namespace, {})
-    if "store" not in local:
+    if "store" not in local or not callable(getattr(local["store"], "submit_recorded", None)):
         local["store"] = BackgroundStore(config)
     store = local["store"]
     if not local.get("hydrated"):
@@ -117,7 +117,8 @@ def render_background_scan(client: Any, state: dict, symbols: list[str], *, vaul
                     if count else "No durable runs have been saved for this terminal yet.")
     credentials = _credentials(client)
     active = bool(manifest and manifest.get("status") in _ACTIVE)
-    controls = st.columns((1, 1, 1, 2), gap="small")
+    can_recheck = bool(manifest and manifest.get("checkpoint") and not active and symbols)
+    controls = st.columns((1, 1, 1, 1, 2) if can_recheck else (1, 1, 1, 2), gap="small")
     start = (controls[0].button("SCAN NOW", type="primary", key="pop_run",
                               disabled=active or not symbols or credentials is None) if not history_only else False)
     if start:
@@ -157,9 +158,22 @@ def render_background_scan(client: Any, state: dict, symbols: list[str], *, vaul
             except BackgroundError as exc:
                 st.error(str(exc))
     update = bool(manifest and controls[2].button("UPDATE RESULTS", key="pop_background_update"))
-    controls[3].caption("GitHub Actions continues when this browser closes or your Mac sleeps. Saved checkpoints and TXT logs restore when you return.")
+    if can_recheck and controls[3].button("RECHECK SAVED QUOTES", key="pop_background_recorded",
+            help="Rebuild strategies from this run's captured closing quotes using your current criteria. No new quotes are fetched."):
+        try:
+            with st.spinner("Saving a recorded closing-quote comparison…"):
+                manifest = store.submit_recorded(manifest, symbols, state["settings"], vault_key)
+            _forget_checkpoint(local)
+            local["manifest"] = manifest
+            for key in ("pop_selected_result", "_pop_selected_candidate", "_pop_result_snapshot", "pop_result_page"):
+                st.session_state.pop(key, None)
+            active = True
+            st.rerun()
+        except BackgroundError as exc:
+            st.error(str(exc))
+    controls[4 if can_recheck else 3].caption("GitHub Actions continues when this browser closes or your Mac sleeps. Saved checkpoints and TXT logs restore when you return.")
     if credentials is None and not history_only:
-        st.caption("Connect E*TRADE to start a new job. Saved results and logs can still be viewed.")
+        st.caption("Connect E*TRADE for a new market scan. Saved closing quotes can be rechecked without reconnecting.")
     if not manifest:
         st.info("Choose a universe, criteria and search depth, then start an independent background scan.")
         return
@@ -178,6 +192,8 @@ def render_background_scan(client: Any, state: dict, symbols: list[str], *, vaul
         status = latest["status"].upper()
         if summary.get("depth") == "Quick":
             status = ("QUICK COMPLETE // LIMITED COVERAGE" if latest["status"] == "complete" else "QUICK // " + status)
+        if latest.get("kind") == "recorded_comparison":
+            status = "RECORDED // " + status
         text = (f"{status} // {summary.get('tickers_done', 0):,}/{summary.get('requested', len(symbols)):,} tickers"
                 f" // {summary.get('evaluated', 0):,} modeled // {summary.get('qualified', 0):,} matches")
         st.progress(min(1., max(0., fraction)), text=text)
@@ -192,6 +208,16 @@ def render_background_scan(client: Any, state: dict, symbols: list[str], *, vaul
 
     progress()
     manifest = local["manifest"]
+    recorded_source = manifest.get("recorded_source") if manifest.get("kind") == "recorded_comparison" else None
+    if recorded_source:
+        st.caption("RECORDED CLOSING COMPARISON // NOT LIVE // Comparison criteria applied to captured quotes and original model timestamps from source run "
+                   + str(recorded_source.get("job_id", ""))[:8] + ". Missing sources remain data gaps.")
+        coverage = (manifest.get("summary") or {}).get("recorded_coverage") or {}
+        if coverage:
+            st.caption(f"FROZEN SOURCE COVERAGE // {coverage.get('captured_symbols', 0):,}/{coverage.get('requested_symbols', 0):,} tickers"
+                       f" // {coverage.get('captured_dates', 0):,} captured dates // {coverage.get('missing_symbols', 0):,} missing tickers"
+                       f" // {coverage.get('missing_dates', 0):,} missing dates"
+                       + (" // PARTIAL SOURCE COVERAGE" if coverage.get("partial") else ""))
     if manifest.get("run_url"):
         st.link_button("OPEN ACTIONS RUN", manifest["run_url"])
     checkpoint = manifest.get("checkpoint")
@@ -225,6 +251,20 @@ def render_background_scan(client: Any, state: dict, symbols: list[str], *, vaul
     else:
         st.info("The worker has not published its first model checkpoint yet. This page does not need to stay open.")
     with st.expander("RAW TXT LOG", expanded=history_only):
+        if recorded_source:
+            st.caption("This comparison fetches no market data. Original broker responses and TXT logs remain in the source run.")
+            if st.button("OPEN SOURCE RUN", key="pop_background_source_open"):
+                try:
+                    source_manifest = store.get_manifest(recorded_source["job_id"], vault_key)
+                    if source_manifest is None:
+                        raise BackgroundError("The original source run is unavailable; the comparison remains saved.")
+                    _forget_checkpoint(local)
+                    local["manifest"] = source_manifest
+                    for key in ("pop_selected_result", "_pop_selected_candidate", "_pop_result_snapshot", "pop_result_page"):
+                        st.session_state.pop(key, None)
+                    st.rerun()
+                except BackgroundError as exc:
+                    st.error(str(exc))
         if st.button("LOAD TXT LOG", key="pop_background_log"):
             try:
                 local["log"] = store.log_text(manifest)

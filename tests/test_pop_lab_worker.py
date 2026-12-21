@@ -76,6 +76,53 @@ class WorkerTests(unittest.TestCase):
             (2., {"state": "COMPLETE", "qualified": 1})], resumed=True)
         self.assertEqual([(time, status) for time, status, _ in publications], [(2., "complete")])
 
+    def test_checkpoint_publication_preserves_specific_sanitized_cause_and_stage(self):
+        import json
+        for periodic in (False, True):
+            with self.subTest(periodic=periodic):
+                store, _ = fixture()
+                private = credentials()
+                manifest = store.submit(["XSP"], {**SETTINGS, "scan_depth": "Quick"}, private, "owner")
+                saved = "checkpoint-" + "a"*32
+                manifest = store._mutate_manifest(manifest["job_id"], lambda value: {**value, "checkpoint": saved})
+                class ProgressJob:
+                    def set_paused(self, value): pass
+                    def advance(self, client, **kwargs): return self.summary()
+                    def summary(self): return {"state": "RUNNING" if periodic else "COMPLETE", "requested": 1, "done": 1}
+                    def query(self, **kwargs): return []
+                cause = "GitHub background request was denied (HTTP 403; cause unknown); request_id=ABCD:1234 " + private["oauth_token"]
+                with tempfile.TemporaryDirectory() as directory, \
+                     patch.object(store, "restore_job", return_value=ProgressJob()), \
+                     patch.object(store, "checkpoint", side_effect=BackgroundError(cause)):
+                    done = run_job(store, manifest["job_id"], output_dir=directory,
+                                   client_factory=lambda *a: BatchClosingClient(expiries=self.expiries), checkpoint_seconds=0)
+                    text = (Path(directory)/"scan.log.txt").read_text()
+                    events = [json.loads(line) for line in text.splitlines()]
+                    final = next(row for row in events if row["stage"] == "CHECKPOINT FAILED")
+                    self.assertEqual(final["phase"], "final checkpoint publication")
+                    self.assertIn("request_id=ABCD:1234", final["reason"])
+                    if periodic:
+                        failed = next(row for row in events if row["stage"] == "FAILED")
+                        self.assertEqual(failed["phase"], "checkpoint publication")
+                        self.assertIn("cause unknown", failed["reason"])
+                    self.assertTrue(done["publication_failed"])
+                    self.assertEqual((done["status"], done["checkpoint"]), ("partial", saved))
+                    self.assertIn("HTTP 403; cause unknown", done["error"])
+                    self.assertIn("ABCD:1234", json.loads((Path(directory)/"summary.json").read_text())["error"])
+                    self.assertEqual(store.get_manifest(done["job_id"])["checkpoint"], saved)
+                    self.assertNotIn(private["oauth_token"], text + done["error"] + store.get_manifest(done["job_id"])["error"])
+
+    def test_main_enables_rate_wait_only_for_the_headless_worker_store(self):
+        from scripts.run_pop_lab_scan import main
+        store, _ = fixture()
+        with patch("scripts.run_pop_lab_scan.BackgroundConfig.from_runtime", return_value=store.config), \
+             patch("scripts.run_pop_lab_scan.BackgroundStore", return_value=store) as constructor, \
+             patch("scripts.run_pop_lab_scan.run_job", return_value={"status": "complete"}), \
+             patch("sys.argv", ["run_pop_lab_scan.py", "--job-id", "a"*32]):
+            self.assertEqual(main(), 0)
+        constructor.assert_called_once_with(store.config, rate_wait=True)
+        self.assertFalse(store.rate_wait)
+
     def test_market_wrapper_only_reads_and_paces_calls(self):
         class Raw:
             def get_quote(self, symbol):
@@ -288,6 +335,67 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(len(raw.calls), reads*2)
         self.assertEqual(first["raw_cache_count"], second["raw_cache_count"])
 
+
+
+class RecordedWorkerTests(unittest.TestCase):
+    def setUp(self):
+        environment=patch.dict("os.environ",{"GITHUB_RUN_ID":"local-test-worker"})
+        environment.start();self.addCleanup(environment.stop)
+
+    def test_recorded_comparison_has_zero_market_factory_or_recorder_calls_after_oauth_expiry(self):
+        from tests.test_pop_lab_background import RecordedComparisonTests
+        store,http,source,old_job=RecordedComparisonTests.source(["XSP","MISS"])
+        import hashlib,sqlite3
+        def logical_digest():
+            with sqlite3.connect(Path(old_job.path).resolve().as_uri()+"?mode=ro",uri=True) as connection:
+                return hashlib.sha256("\n".join(connection.iterdump()).encode()).hexdigest()
+        before=logical_digest()
+        created=store.submit_recorded(source,["XSP","MISS"],{**source["settings"],"min_pop":80,"min_rr":.2},"owner")
+        old_sources={path:dict(value) for path,value in http.files.items() if source["job_id"] in path}
+        with tempfile.TemporaryDirectory() as directory, \
+             patch("scripts.run_pop_lab_scan.RawMarketRecorder",side_effect=AssertionError("No source recorder")) as recorder, \
+             patch("src.pop_lab_background._now",return_value=datetime(2099,1,1,tzinfo=timezone.utc)), \
+             patch("scripts.run_pop_lab_scan._now",return_value=datetime(2099,1,1,tzinfo=timezone.utc)):
+            factory=unittest.mock.Mock(side_effect=AssertionError("No broker factory"))
+            result=run_job(store,created["job_id"],output_dir=directory,client_factory=factory)
+            factory.assert_not_called();recorder.assert_not_called()
+            self.assertEqual(result["status"],"complete")
+            self.assertEqual(result["raw_cache_count"],0)
+            self.assertTrue(result["summary"]["source_frozen"])
+            self.assertEqual(result["summary"]["recorded_coverage"]["requested_symbols"],2)
+            self.assertEqual(result["summary"]["recorded_coverage"]["missing_symbols"],1)
+            self.assertTrue(result["summary"]["recorded_coverage"]["partial"])
+            self.assertIn('"source_frozen": true',Path(directory,"scan.log.txt").read_text())
+        self.assertEqual(logical_digest(),before)
+        for path,value in old_sources.items():self.assertEqual(http.files[path],value)
+
+    def test_recorded_budget_pause_resume_uses_same_pin_and_never_network(self):
+        from tests.test_pop_lab_background import RecordedComparisonTests
+        store,_,source,_=RecordedComparisonTests.source()
+        created=store.submit_recorded(source,["XSP"],source["settings"],"owner")
+        factory=unittest.mock.Mock(side_effect=AssertionError("No broker factory"))
+        with tempfile.TemporaryDirectory() as directory,patch("scripts.run_pop_lab_scan.RawMarketRecorder",side_effect=AssertionError("No recorder")):
+            partial=run_job(store,created["job_id"],output_dir=directory,client_factory=factory,budget_seconds=0)
+            self.assertEqual(partial["status"],"partial")
+            with patch("src.pop_lab_background._now",return_value=datetime(2099,1,1,tzinfo=timezone.utc)):
+                resumed=store.resume(partial)
+            self.assertEqual(resumed["recorded_source"],created["recorded_source"])
+            result=run_job(store,resumed["job_id"],output_dir=directory,client_factory=factory)
+        self.assertEqual(result["status"],"complete")
+        self.assertTrue(result["summary"]["source_frozen"])
+        factory.assert_not_called()
+
+    def test_recorded_request_with_credential_or_unknown_kind_fails_before_factory(self):
+        from tests.test_pop_lab_background import RecordedComparisonTests
+        for changes in ({"credentials":{"oauth_token":"must-not-be-used"}},{"oauth_token":"must-not-be-used"},{"kind":"unexpected-kind"}):
+            store,_,source,_=RecordedComparisonTests.source()
+            created=store.submit_recorded(source,["XSP"],source["settings"],"owner")
+            path=store._job_path(created["job_id"],"request")
+            request=store.load_document(path);store.save_document(path,{**request,**changes})
+            factory=unittest.mock.Mock(side_effect=AssertionError("No broker"))
+            with tempfile.TemporaryDirectory() as directory,self.assertRaises(BackgroundError):
+                run_job(store,created["job_id"],output_dir=directory,client_factory=factory)
+            factory.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()

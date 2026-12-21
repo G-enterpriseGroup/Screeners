@@ -24,6 +24,18 @@ ET = ZoneInfo("America/New_York")
 INDEX_ROOTS = frozenset({"XSP", "SPX", "SPXW", "RUT", "RUTW", "XND", "NDX", "NDXP", "MRUT"})
 RELATED_ROOTS = {"SPX": {"SPX", "SPXW"}, "RUT": {"RUT", "RUTW"}, "NDX": {"NDX", "NDXP"}}
 CLOSING_STATUSES = frozenset({"CLOSING", "EH_CLOSED", "EH_BEFORE_OPEN"})
+_CLASS_SHARE_BROKER_SYMBOLS = {"BRK-B": "BRK.B", "BF-B": "BF.B"}
+_CLASS_SHARE_CANONICAL_SYMBOLS = {broker: symbol for symbol, broker in _CLASS_SHARE_BROKER_SYMBOLS.items()}
+
+
+def _canonical_underlying(symbol: Any) -> str:
+    value = str(symbol or "").strip().upper()
+    return _CLASS_SHARE_CANONICAL_SYMBOLS.get(value, value)
+
+
+def _broker_underlying(symbol: str) -> str:
+    value = _canonical_underlying(symbol)
+    return _CLASS_SHARE_BROKER_SYMBOLS.get(value, value)
 
 
 @dataclass(frozen=True)
@@ -221,6 +233,7 @@ def _now(value: datetime | None) -> datetime:
 def normalize_spot(payload: dict[str, Any], symbol: str, *, now: datetime | None = None,
                    allow_closing: bool = False) -> SpotQuote:
     now = _now(now)
+    symbol = _canonical_underlying(symbol)
     record = _record(payload)
     detail = record.get("All") or record.get("all") or {}
     product = record.get("Product") or record.get("product") or {}
@@ -235,6 +248,16 @@ def normalize_spot(payload: dict[str, Any], symbol: str, *, now: datetime | None
     timestamp = _epoch(record.get("dateTimeUTC"))
     status = str(record.get("quoteStatus") or "").upper() or None
     issues = []
+    returned_symbol = _canonical_underlying(product.get("symbol"))
+    if returned_symbol and returned_symbol != symbol:
+        issues.append("underlying symbol differs from request")
+    if symbol in _CLASS_SHARE_BROKER_SYMBOLS:
+        response = payload.get("QuoteResponse", payload)
+        records = _as_list(response.get("QuoteData")) if isinstance(response, dict) else []
+        if not returned_symbol or len(records) != 1:
+            issues.append("class-share underlying identity is missing or ambiguous")
+        if str(product.get("securityType") or "").upper() != "EQ":
+            issues.append("class-share underlying is not a verified equity")
     research_only = bool(allow_closing and status in CLOSING_STATUSES)
     quality_notes = [f"{status} underlying snapshot; not live"] if research_only else []
     if price is None or price <= 0:
@@ -263,6 +286,7 @@ def normalize_chain(payload: dict[str, Any], symbol: str, expiry: date, *, now: 
                     security_type: str | None = None, spot_time: datetime | None = None,
                     research_only: bool = False) -> ChainSnapshot:
     now = _now(now)
+    symbol = _canonical_underlying(symbol)
     response = payload.get("OptionChainResponse", payload)
     response = response if isinstance(response, dict) else {}
     chain_time = _epoch(response.get("timeStamp"))
@@ -424,8 +448,9 @@ def prepared_spot_is_current(spot: SpotQuote | None, symbol: str, now: datetime 
                              allow_closing: bool = False) -> bool:
     """Check an already validated, exact-symbol quote before avoiding a new read."""
     now = _now(now)
-    symbol = str(symbol or "").strip().upper()
+    symbol = _canonical_underlying(symbol)
     if (not isinstance(spot, SpotQuote) or spot.symbol != symbol or spot.issues or
+            symbol in _CLASS_SHARE_BROKER_SYMBOLS and spot.security_type != "EQ" or
             (_num(spot.price) or 0) <= 0 or spot.price_basis not in {"LAST", "BID/ASK MIDPOINT"} or
             not isinstance(spot.quote_time, datetime) or spot.quote_time.tzinfo is None or
             spot.quote_time.utcoffset() is None or spot.quote_time > now):
@@ -445,12 +470,13 @@ def fetch_spot_batch(client: Any, symbols: list[str], *, now: datetime | None = 
     now = _now(now) if now is not None else None
     if isinstance(symbols, (str, bytes)):
         raise ValueError("Quote batch requires a sequence of individual symbols")
-    requested = list(dict.fromkeys(str(symbol or "").strip().upper() for symbol in symbols))
+    requested = list(dict.fromkeys(_canonical_underlying(symbol) for symbol in symbols))
     if not 1 <= len(requested) <= 25 or any(not re.fullmatch(r"[A-Z0-9][A-Z0-9.-]*", symbol) for symbol in requested):
         raise ValueError("Quote batch requires 1 to 25 valid underlying symbols")
     if client is None or getattr(client, "is_offline", False):
         raise ValueError("Connect E*TRADE to read a quote batch")
-    payload = _market_read(client.get_quote, ",".join(requested), force_refresh=force_refresh)
+    payload = _market_read(client.get_quote, ",".join(_broker_underlying(symbol) for symbol in requested),
+                           force_refresh=force_refresh)
     if _cached_source_invalid(client):
         raise ValueError("INCOMPLETE SCAN: quote batch was a cached/offline fallback")
     now = _now(now)
@@ -461,7 +487,7 @@ def fetch_spot_batch(client: Any, symbols: list[str], *, now: datetime | None = 
         if not isinstance(record, dict):
             continue
         product = record.get("Product") or record.get("product") or {}
-        symbol = str(product.get("symbol") or "").strip().upper() if isinstance(product, dict) else ""
+        symbol = _canonical_underlying(product.get("symbol")) if isinstance(product, dict) else ""
         if symbol in matched:
             matched[symbol].append(record)
     if not any(matched.values()):
@@ -491,7 +517,7 @@ def verify_contract(client: Any, row: OptionQuote, *, now: datetime | None = Non
     timestamp before calculating risk or presenting a broker review.
     """
     now = _now(now)
-    query = (f"{row.symbol}:{row.expiration.year}:{row.expiration.month}:"
+    query = (f"{_broker_underlying(row.symbol)}:{row.expiration.year}:{row.expiration.month}:"
              f"{row.expiration.day}:{row.kind}:{row.strike:g}")
     payload = _market_read(client.get_quote, query, force_refresh=True)
     if _cached_source_invalid(client):
@@ -523,6 +549,11 @@ def verify_contract(client: Any, row: OptionQuote, *, now: datetime | None = Non
     timestamp = _epoch(record.get("dateTimeUTC"))
     status = str(record.get("quoteStatus") or "").upper()
     issues = list(row.issues)
+    if _canonical_underlying(row.symbol) in _CLASS_SHARE_BROKER_SYMBOLS:
+        response = payload.get("QuoteResponse", payload)
+        records = _as_list(response.get("QuoteData")) if isinstance(response, dict) else []
+        if len(records) != 1:
+            issues.append("class-share contract quote identity is ambiguous")
     if conflicts:
         issues.append("broker All/Option quote details conflict: " + ", ".join(conflicts))
     if not record:
@@ -530,7 +561,7 @@ def verify_contract(client: Any, row: OptionQuote, *, now: datetime | None = Non
     product = record.get("Product") or record.get("product") or {}
     product = product if isinstance(product, dict) else {}
     if (str(product.get("securityType") or "").upper() != "OPTN"
-            or str(product.get("symbol") or "").upper() != row.symbol
+            or _canonical_underlying(product.get("symbol")) != _canonical_underlying(row.symbol)
             or str(product.get("callPut") or "").upper() != row.kind
             or (_count(product.get("expiryYear")), _count(product.get("expiryMonth")),
                 _count(product.get("expiryDay"))) !=
@@ -579,7 +610,7 @@ def prepare_symbol(client: Any, symbol: str, min_dte: int, max_dte: int, *, now:
     """Read one underlying and its eligible expiry inventory, without chains."""
     requested_now = now
     now = _now(now)
-    symbol = str(symbol or "").strip().upper()
+    symbol = _canonical_underlying(symbol)
     if not symbol or client is None or getattr(client, "is_offline", False):
         return LoadedSymbol(symbol, None, (), (), ("Connect E*TRADE to scan options",), None, None, ())
     warnings: list[str] = []
@@ -588,21 +619,17 @@ def prepare_symbol(client: Any, symbol: str, min_dte: int, max_dte: int, *, now:
         if prepared_spot_is_current(prepared_spot, symbol, now, allow_closing):
             spot = prepared_spot
         else:
-            quote_payload = _market_read(client.get_quote, symbol, force_refresh=force_refresh)
+            quote_payload = _market_read(client.get_quote, _broker_underlying(symbol), force_refresh=force_refresh)
             if _cached_source_invalid(client):
                 return LoadedSymbol(symbol, None, (), (), ("INCOMPLETE SCAN: underlying quote was a cached/offline fallback",), None, None, ())
             now = _now(requested_now)
             spot = normalize_spot(quote_payload, symbol, now=now, allow_closing=allow_closing)
-            product = _record(quote_payload).get("Product") or _record(quote_payload).get("product") or {}
-            returned_symbol = str(product.get("symbol") or "").strip().upper() if isinstance(product, dict) else ""
-            if returned_symbol and returned_symbol != symbol:
-                spot = replace(spot, issues=(*spot.issues, "underlying symbol differs from request"))
         warnings.extend(f"underlying: {issue}" for issue in spot.issues)
         warnings.extend(f"underlying: {note}" for note in spot.quality_notes)
         if spot.issues:
             return LoadedSymbol(symbol, spot.price, (), (), tuple(warnings), spot.quote_time, spot, (),
                                 research_only=spot.research_only)
-        expirations = _market_read(client.get_option_expirations, symbol,
+        expirations = _market_read(client.get_option_expirations, _broker_underlying(symbol),
                                    force_refresh=force_refresh if refresh_expirations is None else refresh_expirations)
         if _cached_source_invalid(client):
             return LoadedSymbol(symbol, spot.price, (), (), ("INCOMPLETE SCAN: expirations were a cached/offline fallback",), spot.quote_time, spot, (),
@@ -648,7 +675,7 @@ def load_expiration(client: Any, prepared: LoadedSymbol, expiry: date, *, now: d
     if invalid_time or invalid_status:
         return replace(result, warnings=(*prepared.warnings, "Prepared underlying is stale or unverified; prepare the symbol again"))
     try:
-        payload = _market_read(client.get_option_chain, prepared.symbol, expiry.year, expiry.month, expiry.day,
+        payload = _market_read(client.get_option_chain, _broker_underlying(prepared.symbol), expiry.year, expiry.month, expiry.day,
                                no_of_strikes=None, chain_type="CALLPUT", force_refresh=force_refresh)
         fallback = _cached_source_invalid(client)
         now = _now(requested_now)
@@ -679,13 +706,13 @@ def load_symbol(client: Any, symbol: str, min_dte: int, max_dte: int, *, now: da
                 max_expirations: int | None = None, allow_closing: bool = False) -> LoadedSymbol:
     """Fetch one symbol via existing live/cached client; never place broker orders."""
     now = _now(now)
-    symbol = str(symbol or "").strip().upper()
+    symbol = _canonical_underlying(symbol)
     if not symbol or client is None or getattr(client, "is_offline", False):
         return LoadedSymbol(symbol, None, (), (), ("Connect E*TRADE to scan options",), None, None, ())
     warnings: list[str] = []
     spot = None
     try:
-        quote_payload = _market_read(client.get_quote, symbol, force_refresh=force_refresh)
+        quote_payload = _market_read(client.get_quote, _broker_underlying(symbol), force_refresh=force_refresh)
         if _cached_source_invalid(client):
             return LoadedSymbol(symbol, None, (), (), ("INCOMPLETE SCAN: underlying quote was a cached/offline fallback",), None, None, ())
         spot = normalize_spot(quote_payload, symbol, now=now, allow_closing=allow_closing)
@@ -694,7 +721,7 @@ def load_symbol(client: Any, symbol: str, min_dte: int, max_dte: int, *, now: da
         if spot.issues:
             return LoadedSymbol(symbol, spot.price, (), (), tuple(warnings), spot.quote_time, spot, (),
                                 research_only=spot.research_only)
-        expirations = _market_read(client.get_option_expirations, symbol, force_refresh=force_refresh)
+        expirations = _market_read(client.get_option_expirations, _broker_underlying(symbol), force_refresh=force_refresh)
         if _cached_source_invalid(client):
             return LoadedSymbol(symbol, spot.price, (), (), ("INCOMPLETE SCAN: expirations were a cached/offline fallback",), spot.quote_time, spot, (),
                                 research_only=spot.research_only)
@@ -721,7 +748,7 @@ def load_symbol(client: Any, symbol: str, min_dte: int, max_dte: int, *, now: da
     saw_fallback = False
     for index, expiry in enumerate(selected, 1):
         try:
-            payload = _market_read(client.get_option_chain, symbol, expiry.year, expiry.month, expiry.day,
+            payload = _market_read(client.get_option_chain, _broker_underlying(symbol), expiry.year, expiry.month, expiry.day,
                                    no_of_strikes=None, chain_type="CALLPUT", force_refresh=force_refresh)
             fallback = _cached_source_invalid(client)
             snapshot = normalize_chain(payload, symbol, expiry, now=now,

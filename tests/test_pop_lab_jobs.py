@@ -6,6 +6,7 @@ from collections import Counter
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 import math
+import hashlib
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -14,7 +15,7 @@ import unittest
 from unittest.mock import patch
 
 from src import pop_lab_jobs
-from src.pop_lab_jobs import ScanJob, job_signature, start_job
+from src.pop_lab_jobs import ScanJob, job_signature, replay_recorded_job, start_job
 from src.pop_lab_math import analyze
 from tests.test_pop_lab_data import broker_leg, chain, quote
 
@@ -130,6 +131,26 @@ class PopLabJobTests(unittest.TestCase):
             if status["state"].startswith(("COMPLETE", "QUICK COMPLETE")):
                 return status
         self.fail(f"job failed to complete: {job.summary()}")
+
+    def stable_database_bytes(self, job):
+        import gc
+        # A closed WAL connection may checkpoint during later cyclic collection.
+        # Flush those writes before measuring whether replay changed the source.
+        gc.collect()
+        connection = sqlite3.connect(job.path)
+        try:
+            self.assertEqual(connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0], 0)
+        finally:
+            connection.close()
+        return Path(job.path).read_bytes()
+
+    @staticmethod
+    def logical_database(job):
+        connection = sqlite3.connect(job.path)
+        try:
+            return tuple(connection.iterdump())
+        finally:
+            connection.close()
 
     def ranked_query_fixture(self):
         """Store real modeled contract variants to exercise SQL beyond one page."""
@@ -391,6 +412,215 @@ class PopLabJobTests(unittest.TestCase):
                 self.assertEqual(first_dense["status"], "LOADED")
                 break
         self.assertTrue(fair, job.audit())
+
+    def test_recorded_fork_preserves_original_database_and_fully_recalculates_exact_frozen_analysis(self):
+        old_settings={**SETTINGS,"strategy":"Bull call debit spread","min_rr":1000,"min_pop":1}
+        client=RecordedClosingClient(dense_symbol="XSP",expiries=EXPIRIES[:1])
+        original=start_job(["XSP"],old_settings)
+        self.complete(original,client,max_models=2000)
+        old_results,old_signature=original.query(),original.signature()
+        original_hash=hashlib.sha256(self.stable_database_bytes(original)).hexdigest()
+        old_logical=self.logical_database(original)
+        with original._connect() as connection:
+            old_sources=[tuple(row) for row in connection.execute("SELECT symbol,expiry,source,valuation FROM units ORDER BY symbol,expiry")]
+        settings={**old_settings,"mode":"High Probability Mode","relax_rr":True}
+        replay=replay_recorded_job(original,["XSP"],settings)
+        self.assertNotEqual(replay.path,original.path)
+        self.assertNotEqual(replay.generation,original.generation)
+        self.assertTrue(original.valid())
+        self.assertEqual(original.signature(),old_signature)
+        self.assertEqual(original.query(),old_results)
+        self.assertEqual(hashlib.sha256(Path(original.path).read_bytes()).hexdigest(),original_hash)
+        self.assertEqual(Path(replay.path).stat().st_mode & 0o777,0o600)
+        self.assertEqual(Path(replay.path).parent.stat().st_mode & 0o777,0o700)
+        with replay._connect() as connection:
+            self.assertEqual(old_sources,[tuple(row) for row in connection.execute("SELECT symbol,expiry,source,valuation FROM units ORDER BY symbol,expiry")])
+            self.assertTrue(all(row[0] is None and row[1]==row[2]==0 for row in connection.execute("SELECT cursor,attempted,evaluated FROM units")))
+            self.assertEqual(replay._meta(connection,"source_origin_signature"),old_signature)
+        self.assertEqual(replay.result_count(),0)
+        class NoMarket:
+            def __getattr__(self,name):
+                raise AssertionError("Frozen replay accessed market client: "+name)
+        summary=self.complete(replay,NoMarket(),max_models=2000)
+        self.assertTrue(summary["source_frozen"])
+        self.assertFalse(summary["recorded_coverage"]["partial"])
+        self.assertGreater(summary["evaluated"],0)
+        fresh=start_job(["XSP"],settings)
+        fresh_summary=self.complete(fresh,RecordedClosingClient(dense_symbol="XSP",expiries=EXPIRIES[:1]),max_models=2000)
+        self.assertEqual(summary["attempted"],fresh_summary["attempted"])
+        self.assertEqual(summary["evaluated"],fresh_summary["evaluated"])
+        def all_results(job):
+            return [candidate for offset in range(0,job.result_count(),100) for candidate in job.query(offset=offset)]
+        self.assertEqual(all_results(replay),all_results(fresh))
+        self.assertEqual(replay.query(qualified=False),fresh.query(qualified=False))
+        self.assertEqual(hashlib.sha256(Path(original.path).read_bytes()).hexdigest(),original_hash)
+        self.assertEqual(self.logical_database(original),old_logical)
+
+    def test_recorded_fork_freezes_pending_failed_and_missing_dates_with_explicit_coverage(self):
+        client=RecordedClosingClient()
+        original=start_job(["XSP","BAD","PENDING"],dict(SETTINGS))
+        for _ in range(8):
+            original.advance(client,max_reads=2,max_models=1,seconds=2,now=NOW)
+            with original._connect() as connection:
+                captured=connection.execute("SELECT COUNT(*) FROM units WHERE source IS NOT NULL").fetchone()[0]
+            if captured:
+                break
+        with original._connect() as connection:
+            good_header=pop_lab_jobs._unpack(connection.execute("SELECT header FROM symbols WHERE symbol='XSP'").fetchone()[0])
+            failed_live=replace(good_header,symbol="BAD",research_only=False,spot_quote=replace(
+                good_header.spot_quote,symbol="BAD",research_only=False,quote_status="REALTIME"))
+            connection.execute("UPDATE symbols SET status='FAILED',reason='original discovery outage',header=? WHERE symbol='BAD'",
+                               (pop_lab_jobs._pack(failed_live),))
+            connection.execute("UPDATE symbols SET status='PENDING',header=NULL WHERE symbol='PENDING'")
+            connection.execute("DELETE FROM units WHERE symbol IN ('BAD','PENDING')")
+            # Keep one genuine date and leave the other uncaptured.
+            connection.execute("UPDATE units SET source=NULL,status='PENDING',reason='original missing chain' WHERE symbol='XSP' AND expiry=?",(EXPIRIES[1].isoformat(),))
+        before=hashlib.sha256(self.stable_database_bytes(original)).hexdigest()
+        old_logical=self.logical_database(original)
+        replay=replay_recorded_job(original,["XSP","BAD","PENDING"],{**SETTINGS,"relax_rr":True})
+        class NoMarket:
+            def __getattr__(self,name):raise AssertionError("market read attempted")
+        done=self.complete(replay,NoMarket())
+        self.assertEqual(done["state"],"COMPLETE WITH DATA GAPS")
+        self.assertEqual(done["recorded_coverage"],dict(requested_symbols=3,captured_symbols=1,captured_dates=1,
+            missing_symbols=2,missing_dates=1,partial=True))
+        self.assertFalse(done["source_coverage_complete"])
+        self.assertTrue(any("original discovery outage" in row["reason"] for row in replay.audit() if row["symbol"]=="BAD"))
+        self.assertTrue(all("FROZEN SOURCE GAP" in row["reason"] for row in replay.audit() if row["status"]=="FAILED"))
+        self.assertEqual(hashlib.sha256(Path(original.path).read_bytes()).hexdigest(),before)
+        self.assertEqual(self.logical_database(original),old_logical)
+
+    def test_recorded_fork_refuses_source_scope_signature_and_version_changes(self):
+        source=start_job(["XSP","MRUT"],dict(SETTINGS))
+        self.complete(source,RecordedClosingClient())
+        for symbols,settings in ((["MRUT","XSP"],SETTINGS),(["XSP"],SETTINGS),
+                (["XSP","MRUT"],{**SETTINGS,"min_dte":2}),(["XSP","MRUT"],{**SETTINGS,"max_dte":45}),
+                (["XSP","MRUT"],{**SETTINGS,"allow_closing":False})):
+            with self.subTest(symbols=symbols,settings=settings),self.assertRaises(ValueError):
+                replay_recorded_job(source,symbols,settings)
+        with source._connect() as connection:
+            source._set(connection,"engine_schema",999)
+        with self.assertRaisesRegex(ValueError,"version"):
+            replay_recorded_job(source,["XSP","MRUT"],SETTINGS)
+        stale=ScanJob(source.path,"wrong-generation")
+        with self.assertRaisesRegex(ValueError,"replaced"):
+            replay_recorded_job(stale,["XSP","MRUT"],SETTINGS)
+
+    def test_recorded_fork_rejects_live_future_and_malformed_sources_without_relabeling(self):
+        mutations=("live","live-contract","future-valuation","future-contract","wrong-symbol","wrong-expiry","malformed-contract","malformed")
+        for mutation in mutations:
+            with self.subTest(mutation=mutation):
+                source=start_job(["XSP"],dict(SETTINGS))
+                self.complete(source,RecordedClosingClient(expiries=EXPIRIES[:1]))
+                with source._connect() as connection:
+                    record=connection.execute("SELECT * FROM units LIMIT 1").fetchone()
+                    loaded=pop_lab_jobs._unpack(record["source"])
+                    if mutation=="future-valuation":
+                        connection.execute("UPDATE units SET valuation=?",((datetime.now(timezone.utc)+timedelta(days=1)).isoformat(),))
+                    else:
+                        if mutation=="live":
+                            loaded=replace(loaded,research_only=False,spot_quote=replace(loaded.spot_quote,research_only=False,quote_status="REALTIME"))
+                        elif mutation=="malformed-contract":
+                            loaded=replace(loaded,quote_rows=(replace(loaded.quote_rows[0],bid=None),*loaded.quote_rows[1:]))
+                        elif mutation=="live-contract":
+                            loaded=replace(loaded,quote_rows=(replace(loaded.quote_rows[0],research_only=False),*loaded.quote_rows[1:]))
+                        elif mutation=="wrong-expiry":
+                            loaded=replace(loaded,quote_rows=(replace(loaded.quote_rows[0],expiration=EXPIRIES[1]),*loaded.quote_rows[1:]))
+                        elif mutation=="future-contract":
+                            loaded=replace(loaded,quote_rows=(replace(loaded.quote_rows[0],quote_time=NOW+timedelta(seconds=1)),*loaded.quote_rows[1:]))
+                        elif mutation=="wrong-symbol":
+                            loaded=replace(loaded,symbol="MRUT")
+                        else:
+                            loaded={"not":"typed recorded source"}
+                        connection.execute("UPDATE units SET source=?",(pop_lab_jobs._pack(loaded),))
+                before=self.stable_database_bytes(source)
+                old_logical=self.logical_database(source)
+                with self.assertRaises(ValueError):
+                    replay_recorded_job(source,["XSP"],SETTINGS)
+                self.assertEqual(Path(source.path).read_bytes(),before)
+                self.assertEqual(self.logical_database(source),old_logical)
+                self.assertTrue(source.valid())
+
+    def test_recorded_fork_retains_rejected_future_evidence_without_modeling_it(self):
+        source=start_job(["XSP"],dict(SETTINGS))
+        self.complete(source,RecordedClosingClient(expiries=EXPIRIES[:1]))
+        baseline=replay_recorded_job(source,["XSP"],SETTINGS)
+        self.complete(baseline,None)
+        expected=baseline.query()
+        with source._connect() as connection:
+            record=connection.execute("SELECT * FROM units LIMIT 1").fetchone()
+            loaded=pop_lab_jobs._unpack(record["source"])
+            rejected=replace(loaded.quote_rows[0],strike=999,quote_time=NOW+timedelta(days=1),
+                quote_type="UNKNOWN",research_only=False,issues=("quote timestamp is in the future","unverified quote status"))
+            snapshot=replace(loaded.snapshots[0],rejected=(*loaded.snapshots[0].rejected,rejected))
+            loaded=replace(loaded,quote_rows=(*loaded.quote_rows,rejected),snapshots=(snapshot,))
+            packed=pop_lab_jobs._pack(loaded)
+            connection.execute("UPDATE units SET source=?",(packed,))
+        replay=replay_recorded_job(source,["XSP"],SETTINGS)
+        done=self.complete(replay,None)
+        self.assertEqual(replay.query(),expected)
+        self.assertEqual(done["source_coverage"]["rejected_contracts"],1)
+        self.assertTrue(any("quote timestamp is in the future" in reason for reason in done["rejections"]))
+        with replay._connect() as connection:
+            body=connection.execute("SELECT source FROM units LIMIT 1").fetchone()[0]
+        self.assertEqual(body,packed)
+        self.assertEqual(pop_lab_jobs._unpack(body).quote_rows[-1],rejected)
+
+    def test_recorded_fork_keeps_missing_contract_times_unknown_and_read_guard_is_enforced(self):
+        class MissingTimes(RecordedClosingClient):
+            def get_option_chain(self,*args,**kwargs):
+                payload=super().get_option_chain(*args,**kwargs)
+                for pair in payload["OptionChainResponse"]["OptionPair"]:
+                    for row in pair.values():row.pop("timeStamp",None)
+                return payload
+        source=start_job(["XSP"],SETTINGS)
+        self.complete(source,MissingTimes(expiries=EXPIRIES[:1]))
+        replay=replay_recorded_job(source,["XSP"],SETTINGS)
+        with replay._connect() as connection:
+            loaded=pop_lab_jobs._unpack(connection.execute("SELECT source FROM units LIMIT 1").fetchone()[0])
+        self.assertTrue(all(row.quote_time is None and row.research_only for row in loaded.quote_rows))
+        class NoMarket:
+            def __getattr__(self,name):raise AssertionError("Frozen read path reached "+name)
+        done=self.complete(replay,NoMarket(),max_reads=8)
+        self.assertEqual(done["state"],"COMPLETE")
+        self.assertTrue(all(row.research_only for candidate in replay.query() for row in candidate.quotes))
+
+    def test_recorded_fork_synthetic_503_coverage_is_complete_only_for_captured_sources(self):
+        """Synthetic source replication checks counters, never500real-market claims."""
+        template=start_job(["XSP"],SETTINGS)
+        self.complete(template,RecordedClosingClient(expiries=EXPIRIES[:1]))
+        with template._connect() as connection:
+            header=pop_lab_jobs._unpack(connection.execute("SELECT header FROM symbols").fetchone()[0])
+            unit=connection.execute("SELECT * FROM units").fetchone()
+            loaded=pop_lab_jobs._unpack(unit["source"])
+            valuation=unit["valuation"]
+        symbols=[f"STK{i:03d}" for i in range(503)]
+        source=start_job(symbols,SETTINGS)
+        with source._connect() as connection:
+            for symbol in symbols:
+                spot=replace(header.spot_quote,symbol=symbol,security_type="EQ")
+                row_header=replace(header,symbol=symbol,spot_quote=spot)
+                rows=tuple(replace(q,symbol=symbol,root_symbol=symbol,exercise_style="AMERICAN",settlement="PHYSICAL",
+                                   osi_key=symbol+q.osi_key) for q in loaded.quote_rows)
+                snapshots=tuple(replace(snapshot,symbol=symbol,options=rows,rejected=()) for snapshot in loaded.snapshots)
+                body=replace(loaded,symbol=symbol,spot_quote=spot,quote_rows=rows,snapshots=snapshots)
+                connection.execute("UPDATE symbols SET status='COMPLETE',header=? WHERE symbol=?",(pop_lab_jobs._pack(row_header),symbol))
+                connection.execute("INSERT INTO units(symbol,expiry,status,source,valuation,contracts) VALUES (?,?,'COMPLETE',?,?,?)",
+                    (symbol,EXPIRIES[0].isoformat(),pop_lab_jobs._pack(body),valuation,len(rows)))
+            source._set(connection,"source_research",True)
+            source._set(connection,"last_data",CLOSED)
+        replay=replay_recorded_job(source,symbols,{**SETTINGS,"mode":"High Probability Mode","relax_rr":True})
+        coverage=replay.summary()["recorded_coverage"]
+        self.assertEqual(coverage,dict(requested_symbols=503,captured_symbols=503,captured_dates=503,
+                                    missing_symbols=0,missing_dates=0,partial=False))
+        self.assertTrue(replay.summary()["source_coverage_complete"])
+        with replay._connect() as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM units WHERE status='LOADED'").fetchone()[0],503)
+        class NoMarket:
+            def __getattr__(self,name):raise AssertionError("market read attempted")
+        completed=self.complete(replay,NoMarket(),max_models=2000)
+        self.assertEqual((completed["tickers_done"],completed["done"]),(503,503))
+        self.assertFalse(completed["recorded_coverage"]["partial"])
 
     def test_changed_criteria_reuses_recorded_sources_without_extra_broker_reads(self):
         client = RecordedClosingClient()

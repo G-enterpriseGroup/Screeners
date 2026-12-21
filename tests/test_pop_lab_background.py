@@ -153,13 +153,145 @@ class BackgroundTests(unittest.TestCase):
                 self.assertNotIn("credential-like-text", str(error.exception))
 
     def test_rate_limits_and_authorization_failures_are_not_retried_or_misclassified(self):
-        for status, headers, expected in ((401, {}, "authorization"), (403, {}, "authorization"),
+        for status, headers, expected in ((401, {}, "authorization"), (403, {}, "cause unknown"),
                 (429, {"Retry-After": "120"}, "rate limit"), (403, {"X-RateLimit-Remaining": "0"}, "rate limit")):
             with self.subTest(status=status, headers=headers):
                 store, http = fixture(); response = Response(status); response.headers = headers
                 with patch.object(http, "request", return_value=response) as request, patch("src.pop_lab_background.time.sleep") as sleep:
                     with self.assertRaisesRegex(BackgroundError, expected): store._api("GET", "/contents/pop-lab/v1/check.enc")
                 request.assert_called_once(); sleep.assert_not_called()
+
+    def test_secondary_rate_body_without_headers_waits_only_in_worker(self):
+        response = Response(403, {"message": "You have exceeded a secondary rate limit."})
+        for worker, expected_calls, expected_waits in ((False, 1, []), (True, 2, [60])):
+            with self.subTest(worker=worker):
+                store, http = fixture(); store.rate_wait = worker
+                with patch.object(http, "request", side_effect=[response, Response(200)]) as request, \
+                     patch("src.pop_lab_background.time.sleep") as sleep:
+                    if worker:
+                        self.assertEqual(store._api("GET", "/contents/pop-lab/v1/check.enc").status_code, 200)
+                    else:
+                        with self.assertRaises(BackgroundError) as error:
+                            store._api("GET", "/contents/pop-lab/v1/check.enc")
+                        self.assertEqual(error.exception.diagnostic["category"], "secondary_rate")
+                self.assertEqual(request.call_count, expected_calls)
+                self.assertEqual([call.args[0] for call in sleep.call_args_list], expected_waits)
+
+    def test_worker_rate_recovery_has_three_attempt_bound_and_identical_put(self):
+        store, http = fixture(); store.rate_wait = True
+        response = Response(403, {"message": "You have exceeded a secondary rate limit."})
+        response.headers = {"Retry-After": "1"}
+        body = {"content": "unchanged-encrypted-document", "sha": "old-sha"}
+        with patch.object(http, "request", return_value=response) as request, \
+             patch("src.pop_lab_background.time.sleep") as sleep:
+            with self.assertRaisesRegex(BackgroundError, "secondary rate limit"):
+                store._api("PUT", "/contents/pop-lab/v1/manifest.enc", json=body)
+        self.assertEqual(request.call_count, 3)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2])
+        self.assertTrue(all(call.kwargs["json"] == body for call in request.call_args_list))
+        self.assertTrue(all(call.kwargs["allow_redirects"] is False for call in request.call_args_list))
+
+    def test_repeated_secondary_default_does_not_retry_before_required_increase(self):
+        store, http = fixture(); store.rate_wait = True
+        response = Response(403, {"message": "You have exceeded a secondary rate limit."})
+        with patch.object(http, "request", return_value=response) as request, \
+             patch("src.pop_lab_background.time.sleep") as sleep:
+            with self.assertRaisesRegex(BackgroundError, "Wait before resuming"):
+                store._api("GET", "/contents/pop-lab/v1/check.enc")
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [60])
+
+    def test_primary_reset_controls_wait_even_with_short_retry_after(self):
+        instant = datetime(2026, 12, 21, 7, tzinfo=timezone.utc)
+        for reset_seconds, expected_calls, waits in ((120, 1, []), (10, 2, [11])):
+            store, http = fixture(); store.rate_wait = True
+            response = Response(403, {"message": "API rate limit exceeded"})
+            response.headers = {"x-ratelimit-remaining": "0", "x-ratelimit-reset": str(int(instant.timestamp())+reset_seconds),
+                                "retry-after": "1"}
+            with patch.object(http, "request", side_effect=[response, Response(200)]) as request, \
+                 patch("src.pop_lab_background._now", return_value=instant), \
+                 patch("src.pop_lab_background.time.sleep") as sleep:
+                if reset_seconds > 60:
+                    with self.assertRaisesRegex(BackgroundError, "primary rate limit.*Wait before resuming"):
+                        store._api("GET", "/contents/pop-lab/v1/check.enc")
+                else:
+                    self.assertEqual(store._api("GET", "/contents/pop-lab/v1/check.enc").status_code, 200)
+            self.assertEqual(request.call_count, expected_calls)
+            self.assertEqual([call.args[0] for call in sleep.call_args_list], waits)
+
+    def test_permission_payload_and_unknown_denied_never_retry_in_worker(self):
+        for message, category, description in (
+                ("Resource not accessible by integration", "permission", "authorization"),
+                ("Request entity too large", "payload_policy", "payload policy"),
+                ("Request rejected by upstream policy", "unknown_denied", "cause unknown")):
+            store, http = fixture(); store.rate_wait = True
+            response = Response(403, {"message": message})
+            with patch.object(http, "request", return_value=response) as request, \
+                 patch("src.pop_lab_background.time.sleep") as sleep:
+                with self.assertRaisesRegex(BackgroundError, description) as error:
+                    store._api("PUT", "/contents/pop-lab/v1/checkpoint-opaque.enc", json={"content": "ciphertext"})
+            request.assert_called_once(); sleep.assert_not_called()
+            self.assertEqual(error.exception.diagnostic["category"], category)
+            self.assertEqual(error.exception.diagnostic["provider_message"], message)
+            if category != "permission": self.assertNotIn("permissions", str(error.exception))
+
+    def test_exhausted_primary_reset_fences_explicit_secondary_with_short_retry(self):
+        instant = datetime(2026, 12, 21, 7, tzinfo=timezone.utc)
+        store, http = fixture(); store.rate_wait = True
+        response = Response(403, {"message": "You have exceeded a secondary rate limit."})
+        response.headers = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(int(instant.timestamp())+120), "Retry-After": "1"}
+        with patch.object(http, "request", return_value=response) as request, \
+             patch("src.pop_lab_background._now", return_value=instant), \
+             patch("src.pop_lab_background.time.sleep") as sleep:
+            with self.assertRaisesRegex(BackgroundError, "Wait before resuming"):
+                store._api("GET", "/contents/pop-lab/v1/check.enc")
+        request.assert_called_once(); sleep.assert_not_called()
+
+    def test_unknown_denied_retains_only_bounded_redacted_message_and_safe_metadata(self):
+        store, http = fixture(); store.rate_wait = True
+        pat, bearer, query = "github_pat_fakePATsecret123", "sensitive-bearer-value", "private-query-value"
+        message = "Policy: " + store.config.github_token + " " + store.config.runner_key + " " + pat + " Bearer " + bearer + " https://example.test/?secret=" + query + "\x1b\n" + "x"*500
+        response = Response(403, {"message": message, "private_body": "do-not-copy-body"})
+        response.headers = {"X-GitHub-Request-Id": "A12B:3456:7890", "X-RateLimit-Remaining": "123",
+                            "Authorization": "private-header", "X-RateLimit-Limit": "1000", "Retry-After": "malformed-secret"}
+        body = {"content": "private-encrypted-request-content"}
+        with patch.object(http, "request", return_value=response), patch("src.pop_lab_background.time.sleep") as sleep:
+            with self.assertRaises(BackgroundError) as error:
+                store._api("PUT", "/contents/pop-lab/v1/jobs/opaque/checkpoint-opaque.enc", json=body)
+        diagnostic, text = error.exception.diagnostic, str(error.exception)
+        self.assertEqual((diagnostic["category"], diagnostic["method"], diagnostic["operation"]),
+                         ("unknown_denied", "PUT", "contents/checkpoint"))
+        self.assertEqual((diagnostic["request_id"], diagnostic["rate_remaining"], diagnostic["rate_limit"]),
+                         ("A12B:3456:7890", 123, 1000))
+        self.assertEqual(diagnostic["request_bytes"], len(json.dumps(body).encode()))
+        self.assertLessEqual(len(diagnostic["provider_message"]), 200)
+        self.assertTrue(diagnostic["provider_message"].isprintable())
+        for secret in (store.config.github_token, store.config.runner_key, pat, bearer, query, "private-header", "do-not-copy-body", body["content"], "malformed-secret"):
+            self.assertNotIn(secret, text)
+        self.assertNotIn("permissions", text); sleep.assert_not_called()
+
+    def test_malformed_request_id_is_not_logged_and_missing_message_is_explicit(self):
+        store, http = fixture()
+        response = Response(403)
+        response.headers = {"X-GitHub-Request-Id": "unsafe\nheader value", "X-RateLimit-Remaining": "not-a-number"}
+        with patch.object(http, "request", return_value=response):
+            with self.assertRaises(BackgroundError) as error: store._api("GET", "/contents/pop-lab/v1/check.enc")
+        self.assertNotIn("request_id", error.exception.diagnostic)
+        self.assertNotIn("rate_remaining", error.exception.diagnostic)
+        self.assertEqual(error.exception.diagnostic["provider_message"], "unavailable")
+
+    def test_dispatch_and_long_or_invalid_rate_delays_are_not_retried(self):
+        cases = (("POST", "/actions/workflows/pop-lab-scan.yml/dispatches", "1"),
+                 ("GET", "/contents/pop-lab/v1/check.enc", "61"),
+                 ("GET", "/contents/pop-lab/v1/check.enc", "invalid"))
+        for method, suffix, retry_after in cases:
+            store, http = fixture(); store.rate_wait = True
+            response = Response(403, {"message": "You have exceeded a secondary rate limit."})
+            response.headers = {"Retry-After": retry_after}
+            with patch.object(http, "request", return_value=response) as request, \
+                 patch("src.pop_lab_background.time.sleep") as sleep:
+                with self.assertRaises(BackgroundError): store._api(method, suffix)
+            request.assert_called_once(); sleep.assert_not_called()
 
     def test_safe_connection_failure_recovers_but_certificate_validation_is_not_retried(self):
         store, http = fixture()
@@ -512,6 +644,374 @@ class BackgroundTests(unittest.TestCase):
         self.assertGreater(len({p["path"] for p in descriptor["chunks"]}), 1)
         self.assertEqual(list(store.source_backlog(saved))[0]["response"], source)
         self.assertEqual(saved["raw_cache_gaps"], 0)
+
+
+class RecordedComparisonTests(unittest.TestCase):
+    @staticmethod
+    def source(symbols=None):
+        from src.pop_lab_jobs import start_job
+        from tests.test_pop_lab_jobs import RecordedClosingClient
+        store, http = fixture()
+        symbols = symbols or ["XSP"]
+        settings = {**SETTINGS, "scan_depth": "Deep"}
+        manifest = store.submit(symbols, settings, credentials(), "owner")
+        job = start_job(symbols, settings)
+        client = RecordedClosingClient(fail_symbols=("MISS",))
+        for _ in range(12):
+            summary = job.advance(client, max_reads=4, max_models=500, seconds=1., now=NOW)
+            if summary["state"] not in {"RUNNING", "PAUSED"}: break
+        manifest = store.checkpoint(manifest, job, "original source log", status="complete")
+        return store,http,manifest,job
+
+    def test_new_request_has_bound_origin_and_no_credentials_or_raw_pointer_copy(self):
+        from src.pop_lab_background import comparison_signature
+        store,http,source,original = self.source()
+        originals={path:deepcopy(value) for path,value in http.files.items() if source["job_id"] in path}
+        settings={**source["settings"],"min_pop":80,"min_rr":.2}
+        created=store.submit_recorded(source,["XSP"],settings,"owner")
+        request=store.load_document(store._job_path(created["job_id"],"request"))
+        self.assertEqual(created["kind"],"recorded_comparison")
+        self.assertNotEqual(created["job_id"],source["job_id"])
+        self.assertNotEqual(created["signature"],source["signature"])
+        self.assertEqual(created["signature"],comparison_signature(request["recorded_source"],["XSP"],settings))
+        for key in ("credentials","environment","expires_at"):
+            self.assertNotIn(key,request)
+        self.assertEqual(created["raw_cache"],[])
+        self.assertEqual(created["raw_cache_count"],0)
+        self.assertEqual(request["recorded_source"]["checkpoint"],source["checkpoint"])
+        for path,value in originals.items():self.assertEqual(http.files[path],value)
+        self.assertTrue(Path(original.path).is_file())
+        with self.assertRaises(BackgroundError):store.submit_recorded(source,["XSP"],settings,"owner")
+
+    def test_owner_active_stale_order_scope_and_version_rejections(self):
+        store,_,source,_=self.source(["XSP","MISS"])
+        for snapshot,symbols,settings,owner in (
+            (source,["XSP","MISS"],source["settings"],"someone-else"),
+            ({**source,"checkpoint":"checkpoint-"+"a"*32},["XSP","MISS"],source["settings"],"owner"),
+            (source,["MISS","XSP"],source["settings"],"owner"),
+            (source,["XSP","MISS"],{**source["settings"],"max_dte":90},"owner"),
+            (source,["XSP","MISS"],{**source["settings"],"allow_closing":False},"owner")):
+            with self.subTest(owner=owner,symbols=symbols),self.assertRaises(BackgroundError):
+                store.submit_recorded(snapshot,symbols,settings,owner)
+        running=store._mutate_manifest(source["job_id"],lambda m:{**m,"status":"running"})
+        with self.assertRaises(BackgroundError):store.submit_recorded(running,["XSP","MISS"],source["settings"],"owner")
+        source=store._mutate_manifest(source["job_id"],lambda m:{**m,"status":"complete","engine_schema":999})
+        with self.assertRaises(BackgroundError):store.submit_recorded(source,["XSP","MISS"],source["settings"],"owner")
+
+    def test_same_comparison_reservation_blocks_interleaved_pre_manifest_submit(self):
+        store,http,source,_=self.source()
+        original=store.save_document; checked=[False]
+        def interleave(path,data):
+            if data.get("kind") == "recorded_comparison" and path.endswith("/request.enc") and not checked[0]:
+                checked[0]=True
+                with self.assertRaisesRegex(BackgroundError,"matching recorded comparison"):
+                    store.submit_recorded(source,["XSP"],source["settings"],"owner")
+            return original(path,data)
+        with patch.object(store,"save_document",side_effect=interleave):
+            created=store.submit_recorded(source,["XSP"],source["settings"],"owner")
+        self.assertTrue(checked[0])
+        self.assertEqual(len([p for p in http.files if p.endswith("/request.enc")]),2)
+        self.assertEqual(created["status"],"queued")
+
+    def test_incompatible_quick_mode_is_safe_error_before_new_dispatch(self):
+        store,http,source,_=self.source()
+        before=len([call for call in http.calls if call[0]=="POST"])
+        with self.assertRaises(BackgroundError):
+            store.submit_recorded(source,["XSP"],{**source["settings"],"scan_depth":"Quick"},"owner")
+        self.assertEqual(len([call for call in http.calls if call[0]=="POST"]),before)
+
+    def test_class_alias_raw_filter_preserves_original_wire_arguments_and_digest(self):
+        for canonical,wire in (("BRK-B","BRK.B"),("BF-B","BF.B")):
+            store,_=fixture()
+            manifest=store.submit([canonical],SETTINGS,credentials(),"owner")
+            manifest=store._mutate_manifest(manifest["job_id"],lambda m:{**m,"status":"running","lease":"worker"})
+            recorder=RawMarketRecorder(store,manifest);self.addCleanup(recorder.close)
+            arguments={"args":["/v1/market/quote/"+wire,{"detailFlag":"ALL"}],"kwargs":{}}
+            response={"observed_wire_symbol":wire,"last":100.}
+            recorder.record("quote",arguments,response,NOW.isoformat())
+            saved=recorder.flush(manifest)
+            records=list(store.source_backlog(saved,canonical))
+            self.assertEqual(len(records),1)
+            self.assertEqual(records[0]["arguments"],arguments)
+            self.assertEqual(records[0]["response"],response)
+            self.assertEqual(records[0]["response_sha256"],hashlib.sha256(_canonical(response)).hexdigest())
+            # Legacy metadata can omit receipt symbols; hash and wire bytes stay authoritative.
+            pointer=dict(saved["raw_cache"][0]);document=store.load_document(pointer["path"])
+            for receipt in document["receipts"]:receipt.pop("symbols",None)
+            pointer["sha256"]=hashlib.sha256(_canonical(document)).hexdigest()
+            pointer["path"]=store._job_path(saved["job_id"],"raw-"+str(pointer["generation"])+"-"+pointer["sha256"])
+            pointer["symbols"]=[wire]
+            store.save_document(pointer["path"],document)
+            saved=store._mutate_manifest(saved["job_id"],lambda m:{**m,"raw_cache":[pointer]})
+            self.assertEqual(list(store.source_backlog(saved,canonical))[0]["arguments"],arguments)
+            self.assertEqual(list(store.source_backlog(saved,canonical.replace("-",""))),[])
+            self.assertEqual(list(store.source_backlog(saved,canonical[:-1]+"A")),[])
+
+    def test_app_validation_cleans_only_its_new_private_copies(self):
+        import tempfile
+        store,_,source,original=self.source()
+        made=[];create=tempfile.mkdtemp
+        def capture(*args,**kwargs):
+            value=create(*args,**kwargs)
+            if kwargs.get("prefix") in {"pop-recorded-source-","raj-pop-recorded-"}:made.append(Path(value))
+            return value
+        with patch("src.pop_lab_background.tempfile.mkdtemp",side_effect=capture):
+            store.submit_recorded(source,["XSP"],source["settings"],"owner")
+        self.assertEqual(len(made),2)
+        self.assertTrue(all(not folder.exists() for folder in made))
+        self.assertTrue(Path(original.path).is_file())
+
+    def test_pin_stays_immutable_after_source_continues_and_comparison_resumes_without_oauth(self):
+        store,_,source,job=self.source()
+        created=store.submit_recorded(source,["XSP"],source["settings"],"owner")
+        pin=created["recorded_source"]
+        store.checkpoint(source,job,"source continued",status="partial")
+        old=store.restore_recorded_source(pin,source["scope"])
+        self.assertEqual(old.signature(),job.signature())
+        paused=store._mutate_manifest(created["job_id"],lambda m:{**m,"status":"partial"})
+        with patch("src.pop_lab_background._now",return_value=datetime(2099,1,1,tzinfo=timezone.utc)):
+            resumed=store.resume(paused)
+        self.assertEqual(resumed["generation"],2)
+        self.assertEqual(resumed["recorded_source"],pin)
+        request=store.load_document(store._job_path(resumed["job_id"],"request"))
+        self.assertNotIn("credentials",request)
+
+
+class CheckpointStorageTests(unittest.TestCase):
+    """Chunk storage tests use real SQLite and an in-memory Contents API only."""
+
+    class GitHub(MemoryGitHub):
+        def __init__(self):
+            super().__init__()
+            self.put_sizes, self.put_paths, self.get_paths = [], [], []
+
+        def request(self, method, url, **kwargs):
+            suffix = url.split("/Screeners", 1)[1]
+            if not suffix.startswith("/contents/"):
+                return super().request(method, url, **kwargs)
+            path = suffix[len("/contents/"):]
+            self.calls.append((method, suffix, {}))
+            if method == "GET":
+                self.get_paths.append(path)
+                files = self.commits.get(kwargs.get("params", {}).get("ref"), self.files)
+                return Response(200, files[path]) if path in files else Response(404)
+            data = kwargs["json"]
+            old = self.files.get(path)
+            if data.get("sha") != (old or {}).get("sha"):
+                return Response(409)
+            self.put_paths.append(path)
+            self.put_sizes.append(len(_canonical(data)))
+            sha = hashlib.sha1(data["content"].encode()).hexdigest()
+            record = {"encoding": "base64", "content": data["content"], "sha": sha}
+            self.files[path] = record
+            commit = hashlib.sha1((sha+str(len(self.calls))).encode()).hexdigest()
+            # Read-back verification asks for the single file written by this commit.
+            self.commits[commit] = {path: record}
+            return Response(201, {"commit": {"sha": commit}})
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory(prefix="pop-checkpoint-test-")
+        self.addCleanup(self.directory.cleanup)
+        self.http = self.GitHub()
+        self.store = BackgroundStore(BackgroundConfig("synthetic-token", Fernet.generate_key().decode()), self.http)
+
+    def track(self, job):
+        import shutil
+        self.addCleanup(lambda: shutil.rmtree(Path(job.path).parent, ignore_errors=True))
+        return job
+
+    def job(self, blocks=0, closing=False):
+        job = self.track(start_job(["XSP"], {**SETTINGS, "scan_depth": "Deep"}))
+        if closing:
+            for _ in range(12):
+                if job.advance(RecordedClosingClient(), max_reads=4, now=NOW)["state"] == "COMPLETE":
+                    break
+        if blocks:
+            with job._connect() as connection:
+                connection.execute("CREATE TABLE synthetic_checkpoint_noise(id INTEGER PRIMARY KEY, payload BLOB)")
+                for number in range(blocks):
+                    connection.execute("INSERT INTO synthetic_checkpoint_noise VALUES (?,?)", (number+1, os.urandom(1024*1024)))
+        return job
+
+    def saved(self, blocks=0, closing=False):
+        job = self.job(blocks, closing)
+        manifest = self.store.submit(["XSP"], {**SETTINGS, "scan_depth": "Deep"}, credentials(), "owner")
+        saved = self.store.checkpoint(manifest, job, "original log", status="partial")
+        return saved, job
+
+    @staticmethod
+    def digest(path):
+        with Path(path).open("rb") as source:
+            return hashlib.file_digest(source, "sha256").hexdigest()
+
+    def test_large_real_sqlite_has_bounded_puts_exact_roundtrip_and_incremental_tail(self):
+        saved, job = self.saved(blocks=37)
+        parent = self.store.load_document(self.store._job_path(saved["job_id"], saved["checkpoint"]))
+        descriptor = parent["sqlite"]
+        self.assertGreater(descriptor["bytes"], 36_000_000)
+        self.assertEqual(descriptor["format"], "pop-lab-sqlite-chunks-v1")
+        self.assertGreater(len(descriptor["chunks"]), 35)
+        self.assertLess(max(self.http.put_sizes), 3_000_000)
+        restored = self.track(self.store.restore_job(saved))
+        self.assertEqual(self.digest(restored.path), descriptor["sha256"])
+        with job._connect() as before, restored._connect() as after:
+            self.assertEqual(list(before.execute("SELECT id,payload FROM synthetic_checkpoint_noise")),
+                             list(after.execute("SELECT id,payload FROM synthetic_checkpoint_noise")))
+        chunk_prefix = "pop-lab/v1/checkpoints/chunks/"
+        puts = sum(path.startswith(chunk_prefix) for path in self.http.put_paths)
+        reads = sum(path.startswith(chunk_prefix) for path in self.http.get_paths)
+        saved = self.store.checkpoint(saved, job, "unchanged")
+        self.assertEqual(sum(path.startswith(chunk_prefix) for path in self.http.put_paths), puts)
+        self.assertEqual(sum(path.startswith(chunk_prefix) for path in self.http.get_paths), reads)
+        with job._connect() as connection:
+            with connection.blobopen("synthetic_checkpoint_noise", "payload", 37) as blob:
+                blob.seek(1024*1024-4096)
+                blob.write(os.urandom(4096))
+        saved = self.store.checkpoint(saved, job, "tail changed")
+        changed = sum(path.startswith(chunk_prefix) for path in self.http.put_paths)-puts
+        self.assertGreater(changed, 0)
+        self.assertLessEqual(changed, 4)
+        changed_parent = self.store.load_document(self.store._job_path(saved["job_id"], saved["checkpoint"]))
+        self.assertEqual(self.digest(self.track(self.store.restore_job(saved)).path), changed_parent["sqlite"]["sha256"])
+        self.assertLess(max(self.http.put_sizes), 3_000_000)
+
+    def test_direct_chunk_roundtrip_is_exact_and_fresh_store_verifies_existing_objects(self):
+        import base64
+        import zlib
+        path = Path(self.directory.name)/"source.sqlite"
+        path.write_bytes(os.urandom(2*1024*1024+731))
+        descriptor = self.store._publish_sqlite_checkpoint(path)
+        # Content addresses bind raw bytes, independent of valid zlib encodings.
+        pointer = descriptor["chunks"][0]
+        data = self.store.load_document(pointer["path"])
+        raw = base64.b64decode(data["content"])
+        data["content"] = base64.b64encode(zlib.compress(zlib.decompress(raw), 1)).decode()
+        self.store.save_document(pointer["path"], data)
+        other = BackgroundStore(self.store.config, self.http)
+        puts = len(self.http.put_paths)
+        self.assertEqual(other._publish_sqlite_checkpoint(path), descriptor)
+        self.assertEqual(len(self.http.put_paths), puts)
+        restored = Path(self.directory.name)/"restored.sqlite"
+        other._restore_sqlite_checkpoint(descriptor, restored)
+        self.assertEqual(self.digest(restored), self.digest(path))
+        self.assertEqual(restored.stat().st_mode & 0o777, 0o600)
+        resumed = BackgroundStore(self.store.config, self.http)
+        resumed._restore_sqlite_checkpoint(descriptor, restored)
+        reads, puts = len(self.http.get_paths), len(self.http.put_paths)
+        self.assertEqual(resumed._publish_sqlite_checkpoint(restored), descriptor)
+        self.assertEqual(len(self.http.get_paths), reads)
+        self.assertEqual(len(self.http.put_paths), puts)
+
+    def test_legacy_base64_zlib_restores_normal_and_recorded_paths(self):
+        import base64
+        import zlib
+        saved, job = self.saved(closing=True)
+        parent_path = self.store._job_path(saved["job_id"], saved["checkpoint"])
+        parent = self.store.load_document(parent_path)
+        snapshot = self.track(self.store.restore_job(saved))
+        parent["sqlite"] = base64.b64encode(zlib.compress(Path(snapshot.path).read_bytes(), 6)).decode()
+        self.store.save_document(parent_path, parent)
+        for restored in (self.track(self.store.restore_job(saved)),
+                         self.track(self.store.restore_recorded_source(saved, saved["scope"]))):
+            self.assertEqual(restored.query(), job.query())
+            self.assertEqual(restored.signature(), job.signature())
+        descriptor = self.store._publish_sqlite_checkpoint(Path(snapshot.path))
+        parent["sqlite"] = descriptor
+        self.store.save_document(parent_path, parent)
+        self.assertEqual(self.track(self.store.restore_recorded_source(saved, saved["scope"])).query(), job.query())
+
+    def test_descriptor_order_path_size_hash_and_truncation_are_rejected(self):
+        saved, _ = self.saved(blocks=3)
+        parent_path = self.store._job_path(saved["job_id"], saved["checkpoint"])
+        original = self.store.load_document(parent_path)
+        def wrong_path(value): value["chunks"][0]["path"] = "pop-lab/v1/checkpoints/chunks/"+"0"*64+".enc"
+        def short_middle(value): value["chunks"][0]["bytes"] -= 1
+        changes = [lambda d: d["chunks"].reverse(), lambda d: d["chunks"].pop(), wrong_path, short_middle,
+                   lambda d: d.update(bytes=150_000_001), lambda d: d.update(bytes=0),
+                   lambda d: d.update(sha256="0"*64), lambda d: d.update(chunk_bytes=1024),
+                   lambda d: d.update(bytes=True), lambda d: d.update(format="unknown")]
+        for change in changes:
+            with self.subTest(change=change):
+                bad = deepcopy(original)
+                change(bad["sqlite"])
+                self.store.save_document(parent_path, bad)
+                with self.assertRaises(BackgroundError): self.store.restore_job(saved)
+                with self.assertRaises(BackgroundError): self.store.restore_recorded_source(saved, saved["scope"])
+        self.store.save_document(parent_path, original)
+        self.assertEqual(self.digest(self.track(self.store.restore_job(saved)).path), original["sqlite"]["sha256"])
+
+    def test_missing_corrupt_trailing_and_overexpanded_chunks_fail_closed(self):
+        import base64
+        import zlib
+        path = Path(self.directory.name)/"source.sqlite"
+        path.write_bytes(os.urandom(1024*1024+9))
+        descriptor = self.store._publish_sqlite_checkpoint(path)
+        pointer = descriptor["chunks"][0]["path"]
+        original = self.store.load_document(pointer)
+        modifications = [lambda d: d.update(content=d["content"][:-4]),
+            lambda d: d.update(content=base64.b64encode(base64.b64decode(d["content"])+b"trailing").decode()),
+            lambda d: d.update(content=base64.b64encode(zlib.compress(b"x"*(1024*1024+1))).decode()),
+            lambda d: d.update(content=base64.b64encode(zlib.compress(b"x"*(1024*1024))).decode()),
+            lambda d: d.update(sha256="0"*64), lambda d: d.update(bytes=True)]
+        for change in modifications:
+            with self.subTest(change=change):
+                bad = deepcopy(original); change(bad)
+                self.store.save_document(pointer, bad)
+                with self.assertRaises((ValueError, BackgroundError)):
+                    self.store._restore_sqlite_checkpoint(descriptor, Path(self.directory.name)/"bad.sqlite")
+        record = self.http.files.pop(pointer)
+        with self.assertRaises(ValueError):
+            self.store._restore_sqlite_checkpoint(descriptor, Path(self.directory.name)/"missing.sqlite")
+        self.http.files[pointer] = record
+
+    def test_oversize_aggregate_is_rejected_before_chunk_reads_or_writes(self):
+        path = Path(self.directory.name)/"oversize.sqlite"
+        with path.open("wb") as target: target.truncate(150_000_001)
+        calls = len(self.http.calls)
+        with self.assertRaisesRegex(BackgroundError, "aggregate size"):
+            self.store._publish_sqlite_checkpoint(path)
+        with self.assertRaises(ValueError):
+            self.store._restore_sqlite_checkpoint({"format": "pop-lab-sqlite-chunks-v1", "bytes": 150_000_001},
+                                                  Path(self.directory.name)/"bad.sqlite")
+        self.assertEqual(len(self.http.calls), calls)
+
+    def test_partial_chunk_publication_does_not_move_checkpoint_or_log_pointer(self):
+        saved, job = self.saved()
+        previous = self.store.load_document(self.store._job_path(saved["job_id"], saved["checkpoint"]))
+        with job._connect() as connection:
+            connection.execute("CREATE TABLE synthetic_checkpoint_noise(payload BLOB)")
+            connection.execute("INSERT INTO synthetic_checkpoint_noise VALUES (?)", (os.urandom(3*1024*1024),))
+        ensure = self.store._ensure_sqlite_chunk
+        published = []
+        def fail_second(path, raw, digest):
+            if len(published) == 1: raise BackgroundError("Synthetic interrupted chunk publication")
+            ensure(path, raw, digest); published.append(path)
+        count = len(self.http.put_paths)
+        with patch.object(self.store, "_ensure_sqlite_chunk", side_effect=fail_second):
+            with self.assertRaisesRegex(BackgroundError, "interrupted"):
+                self.store.checkpoint(saved, job, "must not replace")
+        latest = self.store.get_manifest(saved["job_id"])
+        self.assertEqual(latest["checkpoint"], saved["checkpoint"])
+        self.assertEqual(latest["log"], saved["log"])
+        self.assertEqual(self.store.log_text(latest), "original log")
+        self.assertTrue(all("/checkpoints/chunks/" in path for path in self.http.put_paths[count:]))
+        self.assertEqual(self.digest(self.track(self.store.restore_job(latest)).path), previous["sqlite"]["sha256"])
+        repaired = self.store.checkpoint(latest, job, "resumed publication")
+        self.assertNotEqual(repaired["checkpoint"], latest["checkpoint"])
+        self.assertEqual(self.store.log_text(repaired), "resumed publication")
+
+    def test_legacy_trailing_data_truncation_and_expansion_budget_reject(self):
+        import base64
+        import zlib
+        raw = b"x"*(3*1024*1024)
+        packed = zlib.compress(raw)
+        values = [base64.b64encode(packed+b"trailing").decode(), base64.b64encode(packed[:-1]).decode()]
+        for value in values:
+            with self.assertRaises(ValueError):
+                self.store._restore_sqlite_checkpoint(value, Path(self.directory.name)/"bad.sqlite")
+        with patch("src.pop_lab_background._CHECKPOINT_SQLITE_LIMIT", 2*1024*1024):
+            with self.assertRaises(ValueError):
+                self.store._restore_sqlite_checkpoint(base64.b64encode(packed).decode(), Path(self.directory.name)/"large.sqlite")
 
 
 if __name__ == "__main__":

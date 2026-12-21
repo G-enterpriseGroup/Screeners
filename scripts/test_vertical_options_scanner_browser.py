@@ -75,9 +75,8 @@ def observed_quote_refresh(*args, **kwargs):
     record("quote-callback", enabled=state.get("enabled"), revision=state.get("revision"),
            scope=state.get("scope"), markets=state.get("markets"), next_due=state.get("next_due"))
 vo._refresh_live_quotes = observed_quote_refresh
-if os.environ.get("VO_SCANNER_PARTIAL_TEST"):
-    import src.vertical_options_ui as vo
-    vo._SCAN_BATCH_EXPIRATIONS = 1
+original_scan_batch_expirations = getattr(vo, "_fixture_original_scan_batch_expirations", vo._SCAN_BATCH_EXPIRATIONS)
+vo._fixture_original_scan_batch_expirations = original_scan_batch_expirations
 
 LOG = Path(os.environ["VO_SCANNER_TEST_LOG"])
 EXPIRIES = [date(date.today().year + offset, 6, 20) for offset in (1, 2, 3)]
@@ -128,6 +127,8 @@ class StubETrade:
         }]}}
 
     def get_option_expirations(self, symbol):
+        vo._SCAN_BATCH_EXPIRATIONS = (1 if os.environ.get("VO_SCANNER_PARTIAL_TEST") and symbol == "QQQ"
+                                      else original_scan_batch_expirations)
         record("expirations", symbol=symbol)
         long_expiries = ([date(day.year, month, 20) for day in EXPIRIES for month in (3, 6, 12)]
                         if symbol == "MULTIEXP" else EXPIRIES)
@@ -238,6 +239,95 @@ from src.theme import install_native_switch_theme
 install_native_switch_theme("risk_capital_source_tactical")
 st.toggle("Capital Source", key="risk_capital_source_tactical", label_visibility="collapsed")
 '''
+
+
+_QUOTE_DIAGNOSTICS_JS = r'''
+(()=>{
+ const buffer=[];
+ window.__voQuoteDiagnostics=buffer;
+ function record(event,details={}){
+  try{
+   buffer.push({at:Date.now(),event,path:location.pathname,hidden:document.hidden,...details});
+   if(buffer.length>160)buffer.splice(0,buffer.length-160);
+  }catch(_){}
+ }
+ function summary(message){
+  if(!message||typeof message!=="object")return {};
+  return {kind:message.kind,scope:message.scope,sort:message.quote_sort_key,
+   revision:message.quote_revision,enabled:message.enabled,
+   ids:Array.isArray(message.quote_ids)?message.quote_ids.slice(0,20):null,
+   updateRevision:message.update?.revision,retrySeconds:message.update?.retry_seconds,
+   markets:message.update?.markets?Object.keys(message.update.markets).length:null};
+ }
+ window.addEventListener("message",event=>{
+  try{
+   const data=event.data;if(!data||typeof data!=="object")return;
+   if(data.type==="streamlit:render"){
+    const args=data.args||{};
+    if(!location.pathname.includes("raj_vo_"))return;
+    record("render",{scope:args.scope,sort:args.sort_key,filterScope:args.filter_scope,
+     channel:args.channel||args.live_quote_channel,enabled:args.live_quotes_enabled,
+     revision:args.live_quote_update?.revision,ackRevision:args.ack_revision,
+     filterAckRevision:args.filter_ack_revision,rows:Array.isArray(args.rows)?args.rows.length:null,
+     total:args.total_rows,offset:args.row_offset});
+   }else if(data.type==="streamlit:setComponentValue"&&data.value?.kind==="quote_tick"){
+    const frame=[...document.querySelectorAll("iframe")].find(item=>item.contentWindow===event.source);
+    record("widget-quote-tick",{sourceFrame:frame?new URL(frame.src,location.href).pathname:null,
+     ...summary(data.value)});
+   }
+  }catch(_){}
+ });
+ const Native=window.BroadcastChannel;
+ if(typeof Native==="function"){
+  window.BroadcastChannel=class extends Native{
+   constructor(...args){
+    super(...args);
+    const name=this.name;
+    if(name.startsWith("raj-vo-")){
+     record("channel-open",{channel:name});
+     this.addEventListener("message",event=>{
+      try{record("channel-receive",{channel:name,...summary(event.data)});}catch(_){}
+     });
+    }
+   }
+   postMessage(...args){
+    const result=super.postMessage(...args);
+    try{if(this.name.startsWith("raj-vo-"))record("channel-post",{channel:this.name,...summary(args[0])});}catch(_){}
+    return result;
+   }
+   close(){
+    const result=super.close();
+    try{if(this.name.startsWith("raj-vo-"))record("channel-close",{channel:this.name});}catch(_){}
+    return result;
+   }
+  };
+ }
+ document.addEventListener("visibilitychange",()=>record("visibility"));
+})();
+'''
+
+
+def quote_diagnostics(driver) -> list[dict]:
+    """Read passive buffers from the page and the actual quote component frames."""
+    driver.switch_to.default_content()
+    results = [{"surface": "page", "events": driver.execute_script("return window.__voQuoteDiagnostics||[];")}]
+    for frame in driver.find_elements(By.TAG_NAME, "iframe"):
+        try:
+            source = str(frame.get_attribute("src") or "")
+            if not any(name in source for name in ("raj_vo_spread_scroller_v1", "raj_vo_quote_bridge_v1")):
+                continue
+            driver.switch_to.frame(frame)
+            results.append(driver.execute_script("""
+                const scroll=document.getElementById('scroll'),panel=document.getElementById('filter-panel');
+                return {surface:location.pathname,events:window.__voQuoteDiagnostics||[],hidden:document.hidden,
+                  panelHidden:panel?.hidden,busy:scroll?.getAttribute('aria-busy'),
+                  clip:scroll?.getBoundingClientRect().toJSON(),rows:document.querySelectorAll('.row').length};
+            """))
+        except Exception as error:
+            results.append({"surface": "retired-frame", "error": type(error).__name__})
+        finally:
+            driver.switch_to.default_content()
+    return results
 
 
 def free_port() -> int:
@@ -1018,27 +1108,31 @@ def test() -> None:
             options.add_argument("--force-device-scale-factor=1")
             options.add_argument("--window-size=1440,900")
             driver = webdriver.Chrome(options=options)
+            driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": _QUOTE_DIAGNOSTICS_JS})
             driver.get(base)
             wait = WebDriverWait(driver, 60)
 
             expected_labels = ["MIN RISK:REWARD 1:"]
             def ready_scanner_form(_):
                 # Streamlit can mount stForm before its inputs hydrate on CI.
-                apps = driver.find_elements(By.CSS_SELECTOR, '[data-testid="stApp"]')
-                if (not apps or apps[0].get_attribute("data-test-script-state") != "notRunning"
-                        or driver.find_elements(By.CSS_SELECTOR, '[data-stale="true"]')):
+                try:
+                    apps = driver.find_elements(By.CSS_SELECTOR, '[data-testid="stApp"]')
+                    if (not apps or apps[0].get_attribute("data-test-script-state") != "notRunning"
+                            or driver.find_elements(By.CSS_SELECTOR, '[data-stale="true"]')):
+                        return False
+                    forms = [item for item in driver.find_elements(By.CSS_SELECTOR, '[data-testid="stForm"]')
+                             if item.is_displayed()]
+                    if not forms:
+                        return False
+                    active = forms[-1]  # A retiring Streamlit form may still exist hidden.
+                    labels = driver.execute_script(
+                        "return [...arguments[0].querySelectorAll('input')]"
+                        ".filter(input=>!input.disabled&&input.type==='text')"
+                        ".map(input=>input.getAttribute('aria-label'))", active,
+                    )
+                    return active if labels == expected_labels else False
+                except StaleElementReferenceException:
                     return False
-                forms = [item for item in driver.find_elements(By.CSS_SELECTOR, '[data-testid="stForm"]')
-                         if item.is_displayed()]
-                if not forms:
-                    return False
-                active = forms[-1]  # A retiring Streamlit form may still exist hidden.
-                labels = driver.execute_script(
-                    "return [...arguments[0].querySelectorAll('input')]"
-                    ".filter(input=>!input.disabled&&input.type==='text')"
-                    ".map(input=>input.getAttribute('aria-label'))", active,
-                )
-                return active if labels == expected_labels else False
             form = wait.until(ready_scanner_form)
             assert not driver.find_elements(By.CSS_SELECTOR, 'input[aria-label="Target Breakeven"]')
             assert not driver.find_elements(By.CSS_SELECTOR, 'input[aria-label="Max Cost"]')
@@ -1056,7 +1150,16 @@ def test() -> None:
                        and item["placeholderColor"] == "rgb(251, 139, 30)"
                        and item["placeholderOpacity"] == "1"
                        for item in optional_field_styles), optional_field_styles
-            assert form.find_element(By.CSS_SELECTOR, 'input[aria-label="MIN RISK:REWARD 1:"]').get_attribute("value") == "2"
+            def read_initial_ratio(_):
+                try:
+                    active = ready_scanner_form(_)
+                    if not active:
+                        return False
+                    return active, active.find_element(By.CSS_SELECTOR, 'input[aria-label="MIN RISK:REWARD 1:"]').get_attribute("value")
+                except StaleElementReferenceException:
+                    return False
+            form, initial_ratio = wait.until(read_initial_ratio)
+            assert initial_ratio == "2"
             # Nonblocking bootstrap displays the scanner immediately. The
             # read-only recovery fragment picks up delayed browser storage later.
             initial_reads = [event for event in events(event_path) if event["event"] == "preference-read"]
@@ -2445,6 +2548,7 @@ def test() -> None:
             print(server_log.read_text(encoding="utf-8")[-5000:], file=sys.stderr)
             print("Recent synthetic broker/quote events:", events(event_path)[-25:], file=sys.stderr)
             if driver is not None:
+                print("Passive quote bridge diagnostics:", quote_diagnostics(driver), file=sys.stderr)
                 print("Browser errors:", driver.get_log("browser")[-15:], file=sys.stderr)
                 driver.switch_to.default_content()
                 print("Outer quote-grid geometry:", driver.execute_script("""

@@ -1,5 +1,6 @@
 """Synthetic broker responses test P.O.P Lab's read-only quote adapter."""
 
+from copy import deepcopy
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 import sys
@@ -126,6 +127,25 @@ class BatchQuoteClient:
         return {"QuoteResponse": {"QuoteData": self.records}}
 
 
+class SyntheticClassShareClient(IncrementalClient):
+    """Dotted response fixtures, not proof of live broker alias acceptance."""
+    def get_quote(self, symbol, force_refresh=False):
+        payload = super().get_quote(symbol, force_refresh)
+        payload["QuoteResponse"]["QuoteData"][0]["Product"]["securityType"] = "EQ"
+        self.quote_payload, self.original_quote = payload, deepcopy(payload)
+        return payload
+
+    def get_option_chain(self, symbol, *args, force_refresh=False, **kwargs):
+        payload = super().get_option_chain(symbol, *args, force_refresh=force_refresh, **kwargs)
+        for pair in payload["OptionChainResponse"]["OptionPair"]:
+            for kind, raw in pair.items():
+                # Deliberately unverified roots must remain rejected.
+                raw["optionRootSymbol"] = "BRKB" if symbol == "BRK.B" else "BFB"
+                raw["osiKey"] = f"{raw['optionRootSymbol']}{EXPIRY:%y%m%d}{kind[0]}00710000"
+        self.chain_payload, self.original_chain = payload, deepcopy(payload)
+        return payload
+
+
 def spot_record(symbol, *, price=100, status="REALTIME", timestamp=NOW):
     result = quote(price=price, status=status, timestamp=timestamp, security_type="EQ")
     result["QuoteResponse"]["QuoteData"][0]["Product"]["symbol"] = symbol
@@ -133,6 +153,140 @@ def spot_record(symbol, *, price=100, status="REALTIME", timestamp=NOW):
 
 
 class POpLabDataTests(unittest.TestCase):
+    def test_class_share_batch_canonicalizes_only_known_aliases_without_mutating_sources(self):
+        records = [spot_record("BF.B", price=30), spot_record("AAPL", price=200),
+                   spot_record("BRK.B", price=500)]
+        original = deepcopy(records)
+        client = BatchQuoteClient(records)
+        result = fetch_spot_batch(client, ["brk-b", "BRK.B", "BF-B", "bf.b", "AAPL"], now=NOW)
+        self.assertEqual(client.calls, [("BRK.B,BF.B,AAPL", True)])
+        self.assertEqual(list(result), ["BRK-B", "BF-B", "AAPL"])
+        self.assertEqual([row.symbol for row in result.values()], list(result))
+        self.assertEqual([row.price for row in result.values()], [500, 30, 200])
+        self.assertTrue(all(not row.issues for row in result.values()))
+        self.assertEqual(records, original)
+        prepared_client = SyntheticClassShareClient()
+        prepared = prepare_symbol(prepared_client, "BRK-B", 1, 7, now=NOW,
+                                  prepared_spot=result["BRK-B"])
+        self.assertEqual(prepared.symbol, "BRK-B")
+        self.assertEqual(prepared_client.calls, [("expirations", "BRK.B", False)])
+
+    def test_class_share_batch_duplicates_and_other_classes_cannot_substitute(self):
+        client = BatchQuoteClient([spot_record("BRK.B"), spot_record("BRK-B", price=999), spot_record("BF.B")])
+        result = fetch_spot_batch(client, ["BRK-B", "BF-B"], now=NOW)
+        self.assertIsNone(result["BRK-B"].price)
+        self.assertIn("duplicate underlying symbol in batch response", result["BRK-B"].issues)
+        self.assertFalse(result["BF-B"].issues)
+        client = BatchQuoteClient([spot_record(symbol) for symbol in ("BRK.A", "BRKB", "BRK", "BF.A", "BFB", "AAPL")])
+        result = fetch_spot_batch(client, ["BRK-B", "BF-B", "AAPL"], now=NOW)
+        for symbol in ("BRK-B", "BF-B"):
+            self.assertIsNone(result[symbol].price)
+            self.assertIn("underlying symbol missing from batch response", result[symbol].issues)
+        self.assertFalse(result["AAPL"].issues)
+        untouched = BatchQuoteClient([spot_record("BRK-A"), spot_record("TEST.X")])
+        fetch_spot_batch(untouched, ["BRK-A", "TEST.X"], now=NOW)
+        self.assertEqual(untouched.calls, [("BRK-A,TEST.X", True)])
+
+    def test_class_share_single_expiry_chain_and_legacy_reads_preserve_canonical_identity_and_roots(self):
+        for canonical, broker, root in (("BRK-B", "BRK.B", "BRKB"), ("BF-B", "BF.B", "BFB")):
+            with self.subTest(symbol=canonical):
+                client = SyntheticClassShareClient()
+                prepared = prepare_symbol(client, broker.lower(), 1, 7, now=NOW, force_refresh=True)
+                self.assertEqual((prepared.symbol, prepared.spot_quote.symbol), (canonical, canonical))
+                self.assertFalse(prepared.spot_quote.issues)
+                loaded = load_expiration(client, prepared, EXPIRY, now=NOW, force_refresh=True)
+                self.assertEqual(client.calls, [("quote", broker, True), ("expirations", broker, True),
+                    ("chain", broker, EXPIRY, None, "CALLPUT", True)])
+                self.assertEqual(loaded.symbol, canonical)
+                self.assertEqual({row.symbol for row in loaded.quote_rows}, {canonical})
+                self.assertEqual({row.root_symbol for row in loaded.quote_rows}, {root})
+                self.assertFalse(loaded.snapshots[0].options)
+                self.assertTrue(all("option root does not match requested underlying" in row.issues
+                                    for row in loaded.quote_rows))
+                self.assertEqual([row.osi_key for row in loaded.quote_rows], [
+                    raw["osiKey"] for pair in client.original_chain["OptionChainResponse"]["OptionPair"] for raw in pair.values()])
+                self.assertEqual(client.quote_payload, client.original_quote)
+                self.assertEqual(client.chain_payload, client.original_chain)
+                legacy = SyntheticClassShareClient()
+                result = load_symbol(legacy, canonical, 1, 7, now=NOW, force_refresh=True)
+                self.assertEqual(result.symbol, canonical)
+                self.assertEqual(legacy.calls, client.calls)
+
+    def test_class_share_single_quote_rejects_missing_other_class_and_duplicate_identities(self):
+        for returned in ("BRK.A", "BRK-A", "BRKB", "BRK", "BF.B", None):
+            with self.subTest(returned=returned):
+                class WrongClass(SyntheticClassShareClient):
+                    def get_quote(self, symbol, force_refresh=False):
+                        payload = super().get_quote(symbol, force_refresh)
+                        payload["QuoteResponse"]["QuoteData"][0]["Product"]["symbol"] = returned
+                        return payload
+                for loader in (prepare_symbol, load_symbol):
+                    client = WrongClass()
+                    result = loader(client, "BRK-B", 1, 7, now=NOW)
+                    self.assertFalse(result.expiries)
+                    self.assertTrue(result.spot_quote.issues)
+                    self.assertEqual(client.calls, [("quote", "BRK.B", False)])
+        payload = {"QuoteResponse": {"QuoteData": [spot_record("BRK.B"), spot_record("BRK-B")]}}
+        result = normalize_spot(payload, "BRK-B", now=NOW)
+        self.assertIn("class-share underlying identity is missing or ambiguous", result.issues)
+        for security_type in (None, "OPTN", "INDX", "ETF"):
+            record = spot_record("BRK.B")
+            record["Product"]["securityType"] = security_type
+            malformed = normalize_spot({"QuoteResponse": {"QuoteData": [record]}}, "BRK-B", now=NOW)
+            self.assertIn("class-share underlying is not a verified equity", malformed.issues)
+        valid = normalize_spot({"QuoteResponse": {"QuoteData": [spot_record("BRK.B")]}}, "BRK-B", now=NOW)
+        self.assertFalse(prepared_spot_is_current(replace(valid, security_type="OPTN"), "BRK-B", NOW))
+
+    def test_class_share_alias_does_not_relax_time_status_or_price_validation(self):
+        for change, reason in (({"quoteStatus": "UNKNOWN"}, "unverified underlying quote status"),
+                               ({"dateTimeUTC": None}, "missing quote timestamp"),
+                               ({"dateTimeUTC": int((NOW+timedelta(seconds=91)).timestamp())}, "quote timestamp is in the future")):
+            record = {**spot_record("BRK.B"), **change}
+            result = normalize_spot({"QuoteResponse": {"QuoteData": [record]}}, "BRK-B", now=NOW)
+            self.assertIn(reason, result.issues)
+        record = spot_record("BF.B", status="CLOSING", timestamp=NOW-timedelta(hours=8))
+        closing = normalize_spot({"QuoteResponse": {"QuoteData": [record]}}, "BF-B", now=NOW, allow_closing=True)
+        self.assertFalse(closing.issues)
+        self.assertTrue(closing.research_only)
+        self.assertEqual(closing.quote_time, NOW-timedelta(hours=8))
+        record["dateTimeUTC"] = int((NOW+timedelta(seconds=1)).timestamp())
+        self.assertIn("quote timestamp is in the future", normalize_spot(
+            {"QuoteResponse": {"QuoteData": [record]}}, "BF-B", now=NOW, allow_closing=True).issues)
+        record["All"]["lastTrade"] = None
+        self.assertIn("missing underlying price", normalize_spot(
+            {"QuoteResponse": {"QuoteData": [record]}}, "BF-B", now=NOW, allow_closing=True).issues)
+
+    def test_class_share_exact_quote_alias_preserves_unverified_root_and_exact_contract_guards(self):
+        original = normalize_chain(chain({"Call": broker_leg()}), "XSP", EXPIRY, now=NOW).options[0]
+        for canonical, broker, root in (("BRK-B", "BRK.B", "BRKB"), ("BF-B", "BF.B", "BFB")):
+            # A synthetic, already rejected row never becomes a verified class-share series.
+            row = replace(original, symbol=canonical, root_symbol=root, osi_key=f"{root}261218C00710000",
+                exercise_style="AMERICAN", settlement="PHYSICAL",
+                issues=("option root does not match requested underlying",))
+            payload = {"QuoteResponse": {"QuoteData": [{"quoteStatus": "REALTIME", "dateTimeUTC": int(NOW.timestamp()),
+                "Product": {"symbol": broker, "securityType": "OPTN", "callPut": "CALL", "strikePrice": 710,
+                            "expiryYear": 2026, "expiryMonth": 12, "expiryDay": 18},
+                "All": {"osiKey": row.osi_key, "optionStyle": "AMERICAN", "optionMultiplier": 100,
+                        "settlementType": "PHYSICAL", "adjustedFlag": False, "bid": 1.1, "ask": 1.3,
+                        "bidSize": 12, "askSize": 12}}]}}
+            original_payload = deepcopy(payload)
+            client = BatchQuoteClient(payload["QuoteResponse"]["QuoteData"])
+            refreshed = verify_contract(client, row, now=NOW)
+            self.assertEqual(client.calls, [(f"{broker}:2026:12:18:CALL:710", True)])
+            self.assertEqual(refreshed.issues, row.issues)
+            self.assertEqual((refreshed.symbol, refreshed.root_symbol, refreshed.osi_key), (canonical, root, row.osi_key))
+            self.assertEqual(payload, original_payload)
+            for product, osi, extra in (("BRK.A", row.osi_key, "broker Product identity does not match requested contract"),
+                    (broker, "CHANGED", "exact broker contract identity changed")):
+                changed = deepcopy(payload["QuoteResponse"]["QuoteData"])
+                changed[0]["Product"]["symbol"] = product
+                changed[0]["All"]["osiKey"] = osi
+                rejected = verify_contract(BatchQuoteClient(changed), row, now=NOW)
+                self.assertIn(extra, rejected.issues)
+                self.assertIn(row.issues[0], rejected.issues)
+            duplicate = verify_contract(BatchQuoteClient(payload["QuoteResponse"]["QuoteData"]*2), row, now=NOW)
+            self.assertIn("class-share contract quote identity is ambiguous", duplicate.issues)
+
     def test_batch_quote_validation_uses_read_completion_clock_without_changing_explicit_now(self):
         original_now = pop_lab_data._now
         for status in ("REALTIME","CLOSING"):
