@@ -198,6 +198,83 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(len(client.receipts), 2)  # Verified availability and expiry inventory remain.
         self.assertLessEqual(client.cache_bytes, 180)
 
+    def test_open_catalog_sessions_do_not_discard_completed_history_or_raw_receipts(self):
+        source = PublicSource()
+        source.availability = {"AAPL": ["2026-11-03", "2026-12-21", "2026-11-02", "2027-01-04", "2026-11-02"]}
+        client = FreeOptionsArchiveSession("AAPL", session=source,
+            now=datetime(2026, 12, 21, 6, tzinfo=timezone.utc), prices=PRICES)
+        self.assertEqual(client.available_dates(), ("2026-11-02", "2026-11-03"))
+        metadata = client.availability_metadata()
+        self.assertEqual((metadata["first"], metadata["last"], metadata["sessions"]),
+                         ("2026-11-02", "2026-11-03", 2))
+        self.assertEqual(metadata["excluded_unclosed_sessions"], ["2026-12-21", "2027-01-04"])
+        self.assertEqual(len(metadata["warnings"]), 1)
+        history = client.historical_iv(["2026-11-02", "2026-11-03"])
+        self.assertEqual(len(history["iv"]), 2)
+        self.assertEqual(history["errors"], metadata["warnings"])
+        self.assertTrue(history["stale"])
+        self.assertEqual(history["availability"], metadata)
+        self.assertEqual(len(source.calls), 5)
+        receipt = history["raw_sources"][0]
+        self.assertEqual(json.loads(receipt["content"]), source.availability)
+        self.assertEqual(receipt["sha256"], hashlib.sha256(receipt["content"].encode()).hexdigest())
+        reads = len(source.calls)
+        self.assertEqual(client.historical_iv(["2026-11-02"])["errors"], metadata["warnings"])
+        self.assertEqual(len(source.calls), reads)
+
+    def test_catalog_completion_cutoff_is_exact_new_york_close_in_winter_and_summer(self):
+        for month, day, close_hour in ((12, 21, 21), (7, 7, 20)):
+            session_day = f"2026-{month:02d}-{day:02d}"
+            for second, accepted in ((-1, False), (0, True)):
+                with self.subTest(month=month, second=second):
+                    source = PublicSource()
+                    source.availability = {"AAPL": ["2026-01-02", session_day]}
+                    cutoff = datetime(2026, month, day, close_hour, tzinfo=timezone.utc)
+                    clock = datetime.fromtimestamp(cutoff.timestamp()+second, timezone.utc)
+                    client = FreeOptionsArchiveSession("AAPL", session=source, now=clock)
+                    self.assertEqual(session_day in client.available_dates(), accepted)
+                    metadata = client.availability_metadata()
+                    self.assertEqual(metadata["excluded_unclosed_sessions"], [] if accepted else [session_day])
+                    self.assertEqual(bool(metadata["warnings"]), not accepted)
+                    self.assertEqual(len(source.calls), 1)
+
+    def test_future_or_open_chain_request_makes_no_read_even_when_catalog_lists_it(self):
+        for requested in ("2026-12-21", "2027-01-04"):
+            source = PublicSource()
+            source.availability = {"AAPL": ["2026-11-02", requested]}
+            client = FreeOptionsArchiveSession("AAPL", session=source,
+                now=datetime(2026, 12, 21, 6, tzinfo=timezone.utc))
+            with self.assertRaisesRegex(ArchiveError, "future or unclosed"):
+                client.chain(requested)
+            self.assertEqual(source.calls, [])
+            self.assertEqual(client.receipts, [])
+
+    def test_future_only_catalog_is_empty_and_cannot_trigger_expiry_or_option_reads(self):
+        source = PublicSource()
+        source.availability = {"AAPL": ["2026-12-21", "2027-01-04"]}
+        client = FreeOptionsArchiveSession("AAPL", session=source,
+            now=datetime(2026, 12, 21, 6, tzinfo=timezone.utc))
+        history = client.historical_iv(["2026-11-02", "2026-12-21"])
+        self.assertEqual(client.available_dates(), ())
+        self.assertEqual(history["iv"], [])
+        self.assertEqual(history["availability"]["sessions"], 0)
+        self.assertEqual(history["availability"]["excluded_unclosed_sessions"], source.availability["AAPL"])
+        self.assertTrue(any("Excluded 2" in error for error in history["errors"]))
+        self.assertTrue(any("2026-11-02" in error for error in history["errors"]))
+        self.assertTrue(any("2026-12-21" in error for error in history["errors"]))
+        self.assertEqual(len(source.calls), 1)
+        self.assertEqual(source.calls[0][1], {"ticker": "AAPL", "list": "date"})
+
+    def test_malformed_mixed_catalog_still_rejects_every_session(self):
+        for invalid in ("2026-11-02T00:00:00Z", "2026-02-30", None):
+            with self.subTest(invalid=invalid):
+                source = PublicSource()
+                source.availability = {"AAPL": ["2026-11-02", invalid, "2027-01-04"]}
+                history = self.client(source).historical_iv(["2026-11-02"])
+                self.assertFalse(history["iv"])
+                self.assertTrue(history["errors"])
+                self.assertEqual(len(source.calls), 1)
+
     def test_wrong_availability_future_rows_and_http_failure_stay_empty(self):
         for availability in ({"MSFT": ["2026-11-02"]}, {"AAPL": ["2027-01-01"]}):
             source = PublicSource(); source.availability = availability

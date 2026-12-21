@@ -62,6 +62,7 @@ class FreeOptionsArchiveSession:
         self.cache_bytes = 0
         self.receipts, self.errors = [], []
         self._responses, self._chains, self._dates = {}, {}, None
+        self._excluded_unclosed_sessions = ()
         self._budget_exhausted = False
         self._visited, self._prices, self._price_conflicts = set(), {}, set()
         self._last_price_date = None
@@ -184,15 +185,19 @@ class FreeOptionsArchiveSession:
             if not isinstance(body, dict) or not isinstance(body.get(self.symbol), list):
                 raise ArchiveError("Archive availability does not identify the requested ticker.")
             days = {_day(value) for value in body[self.symbol]}
-            if any(not self._closed(day) for day in days):
-                raise ArchiveError("Archive availability includes future or unclosed sessions.")
-            self._dates = tuple(day.isoformat() for day in sorted(days))
+            excluded = {day for day in days if not self._closed(day)}
+            self._excluded_unclosed_sessions = tuple(day.isoformat() for day in sorted(excluded))
+            self._dates = tuple(day.isoformat() for day in sorted(days-excluded))
         return self._dates
 
     def availability_metadata(self):
         days = self.available_dates()
+        excluded = self._excluded_unclosed_sessions
+        warnings = ([f"Excluded {len(excluded)} future or unclosed archive sessions ({excluded[0]} through {excluded[-1]}); completed history remains available."]
+                    if excluded else [])
         return {"source": SOURCE, "first": days[0] if days else None, "last": days[-1] if days else None,
-                "sessions": len(days), "access": "Anonymous canonical API; returned dates only",
+                "sessions": len(days), "excluded_unclosed_sessions": list(excluded), "warnings": warnings,
+                "access": "Anonymous canonical API; returned dates only",
                 "scope": "Free API currently limits history to six months and nearest sixteen strikes per expiry"}
 
     def chain(self, day, *, expiration=None, target_dte=30, underlying_price=None, after_date=None):
@@ -200,6 +205,8 @@ class FreeOptionsArchiveSession:
         after_date = _day(after_date).isoformat() if after_date is not None else None
         if not isinstance(target_dte, int) or isinstance(target_dte, bool) or not 1 <= target_dte <= 365:
             raise ArchiveError("Target expiration must be between 1 and 365 calendar days.")
+        if not self._closed(_day(day)):
+            raise ArchiveError(f"{self.symbol} {day}: future or unclosed archive session; no quote was requested.")
         if day not in self.available_dates():
             raise ArchiveError(f"{self.symbol} {day}: no session is available in the free archive.")
         if day not in self._visited and len(self._visited) >= self.max_dates:
@@ -322,6 +329,7 @@ class FreeOptionsArchiveSession:
         rows, errors = [], []
         try:
             availability = self.availability_metadata()
+            errors.extend(availability["warnings"])
         except ArchiveError as exc:
             errors.append(str(exc))
             availability = {"source": SOURCE, "sessions": 0, "error": str(exc)}
