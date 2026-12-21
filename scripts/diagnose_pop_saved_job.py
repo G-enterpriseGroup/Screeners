@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack, contextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 import hashlib
 import json
 import math
@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import sqlite3
 import sys
 import tempfile
 import time
@@ -40,6 +41,33 @@ class ReadOnlyGuard:
 
     _write = save_document = ensure_document = _update_document = _mutate_manifest = _deny_write
     append_raw_cache = submit = submit_recorded = resume = cancel = checkpoint = _deny_write
+
+
+class SourceProbeStop(BaseException):
+    """Stop before the first requested market operation."""
+
+
+class SourceProbeClient:
+    is_offline = False
+
+    def __init__(self):
+        self.request = None
+
+    def _stop(self, operation, args, kwargs):
+        self.request = {"operation": operation, "arguments": {"args": list(args), "kwargs": kwargs}}
+        raise SourceProbeStop()
+
+    def get_quote(self, *args, **kwargs):
+        return self._stop("quote", args, kwargs)
+
+    def get_option_expirations(self, *args, **kwargs):
+        return self._stop("expirations", args, kwargs)
+
+    def get_option_chain(self, *args, **kwargs):
+        return self._stop("chain", args, kwargs)
+
+    def _get(self, *args, **kwargs):
+        return self._stop("quote", args, kwargs)
 
 
 class FrozenClient:
@@ -174,7 +202,49 @@ def database_snapshot(job):
             FROM results""").fetchone())
         units = {str(r[0]): r[1] for r in connection.execute("SELECT status,COUNT(*) FROM units GROUP BY status")}
         symbols = {str(r[0]): r[1] for r in connection.execute("SELECT status,COUNT(*) FROM symbols GROUP BY status")}
-    return {"result_storage": counts, "unit_states": units, "symbol_states": symbols}
+        scheduler = {"turn": job._meta(connection, "turn"),
+            "pending_null_header_count": connection.execute("""SELECT COUNT(*) FROM units u
+                JOIN symbols s ON s.symbol=u.symbol WHERE u.status='PENDING' AND s.header IS NULL""").fetchone()[0],
+            "pending_null_headers": [dict(row) for row in connection.execute("""SELECT u.symbol,u.expiry,
+                u.turn,s.status AS symbol_status FROM units u JOIN symbols s ON s.symbol=u.symbol
+                WHERE u.status='PENDING' AND s.header IS NULL ORDER BY u.turn,u.symbol,u.expiry LIMIT 20""")],
+            "next_pending_unit": next((dict(row) for row in connection.execute("""SELECT u.symbol,u.expiry,
+                u.turn,s.status AS symbol_status,s.header IS NULL AS header_null FROM units u
+                LEFT JOIN symbols s ON s.symbol=u.symbol WHERE u.status='PENDING'
+                ORDER BY u.turn,u.symbol,u.expiry LIMIT 1""")), None)}
+    return {"result_storage": counts, "unit_states": units, "symbol_states": symbols, "scheduler": scheduler}
+
+
+def probe_next_source(job, roots, event, *, now=None):
+    """Inspect the original scheduler state in a second local-only SQLite copy."""
+    from src import pop_lab_jobs as jobs
+    observed = datetime.now(timezone.utc)
+    probe_time = now if now is not None else observed
+    if not isinstance(probe_time, datetime) or probe_time.tzinfo is None or probe_time.utcoffset() is None:
+        raise ValueError("Source probe requires a timezone-aware timestamp")
+    probe_time = probe_time.astimezone(timezone.utc)
+    with tempfile.TemporaryDirectory(prefix="pop-diagnostic-probe-") as directory:
+        path = Path(directory)/"scan.sqlite"
+        with job._connect() as source, sqlite3.connect(path) as target:
+            source.backup(target)
+        probe = jobs.ScanJob(str(path), job.generation)
+        client = SourceProbeClient()
+        report = {"before": database_snapshot(probe), "broker_reads": 0,
+                  "clock": {"observed_at": observed.isoformat(), "probe_time": probe_time.isoformat(),
+                            "provenance": "explicit_cli_timestamp" if now is not None else "diagnostic_wall_clock"}}
+        probe.set_paused(False)
+        try:
+            with no_model_network():
+                probe.advance(client, max_reads=3, max_models=2000, seconds=1.2, now=probe_time)
+            report["status"] = "quantum_complete"
+        except SourceProbeStop:
+            report["status"] = "stopped_before_market_request"
+            report["request"] = client.request
+        except (Exception, DiagnosticGuard) as exc:
+            report.update(status="error", error_type=type(exc).__name__, frames=failure_frames(exc.__traceback__, roots))
+        report["after"] = database_snapshot(probe)
+        event("SOURCE PROBE", **report)
+        return report
 
 
 def export_unit(arguments, job_id, encode, secrets):
@@ -196,7 +266,7 @@ def export_unit(arguments, job_id, encode, secrets):
     return data if len(data.encode()) <= 8_000_000 else None
 
 
-def diagnose(store, job_id, output_dir, *, seconds=30, clock=time.monotonic, source_root=None):
+def diagnose(store, job_id, output_dir, *, seconds=30, clock=time.monotonic, source_root=None, source_probe_time=None):
     if not re.fullmatch(r"[a-f0-9]{32}", job_id) or not math.isfinite(seconds) or not 20 <= seconds <= 40:
         raise ValueError("Diagnostic identity or time budget is invalid")
     from src import pop_lab_jobs as jobs
@@ -247,6 +317,7 @@ def diagnose(store, job_id, output_dir, *, seconds=30, clock=time.monotonic, sou
         report["before"] = database_snapshot(job)
         report["initial_summary"] = {k:v for k,v in job.summary().items() if k in _SUMMARY}
         report["snapshot_sha256"] = hashlib.sha256(Path(job.path).read_bytes()).hexdigest()
+        report["source_probe"] = probe_next_source(job, roots, event, now=source_probe_time)
         job.set_paused(False)  # Only the independently restored local copy.
         original = jobs.scan_page
         started = clock()
@@ -317,16 +388,29 @@ def select_source_root(value=None):
     return root
 
 
+def parse_probe_time(value):
+    if value is None:
+        return None
+    if not isinstance(value, str) or len(value) > 64:
+        raise ValueError("Source probe timestamp is invalid")
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError("Source probe timestamp must include a timezone")
+    return parsed.astimezone(timezone.utc)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--job-id", required=True)
     parser.add_argument("--source-root")
+    parser.add_argument("--source-probe-time")
     parser.add_argument("--output-dir", default="pop-diagnostics/diagnostic")
     parser.add_argument("--seconds", type=float, default=30)
     args = parser.parse_args(argv)
     try:
         if not re.fullmatch(r"[a-f0-9]{32}", args.job_id) or not math.isfinite(args.seconds) or not 20 <= args.seconds <= 40:
             raise ValueError("Diagnostic identity or time budget is invalid")
+        probe_time = parse_probe_time(args.source_probe_time)
         root = select_source_root(args.source_root)
         output = Path(args.output_dir).resolve()
         if not output.is_relative_to((Path.cwd()/"pop-diagnostics").resolve()):
@@ -337,7 +421,7 @@ def main(argv=None):
         config = BackgroundConfig.from_runtime({})
         if config is None:
             raise DiagnosticGuard("Dedicated diagnostic configuration is unavailable")
-        report = diagnose(ReadOnlyStore(config), args.job_id, output, seconds=args.seconds, source_root=root)
+        report = diagnose(ReadOnlyStore(config), args.job_id, output, seconds=args.seconds, source_root=root, source_probe_time=probe_time)
         print(json.dumps({"status": report["status"], "error_type": report.get("error_type"), "model_units_observed": report.get("model_units_observed")}))
         return 0
     except (Exception, DiagnosticGuard) as exc:

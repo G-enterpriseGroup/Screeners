@@ -32,7 +32,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: 1445dab34f6c248f662f4c7d2e940897be91eed9
+          ref: aac0a7f5cccb53c2fd2f968a203df3b0a828d007
           path: current-source
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -41,10 +41,10 @@ jobs:
       - name: Install existing read-only worker dependencies
         run: python -m pip install 'requests>=2.32,<3' 'requests-oauthlib>=2,<3' 'cryptography>=43,<47' 'numpy>=2,<3'
       - name: Inspect exact saved state with released engine
-        run: python scripts/diagnose_pop_saved_job.py --job-id "$POP_JOB_ID" --source-root legacy-source --output-dir pop-diagnostics/legacy
+        run: python scripts/diagnose_pop_saved_job.py --job-id "$POP_JOB_ID" --source-root legacy-source --output-dir pop-diagnostics/legacy --source-probe-time 2026-12-21T16:01:17.100397+00:00
       - name: Inspect exact saved state with current engine
         if: always()
-        run: python scripts/diagnose_pop_saved_job.py --job-id "$POP_JOB_ID" --source-root current-source --output-dir pop-diagnostics/current
+        run: python scripts/diagnose_pop_saved_job.py --job-id "$POP_JOB_ID" --source-root current-source --output-dir pop-diagnostics/current --source-probe-time 2026-12-21T16:01:17.100397+00:00
       - name: Retain sanitized diagnostic evidence
         if: always()
         uses: actions/upload-artifact@v4

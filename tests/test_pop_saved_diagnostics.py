@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts.diagnose_pop_saved_job import (DiagnosticGuard, FrozenClient, ReadOnlyGuard, diagnose,
-    export_unit, main, no_model_network, observed_scan_page, safe_settings, select_source_root)
+    export_unit, main, no_model_network, observed_scan_page, parse_probe_time, probe_next_source, safe_settings, select_source_root)
 from src import pop_lab_jobs as jobs
 from tests.test_pop_lab_jobs import SETTINGS, NOW, EXPIRIES, RecordedClosingClient
 
@@ -144,6 +144,58 @@ class SavedDiagnosticTests(unittest.TestCase):
             with self.assertRaises(DiagnosticGuard):getattr(store,method)("unused")
         self.assertEqual(len(store.calls),1)
 
+    def test_source_probe_captures_null_header_scheduler_typeerror_without_reading_or_mutating(self):
+        with self.source._connect() as connection:
+            connection.execute("UPDATE symbols SET status='PENDING',header=NULL")
+            connection.execute("UPDATE units SET status='PENDING'")
+            self.source._set(connection,"turn",2)
+        with self.source._connect() as connection: before=tuple(connection.iterdump())
+        root=Path(__file__).resolve().parents[1]
+        report=probe_next_source(self.source,(root,),lambda *a,**k:None)
+        self.assertEqual(report["status"],"error")
+        self.assertEqual(report["error_type"],"TypeError")
+        self.assertEqual(report["frames"][-1]["function"],"_unpack")
+        self.assertEqual(report["before"]["scheduler"]["turn"],2)
+        self.assertGreater(report["before"]["scheduler"]["pending_null_header_count"],0)
+        self.assertEqual(report["before"]["scheduler"]["next_pending_unit"]["header_null"],1)
+        self.assertEqual(report["broker_reads"],0)
+        self.assertNotIn("request",report)
+        with self.source._connect() as connection:self.assertEqual(tuple(connection.iterdump()),before)
+
+    def test_source_probe_stops_before_first_actual_market_operation(self):
+        with self.source._connect() as connection:
+            connection.execute("UPDATE symbols SET status='PENDING',header=NULL")
+            connection.execute("UPDATE units SET status='PENDING'")
+            self.source._set(connection,"turn",0)
+        with self.source._connect() as connection: before=tuple(connection.iterdump())
+        root=Path(__file__).resolve().parents[1]
+        report=probe_next_source(self.source,(root,),lambda *a,**k:None)
+        self.assertEqual(report["status"],"stopped_before_market_request")
+        self.assertEqual(report["request"],{"operation":"quote","arguments":{"args":["XSP"],"kwargs":{}}})
+        self.assertEqual(report["broker_reads"],0)
+        with self.source._connect() as connection:self.assertEqual(tuple(connection.iterdump()),before)
+
+    def test_source_probe_clock_is_explicit_aware_and_does_not_change_cached_valuation(self):
+        original=jobs.ScanJob.advance
+        received=[]
+        def observed(instance,*args,**kwargs):
+            received.append(kwargs.get("now"))
+            return original(instance,*args,**kwargs)
+        root=Path(__file__).resolve().parents[1]
+        with patch.object(jobs.ScanJob,"advance",observed):
+            report=probe_next_source(self.source,(root,),lambda *a,**k:None,now=NOW)
+        self.assertEqual(received,[NOW])
+        self.assertEqual(report["clock"]["probe_time"],NOW.isoformat())
+        self.assertEqual(report["clock"]["provenance"],"explicit_cli_timestamp")
+        self.assertIsNotNone(datetime.fromisoformat(report["clock"]["observed_at"]).utcoffset())
+        self.assertEqual(parse_probe_time("2026-12-21T16:01:17.100397Z").isoformat(),"2026-12-21T16:01:17.100397+00:00")
+        for invalid in ("2026-12-21T16:01:17","private-invalid-clock"):
+            with self.assertRaises(ValueError):parse_probe_time(invalid)
+        with self.assertRaises(ValueError):probe_next_source(self.source,(root,),lambda *a,**k:None,now=datetime(2026,12,21))
+        with self.source._connect() as connection:
+            self.assertEqual(tuple(connection.iterdump()),self.original)
+            self.assertEqual(datetime.fromisoformat(connection.execute("SELECT valuation FROM units WHERE source IS NOT NULL LIMIT 1").fetchone()[0]),self.valuation)
+
     def test_market_client_and_model_network_are_denied(self):
         with self.assertRaises(DiagnosticGuard):FrozenClient().get_quote("XSP")
         import requests
@@ -154,6 +206,8 @@ class SavedDiagnosticTests(unittest.TestCase):
     def test_input_bounds_and_output_escape_fail_without_private_input_echo(self):
         for args in (("--job-id","private-invalid-value"),("--job-id",JOB_ID,"--seconds","19"),
                      ("--job-id",JOB_ID,"--seconds","41"),("--job-id",JOB_ID,"--seconds","nan"),
+                     ("--job-id",JOB_ID,"--source-probe-time","2026-12-21T16:01:17"),
+                     ("--job-id",JOB_ID,"--source-probe-time","private-invalid-clock"),
                      ("--job-id",JOB_ID,"--source-root","/private-invalid-path"),
                      ("--job-id",JOB_ID,"--output-dir","../private-output-escape")):
             output=io.StringIO()
