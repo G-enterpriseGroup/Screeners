@@ -71,6 +71,51 @@ def credentials():
 
 
 class BackgroundTests(unittest.TestCase):
+    def test_io_deadline_stops_new_requests_and_slow_retries_without_changing_timeouts(self):
+        store,http = fixture()
+        instant = [0.]
+        store.set_io_deadline(49,clock=lambda:instant[0])
+        with patch.object(http,"request",return_value=Response(200)) as request:
+            with self.assertRaises(BackgroundError) as error:
+                store._api("GET","/contents/pop-lab/v1/check.enc")
+            request.assert_not_called()
+            self.assertEqual(error.exception.diagnostic,{"category":"deadline"})
+            store.set_io_deadline()
+            store._api("GET","/contents/pop-lab/v1/check.enc")
+            self.assertEqual(request.call_args.kwargs["timeout"],(5,45))
+        store.rate_wait = True
+        store.set_io_deadline(90,clock=lambda:instant[0])
+        def slow(*args,**kwargs):
+            instant[0] += 45
+            return Response(502)
+        with patch.object(http,"request",side_effect=slow) as request, patch("src.pop_lab_background.time.sleep") as sleep:
+            with self.assertRaises(BackgroundError) as error:
+                store._api("GET","/git/blobs/"+"a"*40)
+            self.assertEqual(error.exception.diagnostic,{"category":"deadline"})
+            request.assert_called_once()
+            sleep.assert_not_called()
+
+    def test_io_deadline_never_shortens_provider_rate_wait_or_retries_after_margin(self):
+        for deadline,allowed in ((100,False),(200,True)):
+            with self.subTest(deadline=deadline):
+                store,http = fixture();store.rate_wait=True
+                instant=[0.]
+                limited=Response(429,{"message":"You have exceeded a secondary rate limit."})
+                limited.headers={"Retry-After":"60"}
+                store.set_io_deadline(deadline,clock=lambda:instant[0])
+                def sleep_for(seconds):instant[0]+=seconds
+                with patch.object(http,"request",side_effect=[limited,Response(200)]) as request, \
+                     patch("src.pop_lab_background.time.sleep",side_effect=sleep_for) as sleep:
+                    if allowed:
+                        self.assertEqual(store._api("GET","/contents/pop-lab/v1/check.enc").status_code,200)
+                        sleep.assert_called_once_with(60)
+                        self.assertEqual(request.call_count,2)
+                    else:
+                        with self.assertRaises(BackgroundError) as error:
+                            store._api("GET","/contents/pop-lab/v1/check.enc")
+                        self.assertEqual(error.exception.diagnostic,{"category":"deadline"})
+                        sleep.assert_not_called();request.assert_called_once()
+
     def test_transient_github_get_recovers_without_changing_request_or_etag(self):
         store, http = fixture()
         calls = []
@@ -1080,8 +1125,9 @@ class CheckpointStorageTests(unittest.TestCase):
         descriptor = parent["sqlite"]
         self.assertGreater(descriptor["bytes"], 36_000_000)
         self.assertEqual(descriptor["format"], "pop-lab-sqlite-chunks-v1")
-        self.assertGreater(len(descriptor["chunks"]), 35)
-        self.assertLess(max(self.http.put_sizes), 3_000_000)
+        self.assertEqual(descriptor["chunk_bytes"], 4*1024*1024)
+        self.assertEqual(len(descriptor["chunks"]), 10)
+        self.assertLess(max(self.http.put_sizes), 11_000_000)
         restored = self.track(self.store.restore_job(saved))
         self.assertEqual(self.digest(restored.path), descriptor["sha256"])
         with job._connect() as before, restored._connect() as after:
@@ -1103,7 +1149,7 @@ class CheckpointStorageTests(unittest.TestCase):
         self.assertLessEqual(changed, 4)
         changed_parent = self.store.load_document(self.store._job_path(saved["job_id"], saved["checkpoint"]))
         self.assertEqual(self.digest(self.track(self.store.restore_job(saved)).path), changed_parent["sqlite"]["sha256"])
-        self.assertLess(max(self.http.put_sizes), 3_000_000)
+        self.assertLess(max(self.http.put_sizes), 11_000_000)
 
     def test_direct_chunk_roundtrip_is_exact_and_fresh_store_verifies_existing_objects(self):
         import base64
@@ -1132,6 +1178,45 @@ class CheckpointStorageTests(unittest.TestCase):
         self.assertEqual(len(self.http.get_paths), reads)
         self.assertEqual(len(self.http.put_paths), puts)
 
+    def test_four_mib_chunks_reduce_contents_and_blob_requests_with_identical_sqlite(self):
+        from src import pop_lab_background as background
+        class BlobGitHub(self.GitHub):
+            def request(inner, method, url, **kwargs):
+                suffix = url.split("/Screeners", 1)[1]
+                if suffix.startswith("/git/blobs/"):
+                    inner.calls.append((method, suffix, {}))
+                    record = next((value for value in inner.files.values() if value["sha"] == suffix.rsplit("/",1)[-1]), None)
+                    return Response(200, record) if record else Response(404)
+                response = super().request(method,url,**kwargs)
+                if method == "GET" and response.status_code == 200 and len(response.payload.get("content", "")) > 1_400_000:
+                    return Response(200,{"encoding":"none", "sha":response.payload["sha"]})
+                return response
+        job = self.job(blocks=9)
+        source = Path(self.directory.name)/"request-count-source.sqlite"
+        import sqlite3
+        with job._connect() as connection, sqlite3.connect(source) as backup:
+            connection.backup(backup)
+        measurements = []
+        for chunk_bytes in (1024*1024,4*1024*1024):
+            http = BlobGitHub()
+            store = BackgroundStore(self.store.config,http)
+            with patch.object(background,"_CHECKPOINT_CHUNK_BYTES",chunk_bytes):
+                descriptor = store._publish_sqlite_checkpoint(source)
+            publish_calls = len(http.calls)
+            fresh = BackgroundStore(self.store.config,http)
+            target = Path(self.directory.name)/f"request-count-{chunk_bytes}.sqlite"
+            fresh._restore_sqlite_checkpoint(descriptor,target)
+            self.assertEqual(self.digest(target),self.digest(source))
+            with sqlite3.connect(target) as connection:
+                self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0],"ok")
+                self.assertEqual(connection.execute("SELECT count(*) FROM synthetic_checkpoint_noise").fetchone()[0],9)
+            self.assertTrue(any(suffix.startswith("/git/blobs/") for _,suffix,_ in http.calls))
+            measurements.append((publish_calls,len(http.calls)-publish_calls,len(http.put_paths)))
+        old,new = measurements
+        self.assertLessEqual(new[0],old[0]*.35)
+        self.assertLessEqual(new[1],old[1]*.35)
+        self.assertEqual((old[2],new[2]),(10,3))
+
     def test_legacy_base64_zlib_restores_normal_and_recorded_paths(self):
         import base64
         import zlib
@@ -1145,13 +1230,20 @@ class CheckpointStorageTests(unittest.TestCase):
                          self.track(self.store.restore_recorded_source(saved, saved["scope"]))):
             self.assertEqual(restored.query(), job.query())
             self.assertEqual(restored.signature(), job.signature())
+        with patch("src.pop_lab_background._CHECKPOINT_CHUNK_BYTES",1024*1024):
+            descriptor = self.store._publish_sqlite_checkpoint(Path(snapshot.path))
+        parent["sqlite"] = descriptor
+        self.store.save_document(parent_path,parent)
+        for restored in (self.track(self.store.restore_job(saved)),
+                         self.track(self.store.restore_recorded_source(saved,saved["scope"]))):
+            self.assertEqual(restored.query(),job.query())
         descriptor = self.store._publish_sqlite_checkpoint(Path(snapshot.path))
         parent["sqlite"] = descriptor
         self.store.save_document(parent_path, parent)
         self.assertEqual(self.track(self.store.restore_recorded_source(saved, saved["scope"])).query(), job.query())
 
     def test_descriptor_order_path_size_hash_and_truncation_are_rejected(self):
-        saved, _ = self.saved(blocks=3)
+        saved, _ = self.saved(blocks=9)
         parent_path = self.store._job_path(saved["job_id"], saved["checkpoint"])
         original = self.store.load_document(parent_path)
         def wrong_path(value): value["chunks"][0]["path"] = "pop-lab/v1/checkpoints/chunks/"+"0"*64+".enc"
@@ -1174,14 +1266,14 @@ class CheckpointStorageTests(unittest.TestCase):
         import base64
         import zlib
         path = Path(self.directory.name)/"source.sqlite"
-        path.write_bytes(os.urandom(1024*1024+9))
+        path.write_bytes(os.urandom(4*1024*1024+9))
         descriptor = self.store._publish_sqlite_checkpoint(path)
         pointer = descriptor["chunks"][0]["path"]
         original = self.store.load_document(pointer)
         modifications = [lambda d: d.update(content=d["content"][:-4]),
             lambda d: d.update(content=base64.b64encode(base64.b64decode(d["content"])+b"trailing").decode()),
-            lambda d: d.update(content=base64.b64encode(zlib.compress(b"x"*(1024*1024+1))).decode()),
-            lambda d: d.update(content=base64.b64encode(zlib.compress(b"x"*(1024*1024))).decode()),
+            lambda d: d.update(content=base64.b64encode(zlib.compress(b"x"*(4*1024*1024+1))).decode()),
+            lambda d: d.update(content=base64.b64encode(zlib.compress(b"x"*(4*1024*1024))).decode()),
             lambda d: d.update(sha256="0"*64), lambda d: d.update(bytes=True)]
         for change in modifications:
             with self.subTest(change=change):
@@ -1220,7 +1312,7 @@ class CheckpointStorageTests(unittest.TestCase):
         ensure = self.store._ensure_sqlite_chunk
         def bounded_chunk(path, raw, digest):
             sizes.append(len(raw))
-            self.assertLessEqual(len(raw), 1024*1024)
+            self.assertLessEqual(len(raw), 4*1024*1024)
             return ensure(path, raw, digest)
         with patch.object(Path, "read_bytes", side_effect=AssertionError("Whole-file reads are forbidden")), \
              patch.object(self.store, "_ensure_sqlite_chunk", side_effect=bounded_chunk):
@@ -1230,10 +1322,10 @@ class CheckpointStorageTests(unittest.TestCase):
             self.assertEqual(self.digest(restored.path), descriptor["sha256"])
         self.assertGreater(descriptor["bytes"], 150_000_000)
         self.assertLess(descriptor["bytes"], 512*1024*1024)
-        self.assertEqual(descriptor["chunk_bytes"], 1024*1024)
-        self.assertEqual(len(descriptor["chunks"]), (descriptor["bytes"]+1024*1024-1)//(1024*1024))
-        self.assertEqual(max(sizes), 1024*1024)
-        self.assertLess(max(self.http.put_sizes), 3_000_000)
+        self.assertEqual(descriptor["chunk_bytes"], 4*1024*1024)
+        self.assertEqual(len(descriptor["chunks"]), (descriptor["bytes"]+4*1024*1024-1)//(4*1024*1024))
+        self.assertEqual(max(sizes), 4*1024*1024)
+        self.assertLess(max(self.http.put_sizes), 11_000_000)
         for key in ("job_id", "settings", "symbols", "signature", "scan_signature"):
             self.assertEqual(updated[key], saved[key])
         self.assertEqual(restored.signature(), job.signature())
@@ -1283,7 +1375,7 @@ class CheckpointStorageTests(unittest.TestCase):
         previous = self.store.load_document(self.store._job_path(saved["job_id"], saved["checkpoint"]))
         with job._connect() as connection:
             connection.execute("CREATE TABLE synthetic_checkpoint_noise(payload BLOB)")
-            connection.execute("INSERT INTO synthetic_checkpoint_noise VALUES (?)", (os.urandom(3*1024*1024),))
+            connection.execute("INSERT INTO synthetic_checkpoint_noise VALUES (?)", (os.urandom(9*1024*1024),))
         ensure = self.store._ensure_sqlite_chunk
         published = []
         def fail_second(path, raw, digest):
@@ -1302,6 +1394,32 @@ class CheckpointStorageTests(unittest.TestCase):
         repaired = self.store.checkpoint(latest, job, "resumed publication")
         self.assertNotEqual(repaired["checkpoint"], latest["checkpoint"])
         self.assertEqual(self.store.log_text(repaired), "resumed publication")
+
+    def test_deadline_between_chunks_preserves_verified_parent_and_resumes_published_chunks(self):
+        saved,job=self.saved()
+        with job._connect() as connection:
+            connection.execute("CREATE TABLE deadline_noise(payload BLOB)")
+            connection.execute("INSERT INTO deadline_noise VALUES (?)",(os.urandom(9*1024*1024),))
+        instant,published=[0.],[]
+        self.store.set_io_deadline(100,clock=lambda:instant[0])
+        ensure=self.store._ensure_sqlite_chunk
+        def first_chunk(path,raw,digest):
+            ensure(path,raw,digest)
+            published.append(path)
+            instant[0]=51
+        with patch.object(self.store,"_ensure_sqlite_chunk",side_effect=first_chunk):
+            with self.assertRaises(BackgroundError) as error:
+                self.store.checkpoint(saved,job,"incomplete")
+        self.assertEqual(error.exception.diagnostic,{"category":"deadline"})
+        self.assertEqual(len(published),1)
+        self.store.set_io_deadline()
+        latest=self.store.get_manifest(saved["job_id"])
+        self.assertEqual((latest["checkpoint"],latest["log"]),(saved["checkpoint"],saved["log"]))
+        self.assertEqual(self.store.log_text(latest),"original log")
+        count=self.http.put_paths.count(published[0])
+        repaired=self.store.checkpoint(latest,job,"resumed after deadline")
+        self.assertEqual(self.http.put_paths.count(published[0]),count)
+        self.assertEqual(self.store.log_text(repaired),"resumed after deadline")
 
     def test_legacy_trailing_data_truncation_and_expansion_budget_reject(self):
         import base64

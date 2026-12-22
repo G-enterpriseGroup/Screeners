@@ -189,12 +189,22 @@ def _unsupported() -> str:
     raise ValueError("Unverified strategy or uncapped/interim risk; no qualification")
 
 
+class ProbabilityRejected(ValueError):
+    """Exact canonical POP is below the requested scanner threshold."""
+
+    def __init__(self, pop: float, minimum_pop_percent: float):
+        self.pop = pop
+        self.minimum_pop_percent = minimum_pop_percent
+        super().__init__(f"POP below {minimum_pop_percent:g}%")
+
+
 def analyze(
     legs: Sequence[Leg], *, spot: float, atm_iv: float,
     valuation_time: datetime, settlement_time: datetime, pricing: str = "natural",
     fee_dollars: float = 0.0, slippage_dollars: float = 0.0,
     risk_free_rate: float = 0.0, dividend_yield: float = 0.0,
     assignment_free_only: bool = True,
+    minimum_pop_percent: float | None = None,
 ) -> Analysis:
     """Analyze exact quoted, same-expiration contracts; never fill absent quotes.
 
@@ -236,6 +246,7 @@ def analyze(
         valuation_time=valuation_time, settlement_time=settlement_time,
         multiplier=100, fee_dollars=fee_dollars, slippage_dollars=slippage_dollars,
         risk_free_rate=risk_free_rate, dividend_yield=dividend_yield,
+        **({"minimum_pop_percent": minimum_pop_percent} if minimum_pop_percent is not None else {}),
     )
     warnings = []
     if any(leg.action == "BUY" and leg.exercise_style == "AMERICAN" for leg in legs):
@@ -332,6 +343,7 @@ def evaluate_payoff(
     midpoint_debit: float | None = None,
     fee_dollars: float = 0.0, slippage_dollars: float = 0.0,
     risk_free_rate: float = 0.0, dividend_yield: float = 0.0,
+    minimum_pop_percent: float | None = None,
 ) -> Analysis:
     """Value an explicitly supplied premium; useful for historical fixed cases.
 
@@ -437,6 +449,15 @@ def evaluate_payoff(
                 else:
                     pop += cdf(max(low, min(high, zero))) - cdf(low)
         return max(0.0, min(1.0, pop))
+
+    if minimum_pop_percent is not None:
+        minimum = _finite(minimum_pop_percent, "minimum POP", minimum=0)
+        if minimum > 100:
+            raise ValueError("Minimum POP cannot exceed 100 percent")
+        screened_pop = probability(atm_iv)
+        # This is the same inclusive percentage comparison used by qualification.
+        if screened_pop * 100 + 1e-9 < minimum:
+            raise ProbabilityRejected(screened_pop, minimum)
 
     pop, ev, p_max_profit, p_max_loss = outcome(atm_iv)
     stress = tuple((label, probability(atm_iv * factor)) for label, factor in (

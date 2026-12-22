@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 
 from src import pop_lab_scan
 from src.pop_lab_data import OptionQuote
+from src.pop_lab_math import Analysis
 from src.pop_lab_scan import _reliability, _score, qualification, rescore, scan_page, scan_symbol
 from src.vertical_options import validate_vertical
 
@@ -913,6 +914,73 @@ class RankedSearchTests(unittest.TestCase):
             self.assertTrue(all(c.symbol == symbol for c in page.candidates))
             reached.add(page.symbol)
         self.assertEqual(len(reached), 503)
+
+
+
+
+class DeepProbabilityFastPathTests(unittest.TestCase):
+    def setUp(self):
+        helper=RankedSearchTests()
+        self.rows=helper.dense_rows(range(80,125,5))
+        self.settings=helper.settings(search_mode="Deep")
+
+    @staticmethod
+    def winners(page):
+        return {RankedSearchTests.identity(c):c for c in page.candidates if not c.reasons}
+
+    def test_exhaustive_small_matrix_keeps_every_complete_qualifier_and_analysis(self):
+        families=set()
+        screened=0
+        for pricing in ("Natural","Midpoint"):
+            for fee in (0,.65):
+                for threshold in (1,60,80,99):
+                    settings={**self.settings,"pricing":pricing,"fee_per_contract":fee,"min_pop":threshold}
+                    with self.subTest(pricing=pricing,fee=fee,threshold=threshold):
+                        full=scan_page("XSP",100,self.rows,VALUATION,settings,max_attempts=100000)
+                        fast=scan_page("XSP",100,self.rows,VALUATION,settings,max_attempts=100000,exact_pop_first=True)
+                        self.assertTrue(full.complete and fast.complete)
+                        self.assertEqual(self.winners(fast),self.winners(full))
+                        self.assertEqual((fast.attempted,fast.prefiltered,fast.evaluated,fast.contracts_analyzed),
+                                         (full.attempted,full.prefiltered,full.evaluated,full.contracts_analyzed))
+                        families.update(c.strategy for c in full.candidates)
+                        screened+=fast.probability_only
+                        for candidate in fast.candidates:
+                            self.assertIsInstance(candidate.analysis,Analysis)
+                            self.assertEqual(candidate.analysis,pop_lab_scan.analyze(candidate.legs,spot=candidate.spot,
+                                atm_iv=candidate.atm_iv,valuation_time=VALUATION,settlement_time=SETTLE,
+                                pricing=pricing.lower(),fee_dollars=sum(l.quantity for l in candidate.legs)*2*fee,
+                                assignment_free_only=False))
+        self.assertEqual(len(families),9)
+        self.assertGreater(screened,100)
+
+    def test_old_v1_v2_cursors_and_page_boundaries_keep_all_remaining_qualifiers(self):
+        for version in (1,2):
+            initial=scan_page("XSP",100,self.rows,VALUATION,self.settings,max_attempts=17)
+            cursor={**initial.next_cursor,"version":version}
+            expected=cursor
+            actual=cursor
+            while expected is not None:
+                full=scan_page("XSP",100,self.rows,VALUATION,self.settings,cursor=expected,max_attempts=23)
+                fast=scan_page("XSP",100,list(reversed(self.rows)),VALUATION,self.settings,cursor=actual,
+                               max_attempts=23,exact_pop_first=True)
+                self.assertEqual(self.winners(fast),self.winners(full))
+                self.assertEqual(fast.next_cursor,full.next_cursor)
+                self.assertEqual((fast.attempted,fast.prefiltered,fast.evaluated),(full.attempted,full.prefiltered,full.evaluated))
+                expected,actual=full.next_cursor,fast.next_cursor
+
+    def test_pop_off_and_ranked_fall_back_and_leg_policy_is_memoized_per_page(self):
+        for overrides in ({"min_pop_enabled":False},{"search_mode":"Ranked","ranked_version":1}):
+            settings={**self.settings,**overrides}
+            full=scan_page("XSP",100,self.rows,VALUATION,settings,max_attempts=100000)
+            fast=scan_page("XSP",100,self.rows,VALUATION,settings,max_attempts=100000,exact_pop_first=True)
+            self.assertEqual(fast,full)
+        with patch.object(pop_lab_scan,"_deep_leg_rejection",wraps=pop_lab_scan._deep_leg_rejection) as policy:
+            scan_page("XSP",100,self.rows,VALUATION,self.settings,max_attempts=100000)
+        self.assertLessEqual(policy.call_count,len(self.rows)*2)
+        changed=[replace(q,volume=None) for q in self.rows]
+        rejected=scan_page("XSP",100,changed,VALUATION,{**self.settings,"min_volume_enabled":True},
+                           max_attempts=100000,exact_pop_first=True)
+        self.assertFalse(rejected.candidates)
 
 
 if __name__ == "__main__":
