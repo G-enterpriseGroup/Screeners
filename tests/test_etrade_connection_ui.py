@@ -20,7 +20,10 @@ if not st.session_state.get('etrade_access_token'):
 def complete(*args):
     if args[4] != 'ABC123':
         raise ValueError('Invalid synthetic verifier')
-    return {'oauth_token': 'synthetic-access'}
+    count = st.session_state.get('exchange_count', 0) + 1
+    st.session_state['exchange_count'] = count
+    return {'oauth_token': 'synthetic-access' if count == 1 else 'synthetic-access-' + str(count),
+            'oauth_token_secret': 'synthetic-access-secret-' + str(count)}
 
 def renew():
     st.session_state['renew_count'] = st.session_state.get('renew_count', 0) + 1
@@ -44,6 +47,7 @@ render_compact_etrade_connection(
     clear_runtime=clear,
     refresh_accounts=lambda client: [],
 )
+st.caption('SYNTHETIC EXCHANGES // ' + str(st.session_state.get('exchange_count', 0)))
 """
 
 
@@ -96,7 +100,7 @@ render_compact_etrade_connection(
 
 
 class ETradeConnectionUiTest(unittest.TestCase):
-    def _recovery_app(self, *, direct_patch=False, preprimer=False):
+    def _recovery_app(self, *, direct_patch=False, preprimer=False, fixture=RECOVERY_FIXTURE):
         if direct_patch:
             button, link = st.button, st.link_button
             sentinel = object()
@@ -123,7 +127,65 @@ st.session_state['etrade_access_unlocked'] = True
 with patch('src.session_persistence._etrade_secret', side_effect=lambda name, default='': 'sandbox' if name == 'environment' else 'synthetic'), patch('src.etrade_client.begin_authorization', side_effect=begin):
     _prepare_direct_etrade_login()
 '''
-        return AppTest.from_string(RECOVERY_FIXTURE.replace('DIRECT_PATCH', install)).run()
+        return AppTest.from_string(fixture.replace('DIRECT_PATCH', install)).run()
+
+    def test_connected_session_can_reauthorize_without_discarding_old_pair_on_failure(self):
+        old = {'oauth_token':'synthetic-old', 'oauth_token_secret':'synthetic-old-secret', 'issued_at':123.0}
+        fixture = FIXTURE.replace("if not st.session_state.get('etrade_access_token'):",
+            "st.session_state.setdefault('etrade_access_token', " + repr(old) + ")\n"
+            "if not st.session_state.get('etrade_access_token'):", 1)
+        fixture = fixture.replace('\nrender_compact_etrade_connection(', '\nDIRECT_PATCH\nrender_compact_etrade_connection(', 1)
+        for direct in (False, True):
+            with self.subTest(direct_patch=direct):
+                app = self._recovery_app(direct_patch=direct,fixture=fixture)
+                self.assertFalse(app.text_input)
+                self.assertFalse(app.get('link_button'))
+                app.button(key='etrade_connect').click().run()
+                self.assertFalse(app.exception)
+                self.assertEqual(app.session_state['begin_count'],1)
+                self.assertEqual(app.session_state['etrade_access_token'],old)
+                links = [item for item in app.get('link_button') if item.proto.label == 'OPEN E*TRADE AUTHORIZATION']
+                self.assertEqual([item.proto.url for item in links],['https://example.invalid/'])
+                self.assertEqual(app.text_input(key='etrade_verifier').value,'')
+                app.text_input(key='etrade_verifier').set_value('wrong').run()
+                app.button(key='etrade_verify').click().run()
+                self.assertTrue(app.error)
+                self.assertEqual(app.session_state['etrade_access_token'],old)
+                self.assertEqual(app.session_state['begin_count'],1)
+                app.text_input(key='etrade_verifier').set_value('ABC123').run()
+                app.button(key='etrade_verify').click().run()
+                self.assertFalse(app.exception)
+                token = app.session_state['etrade_access_token']
+                self.assertEqual((token['oauth_token'],token['oauth_token_secret']),
+                                 ('synthetic-access','synthetic-access-secret-1'))
+                self.assertGreater(token['issued_at'],old['issued_at'])
+                self.assertNotIn('etrade_request',app.session_state)
+                self.assertFalse(app.text_input)
+                self.assertEqual(app.session_state.get('clear_count',0),0)
+
+    def test_used_reauthorization_request_recovers_without_removing_existing_pair(self):
+        old = {'oauth_token':'synthetic-old', 'oauth_token_secret':'synthetic-old-secret', 'issued_at':123.0}
+        fixture = "import streamlit as st\nst.session_state.setdefault('etrade_access_token', " + repr(old) + ")\n" + RECOVERY_FIXTURE
+        for direct in (False, True):
+            with self.subTest(direct_patch=direct):
+                app = self._recovery_app(direct_patch=direct,fixture=fixture)
+                app.text_input(key='etrade_verifier').set_value('OLD123').run()
+                app.button(key='etrade_verify').click().run()
+                self.assertFalse(app.exception)
+                self.assertEqual(app.session_state['etrade_access_token'],old)
+                self.assertEqual(app.session_state['etrade_request']['oauth_token'],'fresh-request')
+                self.assertEqual(app.session_state['begin_count'],1)
+                self.assertEqual(app.session_state['exchange_attempts'],[('used-request','OLD123')])
+                self.assertEqual(app.text_input(key='etrade_verifier').value,'')
+                links = [item for item in app.get('link_button') if item.proto.label == 'OPEN E*TRADE AUTHORIZATION']
+                self.assertEqual([item.proto.url for item in links],['https://example.invalid/fresh-request'])
+                app.run()
+                self.assertEqual(app.session_state['begin_count'],1)
+                self.assertEqual(len(app.session_state['exchange_attempts']),1)
+                app.text_input(key='etrade_verifier').set_value('FRESH123').run()
+                app.button(key='etrade_verify').click().run()
+                self.assertEqual(app.session_state['etrade_access_token']['oauth_token'],'synthetic-access')
+                self.assertNotIn('etrade_request',app.session_state)
 
     def test_connection_strip_buttons(self):
         app = AppTest.from_string(FIXTURE).run()
@@ -265,6 +327,21 @@ with patch('src.session_persistence._etrade_secret', side_effect=lambda name, de
         self.assertEqual(len(app.session_state['exchange_attempts']), 2)
         app.run()
         self.assertEqual(len(app.session_state['exchange_attempts']), 2)
+
+    def test_token_used_text_after_successful_exchange_does_not_restart_authorization(self):
+        fixture = RECOVERY_FIXTURE.replace('Synthetic account-read failure','HTTP 401 oauth_problem=token_used')
+        app = self._recovery_app(fixture=fixture)
+        app.text_input(key='etrade_verifier').set_value('OLD123').run()
+        app.button(key='etrade_verify').click().run()
+        app.session_state['fail_accounts'] = True
+        app.text_input(key='etrade_verifier').set_value('FRESH123').run()
+        app.button(key='etrade_verify').click().run()
+        self.assertFalse(app.exception)
+        self.assertTrue(app.error)
+        self.assertEqual(app.session_state['etrade_access_token']['oauth_token'],'synthetic-access')
+        self.assertNotIn('etrade_request',app.session_state)
+        self.assertEqual(app.session_state['begin_count'],1)
+        self.assertEqual(len(app.session_state['exchange_attempts']),2)
 
 
 if __name__ == "__main__":
