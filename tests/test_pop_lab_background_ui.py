@@ -107,6 +107,29 @@ class PopBackgroundUiTests(unittest.TestCase):
                 patch.object(ui,"_credentials",return_value=None),
                 patch.object(ScanJob,"advance",side_effect=AssertionError("UI must never advance a background checkpoint")))
 
+    def test_ranked_saved_run_labels_bounded_coverage_and_checkpoint_age(self):
+        ranked=start_job(["XSP"],{**SETTINGS,"scan_depth":"Deep","search_mode":"Ranked","ranked_version":1})
+        client=BatchClosingClient()
+        for _ in range(20):
+            summary=ranked.advance(client,max_reads=8,max_models=128,now=NOW)
+            if summary["state"].startswith("COMPLETE"):
+                break
+        self.assertTrue(summary["state"].startswith("COMPLETE"))
+        original=ranked.settings()
+        for status in ("running","complete"):
+            store=FakeStore(ranked,status=status)
+            store.manifest["checkpoint"]="cp1"
+            a,b,c,d=self._patches(store)
+            with a,b,c,d:
+                app=self._app()
+            self.assertFalse(app.exception,[repr(item) for item in app.exception])
+            self.assertTrue(any("RANKED //" in item.proto.text for item in app.get("progress")))
+            captions=" ".join(item.value for item in app.caption)
+            self.assertIn("RANKED COVERAGE",captions)
+            self.assertIn("not an exhaustive search",captions)
+            self.assertEqual("Results show the last verified checkpoint" in captions,status=="running")
+            self.assertEqual(ranked.settings(),original)
+
     def test_new_browser_session_restores_durable_run_without_rescanning(self):
         store = FakeStore(self.job)
         a,b,c,d = self._patches(store)

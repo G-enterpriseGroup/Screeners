@@ -56,7 +56,7 @@ DEFAULT_SETTINGS = {
     "refresh_seconds": 60, "auto_refresh": False, "fee_per_contract": 0.65,
     "slippage_per_contract": 0.0,
     "allow_closing": True,
-    "scan_depth": "Quick",
+    "scan_depth": "Deep", "search_mode": "Ranked", "ranked_version": 1,
     "universe_mode": "Selected watchlist",
 }
 STRATEGIES = (
@@ -106,6 +106,7 @@ def _clean_state(raw: Any) -> dict[str, Any]:
     settings["min_pop"] = max(1, min(99, int(settings["min_pop"])))
     settings["max_contracts"] = max(1, min(100, int(settings["max_contracts"])))
     settings["filter_policy_version"] = 2
+    settings["ranked_version"] = 1
     for key in ("min_dte", "max_dte", "min_oi", "max_spread", "max_abs_delta", "min_em_protection",
                 "credit_target", "debit_target"):
         settings[key] = None
@@ -136,7 +137,13 @@ def _clean_state(raw: Any) -> dict[str, Any]:
     if settings["pricing"] not in ("Natural", "Midpoint"):
         settings["pricing"] = "Natural"
     if settings["scan_depth"] not in ("Quick", "Deep"):
-        settings["scan_depth"] = "Quick"
+        settings["scan_depth"] = "Deep"
+    if "search_mode" not in supplied and supplied.get("scan_depth") in ("Quick", "Deep"):
+        settings["search_mode"] = "Deep"  # Retain an explicitly saved legacy depth.
+    if settings["search_mode"] not in ("Ranked", "Deep"):
+        settings["search_mode"] = "Ranked"
+    if settings["search_mode"] == "Ranked":
+        settings["scan_depth"] = "Deep"
     if settings["universe_mode"] not in SCAN_UNIVERSE_MODES:
         settings["universe_mode"] = "Selected watchlist"
     saved = raw.get("watchlists") if isinstance(raw.get("watchlists"), dict) else {}
@@ -299,6 +306,8 @@ def _criteria_caption(settings: dict[str, Any]) -> str:
             parts.append(f"{label} ≥ {value:g}")
     lower, upper = expiry_bounds(settings)
     dates = "All available unexpired expirations" if lower is None and upper is None else f"{lower}–{upper} DTE"
+    if settings.get("search_mode") == "Ranked":
+        parts.append("Ranked search · up to 64 model candidates/date · not exhaustive")
     return " · ".join([*parts, f"{settings.get('pricing', 'Natural')} prices", dates])
 
 
@@ -900,7 +909,9 @@ def _data_details(batches: list[Any], warnings: tuple[str, ...], research: list[
         return
     with st.expander("DATA DETAILS / SCAN COVERAGE", expanded=False):
         if coverage:
-            if coverage.get("depth") == "Quick":
+            if coverage.get("search_mode") == "Ranked":
+                st.caption("RANKED SEARCH // Every available eligible date remains in scope; prioritize up to 64 model candidates per date across supported strategies. Bounded combinations, not an exhaustive strike search.")
+            elif coverage.get("depth") == "Quick":
                 st.caption("Quick checks the earliest eligible expiration and up to 128 prioritized combinations per ticker. Other dates and remaining combinations are available in Deep.")
                 st.caption(f"QUICK LIMITED COVERAGE // {coverage.get('limited', 0):,} date cursors have remaining combinations; {coverage.get('deferred', 0):,} dates deferred to Deep. A Quick scan is not an exhaustive search.")
             else:
@@ -1226,6 +1237,11 @@ def _capture_results(job: ScanJob, summary: dict[str, Any], page: int = 1, *,
 
 def _progress_status(summary: dict[str, Any]) -> tuple[float, str]:
     fraction = summary["tickers_done"] / max(summary["requested"], 1)
+    if summary.get("search_mode") == "Ranked":
+        text = (f"RANKED // {summary['state']} // {summary['tickers_done']:,}/{summary['requested']:,} tickers checked"
+                f" // {summary['evaluated']:,} modeled // {summary['qualified']:,} matches"
+                f" // bounded combinations; not exhaustive // {summary['activity']}")
+        return fraction, text
     if summary.get("depth") == "Quick":
         status = summary["state"] if summary["state"].startswith("QUICK") else "QUICK // " + summary["state"]
         text = (f"{status} // {summary['tickers_done']:,}/{summary['requested']:,} tickers checked"
@@ -1327,10 +1343,15 @@ def render_pop_lab(client: Any, *, vault_key: str = "") -> None:
             st.session_state["_pop_active_execution"] = execution
         settings = _settings_controls(state["settings"])
         depth_generation = int(st.session_state.get("_pop_controls_generation", 0))
-        settings["scan_depth"] = st.radio("SEARCH DEPTH", ("Quick", "Deep"),
-            index=0 if settings["scan_depth"] == "Quick" else 1, horizontal=True,
+        search = "Ranked" if settings.get("search_mode") == "Ranked" else settings["scan_depth"]
+        search = st.radio("SEARCH DEPTH", ("Ranked", "Quick", "Deep"),
+            index=("Ranked", "Quick", "Deep").index(search), horizontal=True,
             key=f"pop_scan_depth_{depth_generation}")
-        if settings["scan_depth"] == "Quick":
+        settings["search_mode"] = "Ranked" if search == "Ranked" else "Deep"
+        settings["scan_depth"] = "Deep" if search == "Ranked" else search
+        if search == "Ranked":
+            st.caption("RANKED // Prioritize valid spreads and high-probability combinations, then verify them with the existing models. Up to 64 model candidates per eligible date; bounded search, not exhaustive.")
+        elif settings["scan_depth"] == "Quick":
             st.caption("QUICK // One eligible expiration and up to 128 prioritized combination checks per ticker. Limited coverage; choose Deep for the remaining dates and combinations.")
         else:
             st.caption("DEEP // All eligible dates and supported combinations from returned strikes. Broad lists take longer; results appear while work continues.")

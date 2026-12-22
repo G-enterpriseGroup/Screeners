@@ -766,5 +766,154 @@ class ModernFilterScanTests(unittest.TestCase):
         self.assertTrue(any("Option volume below 20" in item for item in qualification(one, legacy)))
 
 
+class RankedSearchTests(unittest.TestCase):
+    def settings(self, **overrides):
+        return {**BASE_SETTINGS, "filter_policy_version": 2, "min_pop": 80,
+                "max_risk": 800, "min_pop_enabled": True, "min_rr_enabled": False,
+                "max_risk_enabled": True, "min_volume_enabled": False,
+                "earnings_avoid_days_enabled": False, "strategy_enabled": True,
+                "assignment_free": False, "cash_only": False, "strategy": "Automatic",
+                "fee_per_contract": .65, "search_mode": "Ranked", "ranked_version": 1,
+                **overrides}
+
+    def dense_rows(self, strikes=range(60, 142, 2)):
+        """Synthetic uncrossed option marks, not observed prices or fills."""
+        rows = []
+        years = (SETTLE - VALUATION).total_seconds() / (365 * 86400)
+        scale = .224 * math.sqrt(years)
+        normal = lambda value: .5 * math.erfc(-value / math.sqrt(2))
+        for strike in strikes:
+            d1 = (math.log(100 / strike) + .5 * .224**2 * years) / scale
+            call = 100 * normal(d1) - strike * normal(d1-scale)
+            for kind, value, delta in (("CALL", call, normal(d1)),
+                                       ("PUT", call-100+strike, normal(d1)-1)):
+                rows.append(replace(quote(kind, strike, max(.001, value-.01), max(.002, value+.01)),
+                                    delta=delta))
+        return rows
+
+    @staticmethod
+    def identity(candidate):
+        return candidate.strategy, candidate.expiry, tuple(
+            (leg.action, leg.kind, leg.strike, leg.quantity, leg.osi_key) for leg in candidate.legs)
+
+    def test_ranked_caps_models_resumes_exactly_and_labels_limited_coverage(self):
+        rows = self.dense_rows()
+        settings = self.settings()
+        with patch.object(pop_lab_scan, "analyze", wraps=pop_lab_scan.analyze) as model:
+            whole = scan_page("XSP", 100, rows, VALUATION, settings, max_attempts=2000)
+        self.assertTrue(whole.complete)
+        self.assertEqual(model.call_count, 64)
+        self.assertEqual(whole.evaluated, 64)
+        self.assertTrue(any("RANKED LIMITED COVERAGE" in note for note in whole.diagnostics))
+        self.assertTrue(any("Other combinations are not searched" in note for note in whole.diagnostics))
+        self.assertFalse(any("Full-strike work complete" in note for note in whole.diagnostics))
+        merged, cursor, attempts = [], None, 0
+        with patch.object(pop_lab_scan, "analyze", wraps=pop_lab_scan.analyze) as model:
+            for _ in range(20):
+                page = scan_page("XSP", 100, rows, VALUATION, settings, cursor=cursor, max_attempts=7)
+                merged.extend(page.candidates); attempts += page.attempted
+                cursor = page.next_cursor
+                if page.complete:
+                    break
+                self.assertEqual(cursor["version"], 3)
+        self.assertTrue(page.complete)
+        self.assertEqual(attempts, 64)
+        self.assertEqual(model.call_count, 64)
+        self.assertEqual(tuple(merged), whole.candidates)
+        self.assertEqual(scan_page("XSP", 100, list(reversed(rows)), VALUATION,
+                                   settings, max_attempts=2000).candidates, whole.candidates)
+
+    def test_ranked_candidates_retain_exact_exhaustive_models_and_qualification(self):
+        rows = self.dense_rows(range(80, 122, 5))
+        settings = self.settings()
+        deep = scan_page("XSP", 100, rows, VALUATION,
+                         {**settings, "search_mode": "Deep"}, max_attempts=100000)
+        self.assertTrue(deep.complete)
+        expected = {self.identity(candidate): candidate for candidate in deep.candidates}
+        ranked = scan_page("XSP", 100, rows, VALUATION, settings, max_attempts=2000)
+        self.assertTrue(any(not candidate.reasons for candidate in ranked.candidates))
+        for candidate in ranked.candidates:
+            reference = expected[self.identity(candidate)]
+            self.assertEqual(candidate.analysis, reference.analysis)
+            self.assertEqual(candidate.legs, reference.legs)
+            self.assertEqual(candidate.quotes, reference.quotes)
+            self.assertEqual(candidate.reasons, reference.reasons)
+            self.assertIn("strike/combinations scope bounded", candidate.reliability_notes)
+
+    def test_ranked_diversity_missing_greeks_and_disabled_liquidity(self):
+        rows = [replace(q, delta=None, volume=None, open_interest=None) for q in self.dense_rows()]
+        page = scan_page("XSP", 100, rows, VALUATION, self.settings(), max_attempts=2000)
+        self.assertEqual(page.evaluated, 64)
+        self.assertEqual({candidate.strategy for candidate in page.candidates},
+            {"Bear call credit spread", "Bull put credit spread", "Bull call debit spread",
+             "Bear put debit spread", "Iron condor", "Iron butterfly", "Defined-risk butterfly",
+             "Long straddle", "Long strangle"})
+        verticals = [c for c in page.candidates if "spread" in c.strategy]
+        self.assertGreater(len({abs(c.legs[0].strike-c.legs[1].strike) for c in verticals}), 2)
+        self.assertTrue(any(max(leg.strike for leg in c.legs) < 100 for c in verticals))
+        self.assertTrue(any(min(leg.strike for leg in c.legs) > 100 for c in verticals))
+        self.assertTrue(all(candidate.net_greeks["delta"] is None for candidate in page.candidates))
+        with patch.object(pop_lab_scan, "analyze", wraps=pop_lab_scan.analyze) as model:
+            unavailable = scan_page("XSP", 100, rows, VALUATION,
+                                    self.settings(min_volume_enabled=True, min_volume=0), max_attempts=2000)
+        self.assertEqual(model.call_count, 0)
+        self.assertFalse(unavailable.candidates)
+
+    def test_ranked_single_strategy_roots_and_version_fences(self):
+        rows = self.dense_rows()
+        combined = [replace(q, symbol="SPX", root_symbol=root,
+                    settlement_time=SETTLE if root == "SPXW" else SETTLE.replace(hour=9, minute=30),
+                    osi_key=root+str(q.osi_key)) for root in ("SPX", "SPXW") for q in rows]
+        settings = self.settings(strategy="Iron condor")
+        with patch.object(pop_lab_scan, "analyze", wraps=pop_lab_scan.analyze) as model:
+            page = scan_page("SPX", 100, combined, VALUATION, settings, max_attempts=2000)
+        self.assertEqual(model.call_count, 64)
+        self.assertEqual({c.strategy for c in page.candidates}, {"Iron condor"})
+        self.assertEqual({c.quotes[0].root_symbol for c in page.candidates}, {"SPX", "SPXW"})
+        first = scan_page("XSP", 100, rows, VALUATION, settings, max_attempts=1)
+        self.assertEqual(first.next_cursor["version"], 3)
+        for changed in ({**settings, "search_mode": "Deep"}, {**settings, "min_pop": 90}):
+            with self.assertRaisesRegex(ValueError, "cursor does not match"):
+                scan_page("XSP", 100, rows, VALUATION, changed, cursor=first.next_cursor)
+        for version in (2, True):
+            with self.assertRaisesRegex(ValueError, "ranked search version"):
+                scan_page("XSP", 100, rows, VALUATION, {**settings, "ranked_version": version})
+
+    def test_ranked_preserves_actual_fixed_high_pop_condor_and_research_markers(self):
+        rows = [quote("PUT", 660, .08, .10), quote("PUT", 665, .35, .40),
+                quote("PUT", 706, 2.4, 2.5), quote("CALL", 706, 2.4, 2.5),
+                quote("CALL", 733, .45, .49), quote("CALL", 738, .17, .20)]
+        rows = [replace(q, research_only=True, quote_type="CLOSING") for q in rows]
+        result = scan_page("XSP", 706.62, rows, VALUATION,
+                           self.settings(strategy="Iron condor", fee_per_contract=0), max_attempts=2000)
+        candidate = next(c for c in result.candidates if [leg.strike for leg in c.legs] == [660, 665, 733, 738])
+        self.assertEqual(candidate.reasons, ())
+        self.assertGreaterEqual(candidate.analysis.pop, .85)
+        self.assertLess(candidate.analysis.pop, .90)
+        self.assertAlmostEqual(candidate.analysis.max_loss, 450)
+        self.assertTrue(candidate.research_only)
+        self.assertTrue(rescore(candidate, self.settings()).research_only)
+
+    def test_ranked_reaches_all_503_synthetic_tickers_and_each_returned_date(self):
+        dates = (EXPIRY, EXPIRY+timedelta(days=7))
+        base = [quote("PUT", 660, .08, .10), quote("PUT", 665, .35, .40),
+                quote("PUT", 706, 2.4, 2.5), quote("CALL", 706, 2.4, 2.5),
+                quote("CALL", 733, .45, .49), quote("CALL", 738, .17, .20)]
+        reached = set()
+        for index in range(503):
+            symbol = f"S{index:03}"
+            rows = [replace(q, symbol=symbol, root_symbol=symbol, expiration=expiry,
+                    settlement_time=SETTLE+timedelta(days=(expiry-EXPIRY).days),
+                    osi_key=f"{symbol}{expiry:%y%m%d}{q.kind}{q.strike}") for expiry in dates for q in base]
+            page = scan_page(symbol, 706.62, rows, VALUATION, self.settings(), max_attempts=2000)
+            self.assertTrue(page.complete)
+            self.assertEqual(page.contracts_analyzed, 12)
+            self.assertEqual({c.expiry for c in page.candidates}, set(dates))
+            self.assertLessEqual(page.evaluated, 128)
+            self.assertTrue(all(c.symbol == symbol for c in page.candidates))
+            reached.add(page.symbol)
+        self.assertEqual(len(reached), 503)
+
+
 if __name__ == "__main__":
     unittest.main()

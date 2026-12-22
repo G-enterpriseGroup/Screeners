@@ -166,6 +166,10 @@ class ScanJob:
                 FROM units""").fetchone()
             result = dict(units)
             depth = self._meta(connection, "depth") or "Deep"
+            ranked = (self._meta(connection, "settings") or {}).get("search_mode") == "Ranked"
+            result.update(search_mode="Ranked" if ranked else "Deep",
+                          combination_search_exhaustive=not ranked and depth == "Deep",
+                          ranked_limit=64 if ranked else None)
             quick_checked = states.get("QUICK CHECKED", 0) + states.get("FAILED", 0)
             result.update(requested=sum(states.values()), prepared=sum(states.values())-states.get("PENDING", 0),
                           tickers_done=(quick_checked if depth == "Quick" else states.get("COMPLETE", 0)+states.get("FAILED", 0)),
@@ -210,9 +214,15 @@ class ScanJob:
                 return []
             where, parameters = self._result_filter(qualified, symbol, strategy)
             if grouped:
-                sql = f"""SELECT payload FROM (SELECT *,ROW_NUMBER() OVER (
-                    PARTITION BY symbol,strategy,expiry ORDER BY {order}) AS position
-                    FROM results WHERE {where}) WHERE position=1 ORDER BY {order} LIMIT ? OFFSET ?"""
+                page_order = "page.score DESC,page.id" if qualified else "page.failure_count,page.score DESC,page.id"
+                sql = f"""WITH ranked AS (
+                    SELECT id,symbol,strategy,expiry,score,failure_count,ROW_NUMBER() OVER (
+                        PARTITION BY symbol,strategy,expiry ORDER BY {order}) AS position
+                    FROM results WHERE {where}), page AS (
+                    SELECT id,score,failure_count FROM ranked WHERE position=1
+                    ORDER BY {order} LIMIT ? OFFSET ?)
+                    SELECT results.payload FROM page JOIN results ON results.id=page.id
+                    ORDER BY {page_order}"""
             else:
                 sql = f"SELECT payload FROM results WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?"
             rows = connection.execute(sql, (*parameters, limit, max(0, int(offset)))).fetchall()

@@ -465,6 +465,35 @@ class PopLabJobTests(unittest.TestCase):
                     pop_lab_jobs._pack(reasons)))
         return job, records
 
+    def test_ranked_search_reuses_captured_sources_and_keeps_every_expiry(self):
+        client=RecordedClosingClient()
+        original=start_job(["XSP"],dict(SETTINGS))
+        self.complete(original,client)
+        before=list(client.calls)
+        ranked=start_job(["XSP"],{**SETTINGS,"scan_depth":"Deep","search_mode":"Ranked","ranked_version":1},previous=original)
+        summary=self.complete(ranked,client)
+        self.assertEqual(client.calls,before)
+        self.assertEqual((summary["requested"],summary["n"],summary["done"]),(1,len(EXPIRIES),len(EXPIRIES)))
+        self.assertEqual(summary["search_mode"],"Ranked")
+        self.assertEqual(summary["ranked_limit"],64)
+        self.assertFalse(summary["combination_search_exhaustive"])
+        self.assertLessEqual(summary["evaluated"],64*len(EXPIRIES))
+        self.assertEqual((summary["pending"],summary["active"]),(0,0))
+        self.assertTrue(ranked.query() or ranked.query(qualified=False))
+        self.assertFalse(any("Full-strike work complete" in note["reason"] for note in summary["coverage_notes"]))
+
+    def test_grouped_page_matches_legacy_sort_for_every_filter_and_offset(self):
+        job,_=self.ranked_query_fixture()
+        for qualified in (True,False):
+            order="score DESC,id" if qualified else "failure_count,score DESC,id"
+            for filters in ({},{"symbol":"XSP"},{"strategy":"Long straddle"},{"symbol":"MRUT","strategy":"Long straddle"}):
+                for offset in (0,1,2,10):
+                    where,parameters=job._result_filter(qualified,filters.get("symbol",""),filters.get("strategy",""))
+                    sql=f"SELECT payload FROM (SELECT *,ROW_NUMBER() OVER (PARTITION BY symbol,strategy,expiry ORDER BY {order}) AS position FROM results WHERE {where}) WHERE position=1 ORDER BY {order} LIMIT ? OFFSET ?"
+                    with job._connect() as connection:
+                        expected=[pop_lab_jobs._unpack(row[0]) for row in connection.execute(sql,(*parameters,2,offset))]
+                    self.assertEqual(job.query(qualified=qualified,grouped=True,limit=2,offset=offset,**filters),expected)
+
     def test_grouping_uses_global_ranked_groups_before_the_hundred_row_limit(self):
         job, records = self.ranked_query_fixture()
         flat = job.query()

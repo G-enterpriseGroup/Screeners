@@ -627,6 +627,11 @@ def scan_symbol(
 # RESUMABLE FULL-STRIKE WORK PAGES
 # ==============================
 _PRIORITY_LIMIT = 96
+RANKED_MODELS_PER_EXPIRY = 64
+_RANKED_FAMILIES = (("call_credit", 10), ("put_credit", 10),
+                    ("call_debit", 6), ("put_debit", 6), ("condor", 12),
+                    ("iron_fly", 4), ("call_fly", 4), ("put_fly", 4),
+                    ("straddle", 4), ("strangle", 4))
 
 
 def _pair_at(size: int, ordinal: int) -> tuple[int, int]:
@@ -952,6 +957,163 @@ def _deep_prefilter(name: str, quotes: tuple[Any, ...], sides: tuple[str, ...],
     return None
 
 
+def _ranked_pair_ranks(source: Sequence[Any], spot: float) -> tuple[int, ...]:
+    """Sample widths at every returned strike without constructing all pairs."""
+    strikes = [q.strike for q in source]
+    ranks = {}
+    for low, strike in enumerate(strikes):
+        targets = {low + width for width in (1, 2, 4, 8, 16, 32)}
+        targets.add(len(source) - 1)
+        for fraction in (.005, .01, .025):
+            high = bisect_left(strikes, strike + spot * fraction)
+            targets.update((high - 1, high))
+        for high in sorted(targets):
+            if low < high < len(source) and strike < strikes[high]:
+                ranks.setdefault(_pair_rank(len(source), low, high), None)
+    return tuple(ranks)
+
+
+def _ranked_interleave(groups):
+    active = deque(deque(group) for group in groups if group)
+    while active:
+        group = active.popleft()
+        yield group.popleft()
+        if group:
+            active.append(group)
+
+
+def _ranked_take(records, limit: int):
+    """Round-robin root/moneyness and width buckets, with stable quality ties."""
+    buckets = {}
+    for record in records:
+        root, moneyness, width = record[1]
+        buckets.setdefault((root, moneyness), {}).setdefault(width, []).append(record)
+    streams = []
+    for widths in buckets.values():
+        groups = sorted((sorted(group, key=lambda item: item[0]) for group in widths.values()),
+                        key=lambda group: group[0][0])
+        streams.append(tuple(_ranked_interleave(groups)))
+    streams.sort(key=lambda group: group[0][0])
+    return list(itertools.islice(_ranked_interleave(streams), limit))
+
+
+def _ranked_priority(spec, unit, spot: float, valuation_time: datetime, settings):
+    """A quote/moneyness heuristic only; final POP always comes from analyze."""
+    quotes, sides, quantities = spec
+    years = max(0., (unit["settlement"] - valuation_time).total_seconds() / (365 * 86400))
+    scale = max(.01, spot * sum(unit["atm_pair"]) / 2 * math.sqrt(years))
+    shorts = [q for q, side in zip(quotes, sides) if side == "SELL"]
+    credit = "credit" in unit["name"].lower() or unit["name"] in {"Iron condor", "Iron butterfly"}
+    observations = [_finite(_value(q, "delta")) for q in (shorts if credit else quotes[:1])]
+    if observations and all(value is not None for value in observations):
+        priority = min(1 - min(abs(value), 1) if credit else min(abs(value), 1)
+                       for value in observations)
+    elif shorts and credit:
+        distance = min((spot - q.strike if q.kind == "PUT" else q.strike - spot) / scale for q in shorts)
+        priority = .5 + .5 * math.tanh(distance)
+    else:
+        direction = spot - quotes[0].strike if quotes[0].kind == "CALL" else quotes[0].strike - spot
+        priority = .5 + .5 * math.tanh(direction / scale)
+    center = sum(q.strike for q in (shorts or quotes)) / len(shorts or quotes)
+    width = max(q.strike for q in quotes) - min(q.strike for q in quotes)
+    midpoint = str(settings.get("pricing", "Natural")).lower() == "midpoint"
+    premium = sum((1 if side == "BUY" else -1) * quantity *
+                  ((q.bid + q.ask) / 2 if midpoint else q.ask if side == "BUY" else q.bid)
+                  for q, side, quantity in zip(quotes, sides, quantities))
+    fees = sum(quantities) * (2 * float(settings.get("fee_per_contract", .65) or 0) +
+                             float(settings.get("slippage_per_contract", 0) or 0))
+    positive_credit = not credit or -premium * 100 > fees
+    identity = tuple((str(q.root_symbol), q.kind, q.strike, str(q.osi_key), side, quantity)
+                     for q, side, quantity in zip(quotes, sides, quantities))
+    key = (-int(positive_credit), -priority, -_execution(quotes), -_liquidity(quotes),
+           abs(center - spot) / scale, width, identity)
+    bucket = (str(quotes[0].root_symbol), bisect_right((-2., -1., -.5, 0., .5, 1., 2.),
+                                                   (center - spot) / scale),
+              bisect_right((.1, .25, .5, 1., 2.), width / scale))
+    return key, bucket
+
+
+def _ranked_seed_ranks(unit, spot: float, valuation_time: datetime, settings):
+    puts, calls, family = unit["puts"], unit["calls"], unit["family"]
+    call_strikes = [q.strike for q in calls]
+    if family in {"call_debit", "call_credit", "call_fly", "put_debit", "put_credit", "put_fly"}:
+        return _ranked_pair_ranks(calls if family.startswith("call") else puts, spot)
+    if family == "straddle":
+        return range(len(unit["shared"]))
+    if family == "strangle":
+        ranks = {}
+        anchors = sorted({0, len(calls)//4, len(calls)//2, 3*len(calls)//4, len(calls)-1,
+                          *_near_indices(calls, spot, 5)})
+        for i, put in enumerate(puts):
+            nearest = bisect_right(call_strikes, put.strike)
+            for j in (*anchors, nearest, nearest + 1):
+                if 0 <= j < len(calls) and put.strike < calls[j].strike:
+                    ranks.setdefault(i * len(calls) + j, None)
+        return tuple(ranks)
+    if family == "condor":
+        pools = []
+        for source, name in ((unit["otm_puts"], "Bull put credit spread"),
+                             (unit["otm_calls"], "Bear call credit spread")):
+            records = []
+            for rank in _ranked_pair_ranks(source, spot):
+                i, j = _pair_at(len(source), rank)
+                pair = (source[i], source[j]) if source[i].kind == "PUT" else (source[j], source[i])
+                spec = pair, ("BUY", "SELL"), (1, 1)
+                key, bucket = _ranked_priority(spec, {**unit, "name": name}, spot, valuation_time, settings)
+                records.append((key, bucket, rank))
+            pools.append(_ranked_take(records, 24))
+        call_count = len(unit["otm_calls"]) * (len(unit["otm_calls"]) - 1) // 2
+        return tuple(p[2] * call_count + c[2] for p, c in itertools.product(*pools))
+    ranks = {}
+    for block, (_, _, lower_count, upper_start) in enumerate(unit["fly_blocks"]):
+        start = unit["fly_ends"][block - 1] if block else 0
+        center = puts[unit["fly_blocks"][block][0]].strike
+        lower_indices = {lower_count - width for width in (1, 2, 4, 8, 16, 32)} | {0}
+        for lower in sorted(lower_indices):
+            if not 0 <= lower < lower_count:
+                continue
+            same_width = bisect_left(call_strikes, 2 * center - puts[lower].strike)
+            for upper in {upper_start, same_width - 1, same_width, len(calls)-1}:
+                if upper_start <= upper < len(calls):
+                    ranks.setdefault(start + lower * (len(calls)-upper_start) + upper-upper_start, None)
+    return tuple(ranks)
+
+
+def _ranked_units(units, spot: float, valuation_time: datetime, settings):
+    by_expiry, rejected = {}, Counter()
+    available = sum(unit["count"] for unit in units)
+    for unit in units:
+        for ordinal in _ranked_seed_ranks(unit, spot, valuation_time, settings):
+            spec = _deep_spec(unit, ordinal)
+            if spec is None:
+                continue
+            reason = _deep_prefilter(unit["name"], *spec, settings)
+            if reason:
+                rejected[reason] += 1
+                continue
+            key, bucket = _ranked_priority(spec, unit, spot, valuation_time, settings)
+            by_expiry.setdefault(unit["expiry"], {}).setdefault(unit["family"], []).append((key, bucket, (unit, spec)))
+    selected = []
+    for families in by_expiry.values():
+        pools = {family: deque(_ranked_take(records, RANKED_MODELS_PER_EXPIRY)) for family, records in families.items()}
+        chosen = []
+        for family, limit in _RANKED_FAMILIES:
+            pool = pools.get(family, deque())
+            chosen.extend(pool.popleft() for _ in range(min(limit, len(pool))))
+        active = [pools[family] for family, _ in _RANKED_FAMILIES if pools.get(family)]
+        chosen.extend(itertools.islice(_ranked_interleave(active), RANKED_MODELS_PER_EXPIRY-len(chosen)))
+        grouped = {}
+        for _, _, (unit, spec) in chosen:
+            identity = (unit["expiry"], unit["settlement"], spec[0][0].root_symbol, unit["family"])
+            if identity not in grouped:
+                grouped[identity] = {**unit, "ranked_specs": []}
+            grouped[identity]["ranked_specs"].append(spec)
+        selected.extend({**unit, "count": len(unit["ranked_specs"])} for unit in grouped.values())
+    diagnostics = [f"RANKED LIMITED COVERAGE // Selected {sum(u['count'] for u in selected)} candidates from {available} structural slots; at most {RANKED_MODELS_PER_EXPIRY} exact models per expiration. Other combinations are not searched."]
+    diagnostics.extend(f"Ranked preselection excluded {count} sampled seeds: {reason}" for reason, count in sorted(rejected.items()))
+    return selected, diagnostics
+
+
 def scan_page(symbol: str, spot: float, rows: Sequence[Any], valuation_time: datetime,
               settings: dict[str, Any], *, cursor: dict[str, Any] | None = None,
               max_attempts: int = 500) -> ScanPage:
@@ -969,12 +1131,22 @@ def scan_page(symbol: str, spot: float, rows: Sequence[Any], valuation_time: dat
     value = _finite(spot)
     if not symbol or value is None or value <= 0:
         return ScanPage((), None, 0, 0, 0, 0, ("Underlying quote unavailable",), (), True, symbol)
+    search_mode = settings.get("search_mode", "Deep")
+    if search_mode not in {"Deep", "Ranked"}:
+        raise ValueError("Unsupported search mode")
+    ranked = search_mode == "Ranked"
+    if ranked and (type(settings.get("ranked_version", 1)) is not int or settings.get("ranked_version", 1) != 1):
+        raise ValueError("Unsupported ranked search version")
     units, valid, diagnostics, contract_rejections = _deep_units(rows, value, valuation_time, settings)
+    if ranked:
+        units, ranked_diagnostics = _ranked_units(units, value, valuation_time, settings)
+        diagnostics = [note for note in diagnostics if not note.startswith("Iron condors cover every returned")]
+        diagnostics.extend(ranked_diagnostics)
     signature = hashlib.sha256(json.dumps((symbol, value, valuation_time.isoformat(), settings,
         [repr(row) for row in valid]), sort_keys=True, default=str).encode()).hexdigest()
-    cursor_version = cursor.get("version") if isinstance(cursor, dict) else 2
+    cursor_version = cursor.get("version") if isinstance(cursor, dict) else 3 if ranked else 2
     if cursor is not None:
-        if (not isinstance(cursor, dict) or cursor_version not in (1, 2) or cursor.get("scope") != signature
+        if (not isinstance(cursor, dict) or cursor_version not in ((3,) if ranked else (1, 2)) or cursor.get("scope") != signature
                 or not isinstance(cursor.get("positions"), list) or len(cursor["positions"]) != len(units)
                 or any(type(n) is not int or not 0 <= n <= unit["count"] for n, unit in zip(cursor["positions"], units))
                 or type(cursor.get("next")) is not int or not 0 <= cursor["next"] < max(1, len(units))):
@@ -984,7 +1156,8 @@ def scan_page(symbol: str, spot: float, rows: Sequence[Any], valuation_time: dat
     else:
         positions, start = [0] * len(units), 0
     if cursor is None:
-        diagnostics.append("Search order checks near-spot and varied-width combinations first; all remaining combinations stay queued")
+        diagnostics.append("Ranked search checks a diverse bounded candidate pool; omitted combinations are not queued" if ranked else
+                           "Search order checks near-spot and varied-width combinations first; all remaining combinations stay queued")
         diagnostics.extend(f"{count} contracts excluded before combinations: {reason}"
                            for reason, count in sorted(contract_rejections.items()))
     active = deque(i for i in (*range(start, len(units)), *range(start)) if positions[i] < units[i]["count"])
@@ -994,7 +1167,7 @@ def scan_page(symbol: str, spot: float, rows: Sequence[Any], valuation_time: dat
     while active and attempted < max_attempts:
         index = active.popleft()
         unit = units[index]
-        spec = _deep_spec(unit, positions[index], prioritized=cursor_version == 2)
+        spec = unit["ranked_specs"][positions[index]] if ranked else _deep_spec(unit, positions[index], prioritized=cursor_version == 2)
         positions[index] += 1
         attempted += 1
         if positions[index] < unit["count"]:
@@ -1026,7 +1199,7 @@ def scan_page(symbol: str, spot: float, rows: Sequence[Any], valuation_time: dat
             continue
         evaluated += 1
         liquidity, execution = _liquidity(quotes), _execution(quotes)
-        reliability, notes = _reliability(quotes, unit["atm_pair"], valuation_time, bounded=False)
+        reliability, notes = _reliability(quotes, unit["atm_pair"], valuation_time, bounded=ranked)
         assignment = any(leg.action == "SELL" and leg.exercise_style == "AMERICAN" for leg in legs)
         research = assignment or any(_value(q, "research_only", False) for q in quotes)
         research_reasons = (("American short options: expiration-only payoff; early assignment/interim losses are not bounded",)
@@ -1043,7 +1216,9 @@ def scan_page(symbol: str, spot: float, rows: Sequence[Any], valuation_time: dat
     complete = not active
     next_cursor = None if complete else {"version": cursor_version, "scope": signature,
                                          "positions": positions, "next": active[0]}
-    diagnostics.append("Full-strike work complete" if complete else "Full-strike work in progress; resume the returned cursor")
+    diagnostics.append(("Ranked candidate pool complete; limited, non-exhaustive coverage" if complete else
+                        "Ranked candidate pool in progress; resume the returned cursor") if ranked else
+                       "Full-strike work complete" if complete else "Full-strike work in progress; resume the returned cursor")
     return ScanPage(tuple(candidates), next_cursor, attempted, prefiltered, evaluated, len(valid),
                     tuple(diagnostics), tuple(sorted(rejected.items())), complete, symbol,
                     tuple(sorted(contract_rejections.items())) if cursor is None else ())

@@ -194,6 +194,8 @@ def render_background_scan(client: Any, state: dict, symbols: list[str], *, vaul
             status = ("QUICK COMPLETE // LIMITED COVERAGE" if latest["status"] == "complete" else "QUICK // " + status)
         if latest.get("kind") == "recorded_comparison":
             status = "RECORDED // " + status
+        if summary.get("search_mode") == "Ranked":
+            status = "RANKED // " + status
         text = (f"{status} // {summary.get('tickers_done', 0):,}/{summary.get('requested', len(symbols)):,} tickers"
                 f" // {summary.get('evaluated', 0):,} modeled // {summary.get('qualified', 0):,} matches")
         st.progress(min(1., max(0., fraction)), text=text)
@@ -208,6 +210,10 @@ def render_background_scan(client: Any, state: dict, symbols: list[str], *, vaul
 
     progress()
     manifest = local["manifest"]
+    if (manifest.get("summary") or {}).get("search_mode") == "Ranked":
+        st.caption("RANKED COVERAGE // Up to 64 model candidates per captured eligible date; not an exhaustive search of all combinations.")
+    if manifest.get("status") in _ACTIVE and manifest.get("checkpoint"):
+        st.caption("Results show the last verified checkpoint. Large scans save less often to avoid repeated uploads; the worker continues between saves. Stop & Save asks the worker to finish its current step and save.")
     recorded_source = manifest.get("recorded_source") if manifest.get("kind") == "recorded_comparison" else None
     if recorded_source:
         st.caption("RECORDED CLOSING COMPARISON // NOT LIVE // Comparison criteria applied to captured quotes and original model timestamps from source run "
