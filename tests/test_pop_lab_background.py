@@ -1195,15 +1195,88 @@ class CheckpointStorageTests(unittest.TestCase):
         self.http.files[pointer] = record
 
     def test_oversize_aggregate_is_rejected_before_chunk_reads_or_writes(self):
+        from src import pop_lab_background as background
+        self.assertEqual(background._CHECKPOINT_SQLITE_LIMIT, 512*1024*1024)
         path = Path(self.directory.name)/"oversize.sqlite"
-        with path.open("wb") as target: target.truncate(150_000_001)
+        with path.open("wb") as target: target.truncate(background._CHECKPOINT_SQLITE_LIMIT+1)
         calls = len(self.http.calls)
         with self.assertRaisesRegex(BackgroundError, "aggregate size"):
             self.store._publish_sqlite_checkpoint(path)
         with self.assertRaises(ValueError):
-            self.store._restore_sqlite_checkpoint({"format": "pop-lab-sqlite-chunks-v1", "bytes": 150_000_001},
+            self.store._restore_sqlite_checkpoint({"format": "pop-lab-sqlite-chunks-v1", "bytes": background._CHECKPOINT_SQLITE_LIMIT+1},
                                                   Path(self.directory.name)/"bad.sqlite")
         self.assertEqual(len(self.http.calls), calls)
+
+    def test_real_sqlite_above_previous_aggregate_cap_roundtrips_without_whole_file_reads(self):
+        saved, job = self.saved(closing=True)
+        original = deepcopy(self.http.files[self.store._job_path(saved["job_id"], saved["checkpoint"])])
+        before_rows = job.query()
+        before_near = job.query(qualified=False)
+        with job._connect() as connection:
+            connection.execute("CREATE TABLE capacity_fixture(payload BLOB)")
+            connection.execute("INSERT INTO capacity_fixture VALUES (zeroblob(?))", (151_000_000,))
+        connection.close()
+        sizes = []
+        ensure = self.store._ensure_sqlite_chunk
+        def bounded_chunk(path, raw, digest):
+            sizes.append(len(raw))
+            self.assertLessEqual(len(raw), 1024*1024)
+            return ensure(path, raw, digest)
+        with patch.object(Path, "read_bytes", side_effect=AssertionError("Whole-file reads are forbidden")), \
+             patch.object(self.store, "_ensure_sqlite_chunk", side_effect=bounded_chunk):
+            updated = self.store.checkpoint(saved, job, "large streamed checkpoint", status="partial")
+            descriptor = self.store.load_document(self.store._job_path(updated["job_id"], updated["checkpoint"]))["sqlite"]
+            restored = self.track(self.store.restore_job(updated))
+            self.assertEqual(self.digest(restored.path), descriptor["sha256"])
+        self.assertGreater(descriptor["bytes"], 150_000_000)
+        self.assertLess(descriptor["bytes"], 512*1024*1024)
+        self.assertEqual(descriptor["chunk_bytes"], 1024*1024)
+        self.assertEqual(len(descriptor["chunks"]), (descriptor["bytes"]+1024*1024-1)//(1024*1024))
+        self.assertEqual(max(sizes), 1024*1024)
+        self.assertLess(max(self.http.put_sizes), 3_000_000)
+        for key in ("job_id", "settings", "symbols", "signature", "scan_signature"):
+            self.assertEqual(updated[key], saved[key])
+        self.assertEqual(restored.signature(), job.signature())
+        self.assertEqual(restored.query(), before_rows)
+        self.assertEqual(restored.query(qualified=False), before_near)
+        with restored._connect() as connection:
+            self.assertEqual(connection.execute("SELECT length(payload) FROM capacity_fixture").fetchone()[0], 151_000_000)
+            self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+        self.assertEqual(self.http.files[self.store._job_path(saved["job_id"], saved["checkpoint"])], original)
+
+    def test_scaled_exact_aggregate_boundary_legacy_and_overcap_preserve_manifest(self):
+        import base64
+        import zlib
+        saved, job = self.saved()
+        size = 2*1024*1024
+        boundary = Path(self.directory.name)/"boundary.sqlite"
+        with boundary.open("wb") as target:
+            target.truncate(size)
+        with patch("src.pop_lab_background._CHECKPOINT_SQLITE_LIMIT", size):
+            descriptor = self.store._publish_sqlite_checkpoint(boundary)
+            self.assertEqual(descriptor["bytes"], size)
+            restored = Path(self.directory.name)/"boundary-restored.sqlite"
+            self.store._restore_sqlite_checkpoint(descriptor, restored)
+            self.assertEqual(self.digest(boundary), self.digest(restored))
+            packed = base64.b64encode(zlib.compress(b"x"*size)).decode()
+            self.store._restore_sqlite_checkpoint(packed, restored)
+            self.assertEqual(self.digest(restored), hashlib.sha256(b"x"*size).hexdigest())
+            before = len(self.http.calls)
+            for value in ({**descriptor, "bytes": size+1}, base64.b64encode(zlib.compress(b"x"*(size+1))).decode()):
+                with self.assertRaises(ValueError):
+                    self.store._restore_sqlite_checkpoint(value, restored)
+            self.assertEqual(len(self.http.calls), before)
+            with job._connect() as connection:
+                connection.execute("CREATE TABLE over_capacity_fixture(payload BLOB)")
+                connection.execute("INSERT INTO over_capacity_fixture VALUES (zeroblob(?))", (size+1,))
+            before = len(self.http.calls)
+            with self.assertRaisesRegex(BackgroundError, "aggregate size"):
+                self.store.checkpoint(saved, job, "must not publish")
+            self.assertEqual(len(self.http.calls), before)
+        latest = self.store.get_manifest(saved["job_id"])
+        for key in ("checkpoint", "log", "generation", "signature", "scan_signature", "settings"):
+            self.assertEqual(latest[key], saved[key])
+        self.assertEqual(self.store.log_text(latest), "original log")
 
     def test_partial_chunk_publication_does_not_move_checkpoint_or_log_pointer(self):
         saved, job = self.saved()

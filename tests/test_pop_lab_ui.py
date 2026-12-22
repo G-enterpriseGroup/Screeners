@@ -999,6 +999,7 @@ class PopLabUiTests(unittest.TestCase):
         self.assertNotIn('<script>', markup)
         self.assertIn('.pop-scan-activity .pop-scan-ring', markup)
         self.assertIn('currentColor', markup)
+        self.assertIn('border-radius:50%!important', markup)
         self.assertIn('prefers-reduced-motion:reduce', markup)
         self.assertIn('animation:none', markup)
 

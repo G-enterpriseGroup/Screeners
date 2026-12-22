@@ -1243,7 +1243,7 @@ def _scan_activity(active: bool, label: str) -> None:
         return
     st.html("""<style>
 .pop-scan-activity{display:flex;align-items:center;gap:.4em}
-.pop-scan-activity .pop-scan-ring{display:inline-block;width:.8em;height:.8em;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;flex:none;animation:pop-scan-rotate .8s linear infinite}
+.pop-scan-activity .pop-scan-ring{display:inline-block;width:.8em;height:.8em;border:2px solid currentColor;border-right-color:transparent;border-radius:50%!important;flex:none;animation:pop-scan-rotate .8s linear infinite}
 @keyframes pop-scan-rotate{to{transform:rotate(360deg)}}
 @media(prefers-reduced-motion:reduce){.pop-scan-activity .pop-scan-ring{animation:none}}
 </style><div class="pop-scan-activity" role="status" aria-live="polite"><span class="pop-scan-ring" aria-hidden="true"></span><span>""" + html.escape(str(label)) + "</span></div>")
