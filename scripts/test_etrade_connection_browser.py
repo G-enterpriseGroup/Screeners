@@ -12,6 +12,7 @@ import urllib.request
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import WebDriverWait
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -80,6 +81,28 @@ def main():
             verify.click()
             wait.until(lambda d: "CONNECTED" in d.find_element(By.CSS_SELECTOR, '[data-testid="stApp"]').text)
             print("PASS: clipboard paste, native input update, enabled verification, equal-width row, synthetic connection")
+            wait.until(lambda d: "SYNTHETIC EXCHANGES // 1" in d.find_element(By.TAG_NAME, "body").text)
+            driver.find_element(By.CSS_SELECTOR, '.st-key-etrade_connect button').click()
+            authorization = wait.until(lambda d: d.find_element(By.XPATH, "//a[contains(.,'OPEN E*TRADE AUTHORIZATION')]"))
+            assert authorization.get_attribute("href") == "https://example.invalid/"
+            verifier = wait.until(lambda d: d.find_element(By.CSS_SELECTOR, 'input[placeholder="Enter the code shown by E*TRADE"]'))
+            assert verifier.get_attribute("value") == ""
+            assert "E*TRADE API // CONNECTED" in driver.find_element(By.TAG_NAME, "body").text
+            verifier.send_keys("wrong", Keys.TAB)
+            wait.until(lambda d: d.find_element(By.CSS_SELECTOR, '.st-key-etrade_verify button').is_enabled())
+            driver.find_element(By.CSS_SELECTOR, '.st-key-etrade_verify button').click()
+            wait.until(lambda d: "Invalid synthetic verifier" in d.find_element(By.TAG_NAME, "body").text)
+            assert "E*TRADE API // CONNECTED" in driver.find_element(By.TAG_NAME, "body").text
+            assert "SYNTHETIC EXCHANGES // 1" in driver.find_element(By.TAG_NAME, "body").text
+            verifier = driver.find_element(By.CSS_SELECTOR, 'input[placeholder="Enter the code shown by E*TRADE"]')
+            verifier.send_keys(Keys.CONTROL, "a", Keys.NULL, "ABC123", Keys.TAB)
+            wait.until(lambda d: d.find_element(By.CSS_SELECTOR, '.st-key-etrade_verify button').is_enabled())
+            driver.find_element(By.CSS_SELECTOR, '.st-key-etrade_verify button').click()
+            wait.until(lambda d: "SYNTHETIC EXCHANGES // 2" in d.find_element(By.TAG_NAME, "body").text)
+            wait.until(lambda d: not d.find_elements(By.CSS_SELECTOR, 'input[placeholder="Enter the code shown by E*TRADE"]'))
+            assert not driver.find_elements(By.CSS_SELECTOR, 'input[placeholder="Enter the code shown by E*TRADE"]')
+            assert "E*TRADE API // CONNECTED" in driver.find_element(By.TAG_NAME, "body").text
+            print("PASS: connected authorization link/code, failed verifier retains old session, new pair replaces it only after success")
         finally:
             if driver is not None:
                 driver.quit()

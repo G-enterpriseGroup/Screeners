@@ -127,7 +127,7 @@ def render_compact_etrade_connection(
         st.warning(str(recovery_notice))
 
     request = st.session_state.get("etrade_request")
-    if not request or connected:
+    if not request:
         return
 
     with st.container(border=True):
@@ -135,6 +135,7 @@ def render_compact_etrade_connection(
             '<div class="etrade-oauth-v3-head"><span>COMPLETE E*TRADE AUTHORIZATION</span><span>OAUTH</span></div>',
             unsafe_allow_html=True,
         )
+        st.link_button("OPEN E*TRADE AUTHORIZATION", request["authorization_url"], width="stretch")
         code_col, paste_col, verify_col = st.columns([5.4, .85, .85], gap="small", vertical_alignment="bottom")
         with code_col:
             verifier = st.text_input(
@@ -182,6 +183,7 @@ def render_compact_etrade_connection(
             )
 
         if verify_clicked:
+            exchange_completed = False
             try:
                 token = complete_authorization(
                     consumer_key,
@@ -191,6 +193,7 @@ def render_compact_etrade_connection(
                     verifier,
                     environment,
                 )
+                exchange_completed = True
                 token["issued_at"] = time.time()
                 st.session_state["etrade_access_token"] = token
                 st.session_state.pop("_etrade_auth_recovery_notice", None)
@@ -199,7 +202,7 @@ def render_compact_etrade_connection(
                 refresh_accounts(live_client_factory())
                 st.rerun()
             except etrade_error_type as exc:
-                if "oauth_problem=token_used" in str(exc).lower() and not st.session_state.get("etrade_access_token"):
+                if "oauth_problem=token_used" in str(exc).lower() and not exchange_completed:
                     st.session_state.pop("etrade_request", None)
                     st.session_state.pop("_raj_direct_etrade_auth_ready", None)
                     st.session_state.pop("_raj_direct_etrade_auth_error", None)
