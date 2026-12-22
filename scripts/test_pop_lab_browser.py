@@ -106,6 +106,7 @@ if "_pop_batches" not in st.session_state:
     st.session_state["_pop_loaded"] = {"XSP": LoadedSymbol(
         "XSP", 706.62, tuple(quotes), (expiry,), (), now, spot, (), True)}
 ui.render_pop_lab(NoBroker(), vault_key="pop-browser-fixture")
+ui._scan_activity(True, "SCANNING FIXTURE")
 if st.button("RUNNING TOOLBAR TEST", key="fixture_running_toolbar"):
     import time as _time
     _time.sleep(8)
@@ -179,9 +180,22 @@ def main() -> int:
                     WebDriverWait(driver, 20).until(open_panel)
                 assert driver.find_element(By.CSS_SELECTOR, 'input[aria-label="CUSTOM POP %"]').get_attribute('value') == '80'
                 assert float(driver.find_element(By.CSS_SELECTOR, 'input[aria-label="MAX RISK $"]').get_attribute('value')) == 800
+                deep = driver.find_element(By.XPATH, "//label[.//input[@type='radio']][contains(.,'Deep')]//input")
+                assert deep.is_selected()
                 ranked = driver.find_element(By.XPATH, "//label[.//input[@type='radio']][contains(.,'Ranked')]//input")
-                assert ranked.is_selected()
-                assert "bounded search, not exhaustive" in driver.find_element(By.TAG_NAME, "body").text
+                assert not ranked.is_selected()
+                assert "DEEP // All eligible dates" in driver.find_element(By.TAG_NAME, "body").text
+                ring = driver.find_element(By.CSS_SELECTOR, '.pop-scan-activity .pop-scan-ring')
+                activity = driver.execute_script("""
+                    const style=getComputedStyle(arguments[0]),box=arguments[0].getBoundingClientRect();
+                    return {name:style.animationName,state:style.animationPlayState,
+                        radius:style.borderRadius,width:box.width,height:box.height,
+                        reduced:matchMedia('(prefers-reduced-motion: reduce)').matches};
+                """, ring)
+                assert activity['width'] > 0 and activity['height'] > 0 and activity['radius'] == '50%', activity
+                assert activity['name'] == ('none' if activity['reduced'] else 'pop-scan-rotate'), activity
+                if not activity['reduced']:
+                    assert activity['state'] == 'running', activity
                 for removed in ('MIN DTE','MAX DTE','MIN OPEN INTEREST','MAX SPREAD $','MAX |NET DELTA|',
                                 'MIN MOVE PROTECTION %','CREDIT PROFIT TARGET %','DEBIT PROFIT TARGET %'):
                     assert not driver.find_elements(By.CSS_SELECTOR, 'input[aria-label="'+removed+'"]'), removed

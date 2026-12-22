@@ -44,6 +44,20 @@ def _forget_checkpoint(state: dict, new_job=None) -> None:
     state.pop("log", None)
 
 
+def _action_bar():
+    st.html("""<style>
+      .st-key-pop_background_actions [data-testid="stHorizontalBlock"]{align-items:stretch}
+      .st-key-pop_background_actions button{width:100%;min-height:2.75rem;height:100%;white-space:normal!important}
+      .st-key-pop_background_actions button :is(p,span){white-space:normal!important;overflow:visible!important;text-overflow:clip!important}
+      @media(max-width:600px){
+        .st-key-pop_background_actions [data-testid="stHorizontalBlock"]{display:grid!important;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+        .st-key-pop_background_actions [data-testid="stColumn"]{width:100%!important;min-width:0!important;flex:none!important}
+      }
+    </style>""")
+    with st.container(key="pop_background_actions"):
+        return st.columns((1, 1, 1, 1), gap="small")
+
+
 def render_background_scan(client: Any, state: dict, symbols: list[str], *, vault_key: str,
                             history_only: bool = False) -> None:
     from src import pop_lab_ui as ui
@@ -71,6 +85,7 @@ def render_background_scan(client: Any, state: dict, symbols: list[str], *, vaul
             st.error(str(exc))
             return
     manifest = local.get("manifest")
+    selected = None
     if history_only:
         st.subheader("SAVED RUNS / RAW TXT LOGS")
         def load_history(offset):
@@ -103,24 +118,30 @@ def render_background_scan(client: Any, state: dict, symbols: list[str], *, vaul
                 st.session_state.pop("pop_saved_run", None)
             selected = st.selectbox("SAVED RUN", list(history), format_func=lambda key:
                 f"{history[key].get('created_at', '')} / {history[key]['status']} / {key[:8]}", key="pop_saved_run")
-            if st.button("OPEN SAVED RUN", key="pop_background_open"):
-                try:
-                    local["manifest"] = store.get_manifest(selected, vault_key)
-                    _forget_checkpoint(local)
-                    manifest = local["manifest"]
-                    for key in ("pop_selected_result", "_pop_selected_candidate", "_pop_result_snapshot"):
-                        st.session_state.pop(key, None)
-                except BackgroundError as exc:
-                    st.error(str(exc))
         else:
             st.info("No saved manifests are available on this page. Load history again or choose a newer page."
                     if count else "No durable runs have been saved for this terminal yet.")
+    controls = _action_bar()
+    if history_only and controls[0].button("OPEN SAVED RUN", key="pop_background_open",
+                                         disabled=selected is None, width="stretch"):
+        try:
+            local["manifest"] = store.get_manifest(selected, vault_key)
+            _forget_checkpoint(local)
+            manifest = local["manifest"]
+            for key in ("pop_selected_result", "_pop_selected_candidate", "_pop_result_snapshot"):
+                st.session_state.pop(key, None)
+        except BackgroundError as exc:
+            st.error(str(exc))
     credentials = _credentials(client)
     active = bool(manifest and manifest.get("status") in _ACTIVE)
     can_recheck = bool(manifest and manifest.get("checkpoint") and not active and symbols)
-    controls = st.columns((1, 1, 1, 1, 2) if can_recheck else (1, 1, 1, 2), gap="small")
+    resume_auth = ({} if not manifest or manifest.get("kind") == "recorded_comparison"
+                   or (manifest.get("summary") or {}).get("source_frozen")
+                   else {"credentials": credentials, "vaultkey": vault_key})
+    if resume_auth and credentials is not None:
+        resume_auth["environment"] = "live" if getattr(client, "base", None) == "https://api.etrade.com" else None
     start = (controls[0].button("SCAN NOW", type="primary", key="pop_run",
-                              disabled=active or not symbols or credentials is None) if not history_only else False)
+                              disabled=active or not symbols or credentials is None, width="stretch") if not history_only else False)
     if start:
         try:
             with st.spinner("Saving the encrypted job and starting GitHub Actions…"):
@@ -134,31 +155,33 @@ def render_background_scan(client: Any, state: dict, symbols: list[str], *, vaul
         except BackgroundError as exc:
             st.error(str(exc))
     if manifest and active:
-        if controls[1].button("STOP & SAVE", key="pop_background_cancel"):
+        if controls[1].button("STOP & SAVE", key="pop_background_cancel", width="stretch"):
             try:
                 manifest = local["manifest"] = store.cancel(manifest)
                 st.rerun()
             except BackgroundError as exc:
                 st.error(str(exc))
     elif manifest and manifest.get("status") in {"partial", "cancelled", "failed"}:
-        if controls[1].button("RESUME SAVED JOB", key="pop_background_resume"):
+        if controls[1].button("RESUME SAVED JOB", key="pop_background_resume", width="stretch"):
             try:
-                manifest = local["manifest"] = store.resume(manifest)
+                manifest = local["manifest"] = store.resume(manifest, **resume_auth)
                 local.pop("log", None)
                 active = True
                 st.rerun()
             except BackgroundError as exc:
                 st.error(str(exc))
     elif manifest and manifest.get("status") == "complete" and (manifest.get("summary") or {}).get("depth") == "Quick":
-        if controls[1].button("CONTINUE IN DEEP", key="pop_background_deepen"):
+        if controls[1].button("CONTINUE IN DEEP", key="pop_background_deepen", width="stretch"):
             try:
-                manifest = local["manifest"] = store.resume(manifest, depth="Deep")
+                manifest = local["manifest"] = store.resume(manifest, depth="Deep", **resume_auth)
                 local.pop("log", None)
                 st.rerun()
             except BackgroundError as exc:
                 st.error(str(exc))
-    update = bool(manifest and controls[2].button("UPDATE RESULTS", key="pop_background_update"))
-    if can_recheck and controls[3].button("RECHECK SAVED QUOTES", key="pop_background_recorded",
+    else:
+        controls[1].button("RESUME SAVED JOB", key="pop_background_resume", disabled=True, width="stretch")
+    update = controls[2].button("UPDATE RESULTS", key="pop_background_update", disabled=manifest is None, width="stretch")
+    if controls[3].button("RECHECK SAVED QUOTES", key="pop_background_recorded", disabled=not can_recheck, width="stretch",
             help="Rebuild strategies from this run's captured closing quotes using your current criteria. No new quotes are fetched."):
         try:
             with st.spinner("Saving a recorded closing-quote comparison…"):
@@ -171,7 +194,7 @@ def render_background_scan(client: Any, state: dict, symbols: list[str], *, vaul
             st.rerun()
         except BackgroundError as exc:
             st.error(str(exc))
-    controls[4 if can_recheck else 3].caption("GitHub Actions continues when this browser closes or your Mac sleeps. Saved checkpoints and TXT logs restore when you return.")
+    st.caption("GitHub Actions continues when this browser closes or your Mac sleeps. Saved checkpoints and TXT logs restore when you return.")
     if credentials is None and not history_only:
         st.caption("Connect E*TRADE for a new market scan. Saved closing quotes can be rechecked without reconnecting.")
     if not manifest:
@@ -181,15 +204,25 @@ def render_background_scan(client: Any, state: dict, symbols: list[str], *, vaul
     @st.fragment(run_every=timedelta(seconds=5) if active else None)
     def progress():
         prior = local["manifest"]
+        activity = st.empty()
+        with activity.container():
+            ui._scan_activity(prior.get("status") in _ACTIVE, "Checking status")
+        poll_failed = False
         try:
             latest = store.poll(prior)
             local["manifest"] = latest
         except BackgroundError as exc:
+            poll_failed = True
             st.warning(str(exc))
             latest = prior
+        activity.empty()
+        with activity.container():
+            label = ("Checking status" if poll_failed else "Saving" if latest.get("cancel_requested")
+                     else {"queued": "Queued", "discovering": "Preparing scan", "running": "Scanning"}.get(latest.get("status"), ""))
+            ui._scan_activity(latest.get("status") in _ACTIVE, label)
         summary = latest.get("summary") or {}
         fraction = summary.get("tickers_done", 0) / max(summary.get("requested", len(symbols)), 1)
-        status = latest["status"].upper()
+        status = "CHECKING STATUS" if poll_failed else latest["status"].upper()
         if summary.get("depth") == "Quick":
             status = ("QUICK COMPLETE // LIMITED COVERAGE" if latest["status"] == "complete" else "QUICK // " + status)
         if latest.get("kind") == "recorded_comparison":

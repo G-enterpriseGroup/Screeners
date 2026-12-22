@@ -56,7 +56,7 @@ DEFAULT_SETTINGS = {
     "refresh_seconds": 60, "auto_refresh": False, "fee_per_contract": 0.65,
     "slippage_per_contract": 0.0,
     "allow_closing": True,
-    "scan_depth": "Deep", "search_mode": "Ranked", "ranked_version": 1,
+    "scan_depth": "Deep", "search_mode": "Deep", "ranked_version": 1,
     "universe_mode": "Selected watchlist",
 }
 STRATEGIES = (
@@ -141,7 +141,7 @@ def _clean_state(raw: Any) -> dict[str, Any]:
     if "search_mode" not in supplied and supplied.get("scan_depth") in ("Quick", "Deep"):
         settings["search_mode"] = "Deep"  # Retain an explicitly saved legacy depth.
     if settings["search_mode"] not in ("Ranked", "Deep"):
-        settings["search_mode"] = "Ranked"
+        settings["search_mode"] = "Deep"
     if settings["search_mode"] == "Ranked":
         settings["scan_depth"] = "Deep"
     if settings["universe_mode"] not in SCAN_UNIVERSE_MODES:
@@ -186,6 +186,8 @@ def _load(vault_key: str) -> tuple[dict[str, Any], bool]:
         if isinstance(result, dict) and result.get("source") in ("browser", "empty"):
             if isinstance(result.get("state"), dict):
                 state = _clean_state(result["state"])
+            # A new UI session starts in Deep; saved jobs keep their own criteria.
+            state["settings"] = {**state["settings"], "search_mode": "Deep", "scan_depth": "Deep"}
             st.session_state[state_key] = state
             st.session_state["_pop_hydrated_" + token] = True
             st.rerun()
@@ -1235,6 +1237,18 @@ def _capture_results(job: ScanJob, summary: dict[str, Any], page: int = 1, *,
             "audit": job.audit(), "saved_at": datetime.now(_ET)}
 
 
+def _scan_activity(active: bool, label: str) -> None:
+    """Show a feature-private activity ring without changing scan state."""
+    if not active:
+        return
+    st.html("""<style>
+.pop-scan-activity{display:flex;align-items:center;gap:.4em}
+.pop-scan-activity .pop-scan-ring{display:inline-block;width:.8em;height:.8em;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;flex:none;animation:pop-scan-rotate .8s linear infinite}
+@keyframes pop-scan-rotate{to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){.pop-scan-activity .pop-scan-ring{animation:none}}
+</style><div class="pop-scan-activity" role="status" aria-live="polite"><span class="pop-scan-ring" aria-hidden="true"></span><span>""" + html.escape(str(label)) + "</span></div>")
+
+
 def _progress_status(summary: dict[str, Any]) -> tuple[float, str]:
     fraction = summary["tickers_done"] / max(summary["requested"], 1)
     if summary.get("search_mode") == "Ranked":
@@ -1464,6 +1478,9 @@ def render_pop_lab(client: Any, *, vault_key: str = "") -> None:
             if not current and not starting:
                 return
             fraction, text = (0.0, "STARTING SCAN // preparing quote requests…") if starting else _progress_status(before)
+            activity = st.empty()
+            with activity.container():
+                _scan_activity(starting or before["state"] == "RUNNING", "Starting scan…" if starting else "Scanning…")
             progress = st.progress(fraction, text=text)
             if starting:
                 current = start_job(symbols, settings, vault_key=vault_key, previous=current, refresh=True)
@@ -1477,8 +1494,12 @@ def render_pop_lab(client: Any, *, vault_key: str = "") -> None:
                 max_models=256 if quick else 2000, seconds=1.2)
             latest = st.session_state.get("_pop_job")
             if summary["state"] == "REPLACED" or not isinstance(latest, ScanJob) or latest.generation != current.generation:
+                activity.empty()
                 return
             fraction, text = _progress_status(summary)
+            activity.empty()
+            with activity.container():
+                _scan_activity(summary["state"] == "RUNNING", "Scanning…")
             progress.progress(fraction, text=text)
             first_matches = summary["qualified"] and st.session_state.get("_pop_first_matches") != current.generation
             completed = summary["state"] not in ("RUNNING", "PAUSED") and st.session_state.get("_pop_finished") != current.generation

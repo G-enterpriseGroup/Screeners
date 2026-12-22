@@ -743,6 +743,139 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual(saved["raw_cache_gaps"], 0)
 
 
+class AuthorizationResumeTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = datetime(2026, 12, 22, 4, 30, tzinfo=timezone.utc)
+        self.store, self.http = fixture()
+        self.old = {**credentials(), "issued_at": self.clock.timestamp()-3600}
+        with patch("src.pop_lab_background._now", return_value=self.clock), \
+             patch("src.pop_lab_background.time.time", return_value=self.clock.timestamp()):
+            manifest = self.store.submit(["XSP"], SETTINGS, self.old, "owner")
+            self.stopped = self.store._mutate_manifest(manifest["job_id"], lambda m: {
+                **m, "status": "failed", "error": "E*TRADE authorization rejected; reconnect and submit a new scan.",
+                "run_url": "https://github.com/G-enterpriseGroup/Screeners/actions/runs/123"})
+        self.fresh = {**self.old, "oauth_token": "new-private-oauth", "oauth_token_secret": "new-private-secret",
+                      "issued_at": self.clock.timestamp()-60}
+
+    def resume(self, credentials=None, **kwargs):
+        options = {"credentials": self.fresh if credentials is None else credentials,
+                   "vaultkey": "owner", "environment": "live", **kwargs}
+        with patch("src.pop_lab_background._now", return_value=self.clock), \
+             patch("src.pop_lab_background.time.time", return_value=self.clock.timestamp()):
+            return self.store.resume(self.stopped, **options)
+
+    def assert_rejected_unchanged(self, credentials=None, **kwargs):
+        before = self.store.get_manifest(self.stopped["job_id"])
+        files = deepcopy(self.http.files)
+        self.http.calls.clear()
+        with self.assertRaises(BackgroundError) as raised:
+            self.resume(credentials, **kwargs)
+        self.assertEqual(self.store.get_manifest(self.stopped["job_id"]), before)
+        self.assertEqual(self.http.files, files)
+        self.assertFalse(any(method != "GET" for method, _, _ in self.http.calls))
+        for key in ("oauth_token", "oauth_token_secret", "consumer_secret"):
+            self.assertNotIn(self.fresh[key], str(raised.exception))
+
+    def test_rotated_authorization_preserves_checkpoint_criteria_cursors_and_old_request(self):
+        job = start_job(["XSP"], SETTINGS)
+        job.advance(RecordedClosingClient(), now=NOW, max_reads=3, max_models=1)
+        with job._connect() as db:
+            before_sql = tuple(db.iterdump())
+        self.stopped = self.store.checkpoint(self.stopped, job, "safe saved log", status="failed")
+        original_path = self.store._job_path(self.stopped["job_id"], "request")
+        original_cipher = deepcopy(self.http.files[original_path])
+        original_request = self.store.load_document(original_path)
+        resumed = self.resume()
+        self.assertEqual(resumed["job_id"], self.stopped["job_id"])
+        self.assertEqual(resumed["generation"], self.stopped["generation"]+1)
+        for key in ("settings", "symbols", "signature", "scan_signature", "checkpoint", "summary"):
+            self.assertEqual(resumed[key], self.stopped[key])
+        self.assertEqual(resumed["previous_run_ids"], ["123"])
+        self.assertEqual(self.http.files[original_path], original_cipher)
+        self.assertEqual(self.store.load_document(original_path), original_request)
+        next_request = self.store.load_document(self.store._job_path(resumed["job_id"], resumed["request"]))
+        self.assertEqual(next_request["credentials"]["oauth_token"], self.fresh["oauth_token"])
+        self.assertEqual(next_request["expires_at"], "2026-12-22T05:00:00+00:00")
+        self.assertEqual(resumed["expires_at"], next_request["expires_at"])
+        restored = self.store.restore_job(resumed)
+        with restored._connect() as db:
+            self.assertEqual(tuple(db.iterdump()), before_sql)
+        self.assertEqual(self.store.log_text(resumed), "safe saved log")
+        with self.assertRaisesRegex(BackgroundError, "generation"):
+            self.store.cancel(self.stopped)
+        for value in (self.fresh["oauth_token"], self.fresh["oauth_token_secret"], self.fresh["consumer_secret"]):
+            self.assertNotIn(value, repr(self.http.files))
+            self.assertNotIn(value, json.dumps(resumed))
+        dispatch = [kwargs["json"]["inputs"] for method, suffix, kwargs in self.http.calls if suffix.endswith("/dispatches")]
+        self.assertTrue(all(value == {"job_id": resumed["job_id"]} for value in dispatch))
+
+    def test_current_credentials_require_owner_scope_same_production_environment_and_app(self):
+        for kwargs in ({"vaultkey": None}, {"vaultkey": ""}, {"vaultkey": "other"},
+                       {"environment": None}, {"environment": "sandbox"}):
+            with self.subTest(kwargs=kwargs):
+                self.assert_rejected_unchanged(**kwargs)
+        for key, value in (("environment", "sandbox"), ("consumer_key", "other-app"),
+                           ("consumer_secret", "other-app-secret")):
+            with self.subTest(key=key):
+                self.assert_rejected_unchanged({**self.fresh, key: value})
+
+    def test_missing_invalid_future_and_expired_current_authorizations_are_rejected(self):
+        for key in ("consumer_key", "consumer_secret", "oauth_token", "oauth_token_secret", "issued_at"):
+            candidate = {k: v for k, v in self.fresh.items() if k != key}
+            with self.subTest(missing=key):
+                self.assert_rejected_unchanged(candidate)
+        for issued in (None, True, "2026-12-22", float("nan"), float("inf"), 0, 10**1000,
+                       self.clock.timestamp()+1, self.clock.timestamp()-86400):
+            with self.subTest(issued=issued):
+                self.assert_rejected_unchanged({**self.fresh, "issued_at": issued})
+        for key in ("consumer_key", "consumer_secret", "oauth_token", "oauth_token_secret"):
+            for value in (False, 123, "", " "):
+                with self.subTest(key=key, value=value):
+                    self.assert_rejected_unchanged({**self.fresh, key: value})
+
+    def test_rejected_or_expired_same_token_cannot_gain_time_from_claimed_issue_date(self):
+        for error, expiry in (("E*TRADE authorization rejected", "2026-12-22T05:00:00+00:00"),
+                              ("", "2026-12-21T05:00:00+00:00")):
+            self.stopped = self.store._mutate_manifest(self.stopped["job_id"], lambda m: {**m, "error": error})
+            path = self.store._job_path(self.stopped["job_id"], self.stopped.get("request", "request"))
+            request = self.store.load_document(path)
+            # A synthetic old-date fixture; real requests stay immutable in the API.
+            self.store.save_document(path, {**request, "expires_at": expiry})
+            for candidate in ({**self.old, "issued_at": self.clock.timestamp()-1},
+                              {**self.fresh, "oauth_token": self.old["oauth_token"]},
+                              {**self.fresh, "oauth_token_secret": self.old["oauth_token_secret"]}):
+                with self.subTest(error=error, token_changed=candidate["oauth_token"] != self.old["oauth_token"]):
+                    self.assert_rejected_unchanged(candidate)
+        resumed = self.resume()
+        self.assertEqual(resumed["expires_at"], "2026-12-22T05:00:00+00:00")
+
+    def test_valid_unchanged_authorization_keeps_original_request_and_expiry(self):
+        self.stopped = self.store._mutate_manifest(self.stopped["job_id"], lambda m: {**m, "error": ""})
+        path = self.store._job_path(self.stopped["job_id"], "request")
+        original = deepcopy(self.http.files[path])
+        resumed = self.resume({**self.old, "issued_at": self.clock.timestamp()-1})
+        self.assertNotIn("request", resumed)
+        self.assertEqual(self.http.files[path], original)
+        self.assertEqual(resumed["expires_at"], self.stopped["expires_at"])
+
+    def test_new_authorization_save_failure_and_stale_generation_do_not_mutate_manifest(self):
+        with patch.object(self.store, "ensure_document", side_effect=BackgroundError("request save unavailable")):
+            self.assert_rejected_unchanged()
+        resumed = self.resume()
+        self.assertEqual(resumed["generation"], 2)
+        self.assert_rejected_unchanged()
+
+    def test_recorded_comparisons_reject_authorization_without_enqueuing(self):
+        store, http, source, _ = RecordedComparisonTests.source()
+        created = store.submit_recorded(source, ["XSP"], source["settings"], "owner")
+        stopped = store.cancel(created)
+        before, files = deepcopy(stopped), deepcopy(http.files)
+        with self.assertRaisesRegex(BackgroundError, "must not receive"):
+            store.resume(stopped, credentials=credentials(), vaultkey="owner", environment="live")
+        self.assertEqual(store.get_manifest(stopped["job_id"]), before)
+        self.assertEqual(http.files, files)
+
+
 class RecordedComparisonTests(unittest.TestCase):
     @staticmethod
     def source(symbols=None):

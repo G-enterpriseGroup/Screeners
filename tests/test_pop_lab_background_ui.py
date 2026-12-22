@@ -24,6 +24,7 @@ class FakeStore:
         self.history = [copy.deepcopy(self.manifest)]
         self.history_reads, self.count_reads, self.manifest_reads = [], 0, []
         self.recorded_submissions = []
+        self.resume_authorizations = []
 
     def latest(self, owner):
         self.latest_reads += 1
@@ -56,8 +57,9 @@ class FakeStore:
         self.manifest = {**self.manifest, "status":"cancelled", "cancel_requested":True}
         return copy.deepcopy(self.manifest)
 
-    def resume(self, manifest, *, depth=None):
+    def resume(self, manifest, *, depth=None, **authorization):
         self.resumes.append(depth)
+        self.resume_authorizations.append(authorization)
         self.manifest = {**self.manifest, "status":"queued", "generation":2, "cancel_requested":False}
         return copy.deepcopy(self.manifest)
 
@@ -88,24 +90,133 @@ class PopBackgroundUiTests(unittest.TestCase):
 
     def setUp(self):
         globals()["_background_ui_jobs"] = (self.job,self.browser,self.settings)
+        globals()["_background_ui_client"] = None
 
     def tearDown(self):
         del globals()["_background_ui_jobs"]
+        del globals()["_background_ui_client"]
 
     def _app(self, *, history=False):
         return AppTest.from_string("import streamlit as st\n"
             "from src.pop_lab_ui import _clean_state\n"
             "from src.pop_lab_background_ui import render_background_scan\n"
-            "from tests.test_pop_lab_background_ui import _background_ui_jobs\n"
+            "from tests.test_pop_lab_background_ui import _background_ui_jobs,_background_ui_client\n"
             "job,browser,settings=_background_ui_jobs\n"
             "st.session_state.setdefault('_pop_job',browser)\n"
-            f"render_background_scan(None,_clean_state({{'settings':settings}}),['XSP'],vault_key='owner',history_only={history!r})\n").run(timeout=30)
+            f"render_background_scan(_background_ui_client,_clean_state({{'settings':settings}}),['XSP'],vault_key='owner',history_only={history!r})\n").run(timeout=30)
 
     def _patches(self, store):
         return (patch.object(ui.BackgroundConfig,"from_runtime",return_value=SimpleNamespace()),
                 patch.object(ui,"BackgroundStore",return_value=store),
                 patch.object(ui,"_credentials",return_value=None),
                 patch.object(ScanJob,"advance",side_effect=AssertionError("UI must never advance a background checkpoint")))
+
+    def test_saved_actions_align_in_equal_columns_with_caption_below(self):
+        store = FakeStore(self.job, "partial")
+        store.manifest["checkpoint"] = "cp1"
+        original = copy.deepcopy(store.manifest)
+        with self.job._connect() as connection:
+            source_before = tuple(connection.iterdump())
+        a,b,c,d = self._patches(store)
+        with a,b,c,d:
+            app = self._app(history=True)
+        self.assertFalse(app.exception,[repr(item) for item in app.exception])
+        keys = ("pop_background_open", "pop_background_resume", "pop_background_update", "pop_background_recorded")
+        self.assertEqual([app.button(key=key).label for key in keys],
+                         ["OPEN SAVED RUN", "RESUME SAVED JOB", "UPDATE RESULTS", "RECHECK SAVED QUOTES"])
+        self.assertFalse(any(button.key == "pop_run" for button in app.button))
+
+        def descendants(node):
+            yield node
+            for child in getattr(node, "children", {}).values():
+                yield from descendants(child)
+
+        blocks = list(app._tree[0].children.values())
+        bars = [(index, block) for index, block in enumerate(blocks)
+                if tuple(node.key for node in descendants(block) if node.type == "button") == keys]
+        self.assertEqual(len(bars), 1)
+        index, bar = bars[0]
+        columns = [node for node in descendants(bar) if node.type == "column"]
+        self.assertEqual([column.weight for column in columns], [.25] * 4)
+        self.assertEqual([tuple(node.key for node in descendants(column) if node.type == "button")
+                          for column in columns], [(key,) for key in keys])
+        self.assertFalse(any(node.type == "caption" for node in descendants(bar)))
+        self.assertEqual(blocks[index+1].type, "caption")
+        self.assertIn("GitHub Actions continues", blocks[index+1].value)
+        styles = "\n".join(item.value for item in app.get("html"))
+        self.assertIn(".st-key-pop_background_actions", styles)
+        self.assertIn("@media(max-width:600px)", styles)
+        self.assertIn("grid-template-columns:repeat(2,minmax(0,1fr))", styles)
+        self.assertIn("white-space:normal!important", styles)
+        self.assertIn("text-overflow:clip!important", styles)
+        self.assertEqual(store.manifest, original)
+        with self.job._connect() as connection:
+            self.assertEqual(tuple(connection.iterdump()), source_before)
+
+    def test_activity_precedes_poll_and_follows_current_worker_status(self):
+        from src import pop_lab_ui
+        render_activity = pop_lab_ui._scan_activity
+        expected = {"queued":"Queued", "discovering":"Preparing scan", "running":"Scanning",
+                    "complete":"", "failed":"", "partial":"", "cancelled":"", "paused":""}
+        for status, label in expected.items():
+            with self.subTest(status=status):
+                store = FakeStore(self.job, status)
+                store.manifest["checkpoint"] = "cp1"
+                original = copy.deepcopy(store.manifest)
+                events = []
+                poll = store.poll
+                def observe_activity(active, text):
+                    events.append(("activity", active, text))
+                    render_activity(active, text)
+                def observe_poll(manifest):
+                    events.append(("poll",))
+                    return poll(manifest)
+                a,b,c,d = self._patches(store)
+                with a,b,c,d,patch.object(pop_lab_ui,"_scan_activity",side_effect=observe_activity), \
+                        patch.object(store,"poll",side_effect=observe_poll):
+                    app = self._app()
+                self.assertFalse(app.exception,[repr(item) for item in app.exception])
+                active = status in {"queued", "discovering", "running"}
+                self.assertEqual(events[:3], [("activity",active,"Checking status"), ("poll",),
+                                              ("activity",active,label)])
+                activity_html = [item.value for item in app.get("html") if "pop-scan-activity" in item.value]
+                self.assertEqual(bool(activity_html), active)
+                if active:
+                    self.assertIn('role="status"', activity_html[0])
+                    self.assertIn(f"<span>{label}</span>", activity_html[0])
+                    self.assertNotIn("<span>Checking status</span>", activity_html[0])
+                progress = app.get("progress")[0].proto
+                self.assertIn(f"{original['summary']['tickers_done']}/{original['summary']['requested']}", progress.text)
+                self.assertEqual(store.manifest, original)
+
+    def test_saving_and_poll_failure_show_honest_activity_without_changing_counters(self):
+        from src import pop_lab_ui
+        render_activity = pop_lab_ui._scan_activity
+        for poll_failure in (False, True):
+            with self.subTest(poll_failure=poll_failure):
+                store = FakeStore(self.job, "running")
+                store.manifest.update(checkpoint="cp1", cancel_requested=True)
+                original = copy.deepcopy(store.manifest)
+                events = []
+                def observe_activity(active, text):
+                    events.append((active, text))
+                    render_activity(active, text)
+                a,b,c,d = self._patches(store)
+                with a,b,c,d,patch.object(pop_lab_ui,"_scan_activity",side_effect=observe_activity), \
+                        patch.object(store,"poll",side_effect=ui.BackgroundError("Status temporarily unavailable")
+                                     if poll_failure else lambda _: copy.deepcopy(original)):
+                    app = self._app()
+                self.assertFalse(app.exception,[repr(item) for item in app.exception])
+                label = "Checking status" if poll_failure else "Saving"
+                self.assertEqual(events[-1], (True, label))
+                activity_html = [item.value for item in app.get("html") if "pop-scan-activity" in item.value]
+                self.assertEqual(len(activity_html), 1)
+                self.assertIn(f"<span>{label}</span>", activity_html[0])
+                progress = app.get("progress")[0].proto
+                self.assertIn("CHECKING STATUS" if poll_failure else "RUNNING", progress.text)
+                self.assertIn(f"{original['summary']['evaluated']:,} modeled", progress.text)
+                self.assertEqual(bool(app.warning), poll_failure)
+                self.assertEqual(store.manifest, original)
 
     def test_ranked_saved_run_labels_bounded_coverage_and_checkpoint_age(self):
         ranked=start_job(["XSP"],{**SETTINGS,"scan_depth":"Deep","search_mode":"Ranked","ranked_version":1})
@@ -279,6 +390,66 @@ class PopBackgroundUiTests(unittest.TestCase):
             self.assertEqual(store.resumes,["Deep"])
             self.assertFalse(app.exception)
 
+    def test_market_resume_and_deep_continue_forward_current_authorization(self):
+        credentials = {"consumer_key":"test-consumer", "consumer_secret":"test-consumer-secret",
+                       "oauth_token":"test-current-token", "oauth_token_secret":"test-current-secret",
+                       "issued_at":NOW.timestamp(), "environment":"live"}
+        globals()["_background_ui_client"] = SimpleNamespace(base="https://api.etrade.com")
+        for status, key, depth in (("partial","pop_background_resume",None),
+                                   ("complete","pop_background_deepen","Deep")):
+            with self.subTest(status=status):
+                store = FakeStore(self.job,status)
+                store.manifest["checkpoint"] = "cp1"
+                a,b,c,d = self._patches(store)
+                with a,b,c,d,patch.object(ui,"_credentials",return_value=credentials) as current:
+                    app = self._app()
+                    app.button(key=key).click().run(timeout=30)
+                self.assertFalse(app.exception,[repr(item) for item in app.exception])
+                self.assertEqual(store.resumes,[depth])
+                self.assertEqual(store.resume_authorizations,[{"credentials":credentials,"vaultkey":"owner","environment":"live"}])
+                self.assertIs(store.resume_authorizations[0]["credentials"],credentials)
+                self.assertEqual(current.call_args.args[0].base,"https://api.etrade.com")
+
+    def test_recorded_and_frozen_resume_never_forward_broker_authorization(self):
+        credentials = {"oauth_token":"test-current-token", "environment":"live"}
+        for marker in ({"kind":"recorded_comparison"},
+                       {"summary":{**self.job.summary(),"source_frozen":True}}):
+            with self.subTest(marker=marker):
+                store = FakeStore(self.job,"partial")
+                store.manifest.update(checkpoint="cp1",**marker)
+                a,b,c,d = self._patches(store)
+                with a,b,c,d,patch.object(ui,"_credentials",return_value=credentials):
+                    app = self._app()
+                    app.button(key="pop_background_resume").click().run(timeout=30)
+                self.assertFalse(app.exception,[repr(item) for item in app.exception])
+                self.assertEqual(store.resumes,[None])
+                self.assertEqual(store.resume_authorizations,[{}])
+
+    def test_resume_authorization_error_keeps_original_saved_job_and_sources(self):
+        store = FakeStore(self.job,"partial")
+        store.manifest["checkpoint"] = "cp1"
+        credentials = {"oauth_token":"test-current-token", "environment":"live"}
+        globals()["_background_ui_client"] = SimpleNamespace(base="https://apisb.etrade.com")
+        original = copy.deepcopy(store.manifest)
+        with self.job._connect() as connection:
+            source_before = tuple(connection.iterdump())
+        a,b,c,d = self._patches(store)
+        with a,b,c,d,patch.object(ui,"_credentials",return_value=credentials), \
+                patch.object(store,"resume",side_effect=ui.BackgroundError("Reconnect E*TRADE with a new authorization before resuming.")) as resume:
+            app = self._app()
+            app.button(key="pop_background_resume").click().run(timeout=30)
+        self.assertFalse(app.exception,[repr(item) for item in app.exception])
+        self.assertTrue(any("new authorization" in item.value for item in app.error))
+        self.assertIsNone(resume.call_args.kwargs["environment"])
+        self.assertIs(resume.call_args.kwargs["credentials"],credentials)
+        self.assertEqual(resume.call_args.kwargs["vaultkey"],"owner")
+        namespace = "_pop_background_"+hashlib.sha256(b"owner").hexdigest()[:24]
+        self.assertEqual(app.session_state[namespace]["manifest"],original)
+        self.assertEqual(store.manifest,original)
+        self.assertEqual(app.session_state["_pop_display_job"].generation,self.job.generation)
+        with self.job._connect() as connection:
+            self.assertEqual(tuple(connection.iterdump()),source_before)
+
     def test_recorded_comparison_uses_current_criteria_without_broker_credentials(self):
         current = {**self.settings,"scan_depth":"Deep","min_pop":80,"min_rr":2,
                    "mode":"High Probability Mode","relax_rr":True}
@@ -303,14 +474,14 @@ class PopBackgroundUiTests(unittest.TestCase):
             self.assertTrue(any("RECORDED CLOSING COMPARISON // NOT LIVE" in item.value for item in app.caption))
             self.assertFalse(any(button.key == "pop_preview_order" for button in app.button))
 
-    def test_recorded_comparison_is_not_offered_for_an_active_source(self):
+    def test_recorded_comparison_is_disabled_for_an_active_source(self):
         store = FakeStore(self.job,"running")
         store.manifest["checkpoint"] = "cp1"
         a,b,c,d = self._patches(store)
         with a,b,c,d:
             app = self._app()
             self.assertFalse(app.exception)
-            self.assertFalse(any(button.key == "pop_background_recorded" for button in app.button))
+            self.assertTrue(app.button(key="pop_background_recorded").disabled)
             self.assertFalse(store.recorded_submissions)
 
     def test_hot_reload_replaces_legacy_store_without_losing_saved_run(self):

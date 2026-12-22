@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -818,15 +819,63 @@ class BackgroundStore:
         if any(current.get(key) != supplied.get(key) for key in ("scope", "signature", "generation")):
             raise BackgroundError("Background job scope or generation changed; reload its status.")
 
-    def resume(self, manifest, *, depth=None):
+    def resume(self, manifest, *, depth=None, credentials=None, vaultkey=None, environment=None):
+        if credentials is not None:
+            latest = self.get_manifest(manifest["job_id"], vaultkey if vaultkey is not None else "")
+            if latest is None:
+                raise BackgroundError("Background job was not found.")
+            self._same_job(latest, manifest)
+            manifest = latest
+            if manifest["status"] in {"queued", "discovering", "running"}:
+                raise BackgroundError("This background scan is already active.")
         request = self.load_document(self._job_path(manifest["job_id"], manifest.get("request", "request")))
         _check_version(request)
         _check_version(manifest)
         recorded = request.get("kind") == "recorded_comparison"
-        if not recorded and str(manifest.get("error", "")).startswith("E*TRADE authorization rejected"):
-            raise BackgroundError("Reconnect E*TRADE and submit a new scan; rejected credentials cannot resume market reads.")
-        if not recorded and datetime.fromisoformat(request["expires_at"]) <= _now():
-            raise BackgroundError("E*TRADE authorization expired; reconnect and submit a new scan. Saved results remain available.")
+        rotated = None
+        rejected = str(manifest.get("error", "")).startswith("E*TRADE authorization rejected")
+        expired = not recorded and datetime.fromisoformat(request["expires_at"]) <= _now()
+        if credentials is not None:
+            if recorded:
+                raise BackgroundError("Recorded comparisons must not receive broker authorization.")
+            if (request.get("job_id") != manifest["job_id"] or request.get("scope") != manifest["scope"]
+                    or request.get("signature") != manifest["signature"]
+                    or request.get("symbols") != manifest.get("symbols") or request.get("settings") != manifest.get("settings")
+                    or criteria_signature(request["symbols"], request["settings"]) != manifest["signature"]):
+                raise BackgroundError("Saved scan request does not match its owner or immutable criteria.")
+            required = ("consumer_key", "consumer_secret", "oauth_token", "oauth_token_secret")
+            if not isinstance(credentials, dict) or not all(isinstance(credentials.get(k), str) and credentials[k].strip() for k in required):
+                raise BackgroundError("Connect E*TRADE with a valid current authorization before resuming this scan.")
+            previous = request["credentials"]
+            if environment != "live" or credentials.get("environment") != "live" or request.get("environment") != "live":
+                raise BackgroundError("Resume authorization must use the same production E*TRADE environment.")
+            if any(credentials[key] != previous.get(key) for key in ("consumer_key", "consumer_secret")):
+                raise BackgroundError("Resume authorization must use the same E*TRADE consumer application.")
+            issued = credentials.get("issued_at")
+            clock = _now()
+            if (type(issued) not in (int, float) or issued <= 0 or issued > clock.timestamp()
+                    or not math.isfinite(issued)):
+                raise BackgroundError("Current E*TRADE authorization issue time is invalid or in the future.")
+            try:
+                issued_et = datetime.fromtimestamp(issued, ZoneInfo("America/New_York"))
+                expires = datetime.combine(issued_et.date()+timedelta(days=1), datetime.min.time(), ZoneInfo("America/New_York"))
+            except (ValueError, OverflowError, OSError):
+                raise BackgroundError("Current E*TRADE authorization issue time is invalid.") from None
+            if expires <= clock:
+                raise BackgroundError("Current E*TRADE authorization has expired; reconnect before resuming this scan.")
+            same_token = credentials["oauth_token"] == previous.get("oauth_token")
+            same_secret = credentials["oauth_token_secret"] == previous.get("oauth_token_secret")
+            if same_token and same_secret and not rejected and not expired:
+                pass  # A still-valid unchanged authorization keeps its original expiry.
+            elif same_token or same_secret:
+                raise BackgroundError("The current E*TRADE connection still uses the rejected or expired authorization; reconnect to obtain a new token before resuming. Saved work is preserved.")
+            else:
+                rotated = {**request, "credentials": {key: credentials[key] for key in required},
+                           "expires_at": expires.astimezone(timezone.utc).isoformat()}
+        elif not recorded and rejected:
+            raise BackgroundError("Reconnect E*TRADE with a new authorization before resuming this saved scan; rejected credentials cannot resume market reads.")
+        elif expired:
+            raise BackgroundError("E*TRADE authorization expired; reconnect before resuming this saved scan. Saved results remain available.")
         promoted = None
         if depth is not None:
             if recorded:
@@ -834,10 +883,11 @@ class BackgroundStore:
             if depth != "Deep" or request["settings"].get("scan_depth", "Deep") != "Quick" or not manifest.get("checkpoint"):
                 raise BackgroundError("Only a saved Quick checkpoint can continue into Deep coverage.")
             settings = {**request["settings"], "scan_depth": "Deep"}
-            promoted = {**request, "settings": settings, "signature": criteria_signature(request["symbols"], settings)}
+            promoted = {**(rotated or request), "settings": settings, "signature": criteria_signature(request["symbols"], settings)}
+        next_request = promoted or rotated or request
+        if promoted or rotated:
             name = "request-" + uuid.uuid4().hex
-            self.save_document(self._job_path(manifest["job_id"], name), promoted)
-        next_request = promoted or request
+            self.ensure_document(self._job_path(manifest["job_id"], name), next_request)
         index_path = _PREFIX + "owners/" + manifest["scope"] + ".enc"
         def reserve_resume(index):
             active = dict(index.get("active", {}))
@@ -860,8 +910,10 @@ class BackgroundStore:
                       "dispatched_at": datetime.fromtimestamp(int(time.time()), timezone.utc).isoformat()}
             old_run = re.search(r"/actions/runs/(\d+)$", m.get("run_url", ""))
             update["previous_run_ids"] = [*m.get("previous_run_ids", []), *([old_run[1]] if old_run else [])][-30:]
+            if promoted or rotated:
+                update.update(request=name, expires_at=next_request["expires_at"])
             if promoted:
-                update.update(request=name, settings=promoted["settings"], signature=promoted["signature"],
+                update.update(settings=promoted["settings"], signature=promoted["signature"],
                     promotion={"signature": m["signature"], "scan_signature": m["scan_signature"],
                                "settings": m["settings"]})
             return update

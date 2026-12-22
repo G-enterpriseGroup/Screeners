@@ -181,10 +181,14 @@ class PopLabUiTests(unittest.TestCase):
             return ui._clean_state(ui.st.session_state.get("_pop_state_"+ui._memory_key(vault), initial)), True
         entered, release = threading.Event(), threading.Event()
         events, errors = [], []
-        original_progress, original_start = ui.st.progress, ui.start_job
+        original_progress, original_start, original_activity = ui.st.progress, ui.start_job, ui._scan_activity
         def progress(*args, **kwargs):
             events.append(("progress", kwargs.get("text", "")))
             return original_progress(*args, **kwargs)
+        def activity(active, label):
+            if active:
+                events.append(("activity", label))
+            return original_activity(active, label)
         def start(*args, **kwargs):
             events.append(("start", ""))
             return original_start(*args, **kwargs)
@@ -196,7 +200,7 @@ class PopLabUiTests(unittest.TestCase):
             return job.summary()
         with patch.object(ui, "_load", side_effect=restored), patch.object(ui, "_MEMORY", return_value=None), \
              patch.object(ui.st, "progress", side_effect=progress), patch.object(ui, "start_job", side_effect=start), \
-             patch.object(ui.ScanJob, "advance", new=blocked):
+             patch.object(ui, "_scan_activity", side_effect=activity), patch.object(ui.ScanJob, "advance", new=blocked):
             app = AppTest.from_string("from src.pop_lab_ui import render_pop_lab\n"
                                       "render_pop_lab(None,vault_key='progress-order')\n").run(timeout=20)
             def click():
@@ -209,9 +213,10 @@ class PopLabUiTests(unittest.TestCase):
             try:
                 self.assertTrue(entered.wait(6), events)
                 order = [event for event, _ in events]
+                self.assertLess(order.index("activity"), order.index("progress"))
                 self.assertLess(order.index("progress"), order.index("start"))
                 self.assertLess(order.index("start"), order.index("advance"))
-                self.assertIn("STARTING SCAN", events[0][1])
+                self.assertIn("STARTING SCAN", next(text for event, text in events if event == "progress"))
                 self.assertTrue(worker.is_alive())
             finally:
                 release.set()
@@ -305,28 +310,29 @@ class PopLabUiTests(unittest.TestCase):
             self.assertTrue(all(budget == {"max_reads":2,"max_models":2000,"seconds":1.2}
                                 for budget in budgets))
 
-    def test_search_depth_choice_is_visible_persisted_and_reset_to_ranked(self) -> None:
+    def test_search_depth_starts_and_resets_deep_but_keeps_manual_ranked_choice(self) -> None:
         def restored(vault):
             return ui._clean_state(ui.st.session_state.get("_pop_state_"+ui._memory_key(vault))), True
         with patch.object(ui,"_load",side_effect=restored), patch.object(ui,"_MEMORY",return_value=None):
             app = AppTest.from_string("from src.pop_lab_ui import render_pop_lab\n"
                                       "render_pop_lab(None,vault_key='depth-choice')\n").run(timeout=20)
             self.assertFalse(app.exception,[repr(x) for x in app.exception])
-            self.assertEqual(app.radio(key="pop_scan_depth_0").value,"Ranked")
+            self.assertEqual(app.radio(key="pop_scan_depth_0").value,"Deep")
             settings = next(box for box in app.expander if box.label == "SCANNER SETTINGS")
             self.assertFalse(settings.proto.expanded)
             self.assertFalse(any(radio.key == "pop_scan_depth_0" for radio in settings.get("radio")))
-            app.radio(key="pop_scan_depth_0").set_value("Deep").run(timeout=20)
+            app.radio(key="pop_scan_depth_0").set_value("Ranked").run(timeout=20)
             app.run(timeout=20)
             state_key = "_pop_state_" + ui._memory_key("depth-choice")
             self.assertEqual(app.session_state[state_key]["settings"]["scan_depth"],"Deep")
-            self.assertEqual(app.radio(key="pop_scan_depth_0").value,"Deep")
+            self.assertEqual(app.radio(key="pop_scan_depth_0").value,"Ranked")
+            self.assertEqual(app.session_state[state_key]["settings"]["search_mode"],"Ranked")
             self.assertNotIn("_pop_job",app.session_state)
             app.button(key="pop_reset").click().run(timeout=20)
             self.assertFalse(app.exception,[repr(x) for x in app.exception])
-            self.assertEqual(app.radio(key="pop_scan_depth_1").value,"Ranked")
+            self.assertEqual(app.radio(key="pop_scan_depth_1").value,"Deep")
             self.assertEqual(app.session_state[state_key]["settings"]["scan_depth"],"Deep")
-            self.assertEqual(app.session_state[state_key]["settings"]["search_mode"],"Ranked")
+            self.assertEqual(app.session_state[state_key]["settings"]["search_mode"],"Deep")
 
     def test_quick_then_deep_resumes_saved_models_and_reads_only_deferred_chains(self) -> None:
         initial = ui._clean_state({"watchlists":{"Cash-Settled Indexes":["XSP","MRUT"]},
@@ -788,9 +794,9 @@ class PopLabUiTests(unittest.TestCase):
         finally:
             del globals()["_hidden_selection_fixture"]
 
-    def test_ranked_defaults_preserve_explicit_legacy_depth_and_disclose_scope(self) -> None:
+    def test_deep_defaults_preserve_optional_ranked_and_disclose_its_scope(self) -> None:
         fresh = ui._clean_state(None)["settings"]
-        self.assertEqual((fresh["search_mode"],fresh["ranked_version"],fresh["scan_depth"]),("Ranked",1,"Deep"))
+        self.assertEqual((fresh["search_mode"],fresh["ranked_version"],fresh["scan_depth"]),("Deep",1,"Deep"))
         self.assertIs(type(fresh["ranked_version"]),int)
         for depth in ("Quick","Deep"):
             old=ui._clean_state({"settings":{"scan_depth":depth}})["settings"]
@@ -814,7 +820,7 @@ class PopLabUiTests(unittest.TestCase):
         self.assertEqual(state["watchlists"]["Cash-Settled Indexes"][0], "XSP")
         self.assertTrue(state["settings"]["allow_closing"])
         self.assertEqual(state["settings"]["scan_depth"], "Deep")
-        self.assertEqual(state["settings"]["search_mode"], "Ranked")
+        self.assertEqual(state["settings"]["search_mode"], "Deep")
         self.assertEqual(ui._tickers("xsp,spy\nQQQ\nXSP; BAD!, RUT"), ["XSP", "SPY", "QQQ", "RUT"])
 
     def test_legacy_preferences_drop_removed_filters_and_keep_current_pop_and_risk(self) -> None:
@@ -950,9 +956,51 @@ class PopLabUiTests(unittest.TestCase):
         self.assertEqual(restored["settings"]["min_rr"], 2.0)
         self.assertEqual(restored["settings"]["mode"], "Strict Mode")
         self.assertEqual(restored["settings"]["scan_depth"], "Deep")
-        self.assertEqual(restored["settings"]["search_mode"], "Ranked")
+        self.assertEqual(restored["settings"]["search_mode"], "Deep")
         self.assertEqual(restored["watchlists"]["My symbols"], ["AAPL", "MSFT", "XSP"])
         self.assertEqual(restored["selected"], ["MSFT", "AAPL"])
+
+    def test_new_ui_session_starts_deep_without_changing_saved_job_settings(self) -> None:
+        for saved_depth in ("Ranked", "Quick"):
+            with self.subTest(saved_depth=saved_depth):
+                browser = {"settings": {**ui.DEFAULT_SETTINGS, "search_mode": "Ranked" if saved_depth == "Ranked" else "Deep",
+                                         "scan_depth": "Quick" if saved_depth == "Quick" else "Deep", "max_risk": 800},
+                           "selected": ["XSP"], "revision": 4}
+                original = copy.deepcopy(browser)
+                session = {}
+                def memory(**kwargs):
+                    return {"source": "browser", "state": browser}
+                fake_st = SimpleNamespace(session_state=session, container=lambda **_: nullcontext(), rerun=Mock())
+                with patch.object(ui, "st", fake_st), patch.object(ui, "_MEMORY", side_effect=memory):
+                    state, ready = ui._load("deep-session")
+                    self.assertFalse(ready)
+                    self.assertEqual((state["settings"]["search_mode"], state["settings"]["scan_depth"]), ("Deep", "Deep"))
+                    self.assertEqual(state["settings"]["max_risk"], 800)
+                    self.assertEqual(browser, original)
+                    ui._save("deep-session", state, {**state, "settings": {**state["settings"], "search_mode": "Ranked"}})
+                    chosen, ready = ui._load("deep-session")
+                    self.assertTrue(ready)
+                    self.assertEqual(chosen["settings"]["search_mode"], "Ranked")
+                    self.assertEqual(browser, original)
+                with patch.object(ui, "st", SimpleNamespace(session_state={}, container=lambda **_: nullcontext(), rerun=Mock())), \
+                     patch.object(ui, "_MEMORY", side_effect=memory):
+                    restarted, _ = ui._load("deep-session")
+                    self.assertEqual((restarted["settings"]["search_mode"], restarted["settings"]["scan_depth"]), ("Deep", "Deep"))
+
+    def test_scan_activity_is_private_accessible_escaped_and_inactive_is_empty(self) -> None:
+        with patch.object(ui.st, "html") as render:
+            ui._scan_activity(False, "Complete")
+            render.assert_not_called()
+            ui._scan_activity(True, '<script>alert("x")</script> & scan')
+            markup = render.call_args.args[0]
+        self.assertIn('class="pop-scan-activity" role="status" aria-live="polite"', markup)
+        self.assertIn('aria-hidden="true"', markup)
+        self.assertIn('&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; scan', markup)
+        self.assertNotIn('<script>', markup)
+        self.assertIn('.pop-scan-activity .pop-scan-ring', markup)
+        self.assertIn('currentColor', markup)
+        self.assertIn('prefers-reduced-motion:reduce', markup)
+        self.assertIn('animation:none', markup)
 
     def test_browser_memory_uses_independent_namespace_and_revision(self) -> None:
         session = {}
