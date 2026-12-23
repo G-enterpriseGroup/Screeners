@@ -195,7 +195,10 @@ def _normalize_many(raw: str) -> list[str]:
     return out
 
 
-_YFINANCE_GEX_QUOTE_TYPES = {"EQUITY", "ETF"}
+# Yahoo classifies cash-settled option underlyings as INDEX, not EQUITY/ETF.
+_YFINANCE_GEX_QUOTE_TYPES = {"EQUITY", "ETF", "INDEX"}
+_GEX_INDEX_ALIASES = {"SPX": "SPX", "^SPX": "SPX", "XSP": "XSP", "NDX": "NDX", "RUT": "RUT"}
+
 
 
 @st.cache_data(ttl=900, show_spinner=False)
@@ -249,6 +252,10 @@ def _yfinance_search_quotes(query: str) -> tuple[dict[str, str], ...]:
 
 
 def _yfinance_match(query: str, *, exact_only: bool = False) -> dict[str, str] | None:
+    # Canonical broker/Cboe roots must not be rejected because Yahoo uses ^SPX.
+    index_symbol = _GEX_INDEX_ALIASES.get(str(query or "").strip().upper())
+    if index_symbol:
+        return {"symbol": index_symbol, "name": "Cash-settled index", "exchange": "INDEX"}
     matches = _yfinance_search_quotes(query)
     if not matches:
         return None
