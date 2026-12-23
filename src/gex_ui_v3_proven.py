@@ -487,6 +487,7 @@ def _delete_href(ticker: str) -> str:
     return "?" + urlencode(params, doseq=True)
 
 
+# Deployment marker 2026-12-23: retain native Streamlit deletion; never navigate the browser.
 def _inject_row_trash(markup: str) -> str:
     """Avoid full-page navigation that discards the authenticated Streamlit session.
 
