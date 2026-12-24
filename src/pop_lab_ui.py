@@ -1130,6 +1130,9 @@ def _show_results(client: Any, state: dict[str, Any], batches: list[Any], last_u
                          column_config=_table_link_columns())
     if rejected:
         with st.expander(f"NEAR MATCHES / REJECTED ({len(rejected)}{' SAMPLE' if coverage else ''})", expanded=False):
+            if coverage and coverage.get("rejected_sampled"):
+                st.caption(f"Exact POP checks rejected {coverage.get('probability_only', 0):,} additional combinations before stress modeling. "
+                           "Rejected rows are a representative sample; qualifying results receive full analysis.")
             near = sorted(rejected, key=lambda pair: (len(pair[1]), -pair[0].score))[:100]
             table = _rows([c for c, _ in near])
             table["Failed requirements"] = ["; ".join(reasons) for _, reasons in near]

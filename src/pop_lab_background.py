@@ -35,7 +35,7 @@ _MAX_DOCUMENT = 45_000_000
 _PREFIX = "pop-lab/v1/"
 _RAW_PREFIX = _PREFIX + "raw/"
 _RAW_LIMIT = 16 * 1024 * 1024
-_CHECKPOINT_CHUNK_BYTES = 1024 * 1024
+_CHECKPOINT_CHUNK_BYTES = 4 * 1024 * 1024
 _CHECKPOINT_SQLITE_LIMIT = 512 * 1024 * 1024
 _CHECKPOINT_CHUNK_PREFIX = _PREFIX + "checkpoints/chunks/"
 ENGINE_SCHEMA = 2
@@ -150,6 +150,19 @@ class BackgroundStore:
         return hmac.new(base64.urlsafe_b64decode(self.config.runner_key),
                         b"pop-owner-v1:" + str(vaultkey).encode(), hashlib.sha256).hexdigest()
 
+    def set_io_deadline(self, deadline=None, *, clock=time.monotonic):
+        if deadline is not None and not math.isfinite(float(deadline)):
+            raise BackgroundError("Worker publication deadline is invalid.")
+        self._io_deadline = None if deadline is None else (float(deadline), clock)
+
+    def _check_io_deadline(self, delay=0):
+        # Do not start a request/backoff without its normal timeout margin.
+        # A requests read timeout is not a total wall-clock response deadline.
+        budget = getattr(self, "_io_deadline", None)
+        if budget is not None and budget[1]()+delay+50 > budget[0]:
+            raise BackgroundError("Worker publication time budget reached; the last verified checkpoint is preserved.",
+                                  diagnostic={"category": "deadline"})
+
     def _api(self, method, suffix, *, conditional_etag=None, **kwargs):
         headers = {"Authorization": "Bearer " + self.config.github_token,
                    "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2026-03-10"}
@@ -163,22 +176,26 @@ class BackgroundStore:
         started = time.monotonic()
         diagnostic = {}
         for attempt in range(3 if retryable else 1):
+            self._check_io_deadline()
             try:
                 response = self.http.request(method, "https://api.github.com/repos/" + self.config.repository + suffix,
                     headers=headers, timeout=(5, 45), allow_redirects=False, **kwargs)
             except requests.RequestException as exc:
                 temporary = isinstance(exc, (requests.ConnectionError, requests.Timeout)) and not isinstance(exc, requests.exceptions.SSLError)
                 if temporary and retryable and attempt < 2 and time.monotonic()-started + .5 * 2**attempt < retry_window:
+                    self._check_io_deadline(.5 * 2**attempt)
                     time.sleep(.5 * 2**attempt)
                     continue
                 raise BackgroundError("GitHub background service is temporarily unavailable; saved checkpoints are preserved. Retry or resume the saved job.") from None
             if response.status_code in {500, 502, 503, 504} and retryable and attempt < 2 and time.monotonic()-started + .5 * 2**attempt < retry_window:
+                self._check_io_deadline(.5 * 2**attempt)
                 time.sleep(.5 * 2**attempt)
                 continue
             if response.status_code not in {200, 201, 204, 304, 404, 409, 422}:
                 diagnostic = self._api_diagnostic(response, method, suffix, kwargs)
                 wait = self._rate_delay(diagnostic, attempt)
                 if self.rate_wait and retryable and attempt < 2 and wait is not None:
+                    self._check_io_deadline(wait)
                     time.sleep(wait)
                     continue
             break
@@ -1022,13 +1039,14 @@ class BackgroundStore:
             if not isinstance(value, dict) or value.get("format") != "pop-lab-sqlite-chunks-v1":
                 raise ValueError
             size, digest, chunks = value.get("bytes"), value.get("sha256"), value.get("chunks")
+            chunk_bytes = value.get("chunk_bytes")
             if (type(size) is not int or not 0 < size <= _CHECKPOINT_SQLITE_LIMIT
-                    or type(value.get("chunk_bytes")) is not int or value["chunk_bytes"] != _CHECKPOINT_CHUNK_BYTES
+                    or type(chunk_bytes) is not int or chunk_bytes not in (1024*1024, _CHECKPOINT_CHUNK_BYTES)
                     or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
-                    or not isinstance(chunks, list) or len(chunks) != (size+_CHECKPOINT_CHUNK_BYTES-1)//_CHECKPOINT_CHUNK_BYTES):
+                    or not isinstance(chunks, list) or len(chunks) != (size+chunk_bytes-1)//chunk_bytes):
                 raise ValueError
             for index, chunk in enumerate(chunks):
-                expected_size = min(_CHECKPOINT_CHUNK_BYTES, size-index*_CHECKPOINT_CHUNK_BYTES)
+                expected_size = min(chunk_bytes, size-index*chunk_bytes)
                 if not isinstance(chunk, dict):
                     raise ValueError
                 chunk_digest = chunk.get("sha256")

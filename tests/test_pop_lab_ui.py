@@ -618,6 +618,32 @@ class PopLabUiTests(unittest.TestCase):
         finally:
             del globals()["_rejected_compact_batch"]
 
+    def test_exact_pop_rejected_sampling_is_disclosed_inside_collapsed_table(self) -> None:
+        _, batch = _render_fixture()
+        globals()["_pop_fast_reject_fixture"] = batch
+        try:
+            for sampled in (False, True):
+                with self.subTest(sampled=sampled):
+                    app = AppTest.from_string(
+                        "from src.pop_lab_ui import _show_results,_clean_state\n"
+                        "from tests.test_pop_lab_ui import _pop_fast_reject_fixture\n"
+                        f"coverage=dict(state='COMPLETE',requested=1,prepared=1,qualified=0,evaluated=2501,contracts=4,rejected_sampled={sampled!r},probability_only=2500)\n"
+                        "_show_results(None,_clean_state({'settings':{'min_pop':99,'min_rr':0}}),[_pop_fast_reject_fixture],None,coverage=coverage)\n"
+                    ).run(timeout=20)
+                    self.assertFalse(app.exception, [repr(x) for x in app.exception])
+                    near = next(box for box in app.expander if box.label.startswith("NEAR MATCHES / REJECTED"))
+                    self.assertFalse(near.proto.expanded)
+                    captions = [item.value for item in near.get("caption")]
+                    self.assertEqual(bool(captions), sampled)
+                    if sampled:
+                        self.assertIn("2,500 additional combinations", captions[0])
+                        self.assertIn("qualifying results receive full analysis", captions[0])
+                    table = next(frame.value for frame in near.get("dataframe"))
+                    self.assertEqual(len(table), 1)
+                    self.assertIn("POP", table.loc[0, "Failed requirements"])
+        finally:
+            del globals()["_pop_fast_reject_fixture"]
+
     def test_clicking_compact_row_opens_exact_candidate_and_does_not_override_later_selection(self) -> None:
         base, _ = _render_fixture()
         closing = replace(base, research_only=True, quotes=tuple(SimpleNamespace(**{

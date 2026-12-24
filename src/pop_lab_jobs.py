@@ -190,6 +190,8 @@ class ScanJob:
                 COALESCE(SUM(qualified=0),0) AS near,MAX(pop) AS highest_pop,MAX(rr) AS best_rr,
                 COALESCE(MAX(unbounded),0) AS unbounded,COALESCE(MAX(research),0) AS research FROM results""").fetchone()
             result.update(dict(counts))
+            result["probability_only"] = self._meta(connection, "probability_only") or 0
+            result["rejected_sampled"] = bool(result["probability_only"])
             result["source_frozen"] = bool(self._meta(connection, "source_frozen"))
             result["recorded_coverage"] = self._meta(connection, "recorded_coverage") or {}
             result["source_coverage"] = self._meta(connection, "source_coverage") or {}
@@ -442,8 +444,11 @@ class ScanJob:
                             datetime.fromisoformat(unit["valuation"]), symbol_settings,
                             cursor=_unpack(unit["cursor"]) if unit["cursor"] else None,
                             max_attempts=max(1, min(max_models-models,
-                                _QUICK_ATTEMPTS-int(unit["attempted"]) if quick else max_models-models)))
+                                _QUICK_ATTEMPTS-int(unit["attempted"]) if quick else max_models-models)),
+                            exact_pop_first=not quick)
                         self._store_candidates(connection, page.candidates, settings)
+                        if page.probability_only:
+                            self._set(connection, "probability_only", (self._meta(connection, "probability_only") or 0)+page.probability_only)
                         for reason, count in page.rejection_counts:
                             connection.execute("""INSERT INTO diagnostics VALUES (?,?,?,?)
                                 ON CONFLICT(symbol,expiry,reason) DO UPDATE SET n=n+excluded.n""", (symbol, expiry, reason, count))
@@ -535,6 +540,8 @@ def start_job(symbols: list[str], settings: dict[str, Any], *, vault_key: str = 
         if depth == "Quick":
             connection.execute("""UPDATE units SET status='DEFERRED' WHERE expiry !=
                 (SELECT MIN(other.expiry) FROM units AS other WHERE other.symbol=units.symbol)""")
+        if not resume_deep:
+            job._set(connection, "probability_only", 0)
         source_research = bool(job._meta(connection, "source_research")) if reuse else False
         for key, value in {"generation": job.generation, "settings": model_settings, "depth": depth,
                            "signature": job_signature(symbols, settings), "source_scope": scope,

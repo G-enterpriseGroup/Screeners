@@ -128,6 +128,70 @@ class WorkerTests(unittest.TestCase):
                 self.assertEqual(second[0]-(first[0]+duration), active_interval)
                 self.assertEqual(second[1], "running")
 
+    def test_slow_publication_reserves_final_save_before_work_budget(self):
+        store,_=fixture()
+        manifest=store.submit(["XSP"],{**SETTINGS,"scan_depth":"Deep"},credentials(),"owner")
+        instant,publications=[0.],[]
+        class ProgressJob:
+            index=0
+            def set_paused(self,value):pass
+            def advance(self,client,**kwargs):
+                self.index+=1;instant[0]+=100
+                return self.summary()
+            def summary(self):return {"state":"RUNNING","requested":1,"prepared":1,"qualified":self.index,"evaluated":self.index*100}
+            def query(self,**kwargs):return []
+        job=ProgressJob()
+        def publish(current,supplied,text,**updates):
+            publications.append((instant[0],updates["status"]))
+            instant[0]+=400
+            return {**current,**updates,"checkpoint":"verified-final","summary":job.summary()}
+        with tempfile.TemporaryDirectory() as directory,patch.object(store,"restore_job",return_value=job), \
+             patch.object(store,"checkpoint",side_effect=publish):
+            result=run_job(store,manifest["job_id"],output_dir=directory,budget_seconds=2000,
+                           client_factory=lambda *args:BatchClosingClient(),clock=lambda:instant[0])
+            self.assertTrue((Path(directory)/"results.jsonl").exists())
+        self.assertEqual(publications,[(100.,"running"),(1200.,"partial")])
+        self.assertEqual(result["summary"],job.summary())
+        self.assertEqual(instant[0],1600)
+
+    def test_final_publication_deadline_exports_all_local_rows_and_keeps_saved_counts(self):
+        import json
+        from src.pop_lab_jobs import start_job,_encode
+        from tests.test_pop_lab_jobs import NOW
+        store,http=fixture()
+        settings={**SETTINGS,"scan_depth":"Quick"}
+        manifest=store.submit(["XSP"],settings,credentials(),"owner")
+        job=start_job(["XSP"],settings)
+        saved=store.checkpoint(manifest,job,"verified before models",status="queued")
+        raw=BatchClosingClient(expiries=self.expiries)
+        for _ in range(20):
+            if job.advance(raw,max_reads=3,max_models=256,now=NOW)["state"].startswith("QUICK COMPLETE"):break
+        expected=[_encode(row) for row in job.query()]
+        self.assertTrue(expected)
+        instant,attempts=[0.],[]
+        def late(current,supplied,text,**updates):
+            attempts.append(updates["status"])
+            instant[0]=1260
+            before=len(http.calls)
+            with self.assertRaises(BackgroundError) as error:
+                store._api("GET","/contents/pop-lab/v1/check.enc")
+            self.assertEqual(len(http.calls),before)
+            raise error.exception
+        with tempfile.TemporaryDirectory() as directory,patch.object(store,"restore_job",return_value=job), \
+             patch.object(store,"checkpoint",side_effect=late):
+            result=run_job(store,saved["job_id"],output_dir=directory,budget_seconds=1000,
+                           client_factory=lambda *args:raw,clock=lambda:instant[0])
+            exported=[json.loads(line) for line in (Path(directory)/"results.jsonl").read_text().splitlines()]
+            self.assertEqual(exported,expected)
+            self.assertTrue((Path(directory)/"summary.json").exists())
+            self.assertIn("CHECKPOINT FAILED",(Path(directory)/"scan.log.txt").read_text())
+        self.assertEqual(attempts,["complete"])
+        self.assertTrue(result["publication_failed"])
+        self.assertEqual(result["summary"]["qualified"],0)
+        self.assertEqual(result["checkpoint"],saved["checkpoint"])
+        self.assertGreater(len(exported),result["summary"]["qualified"])
+        self.assertEqual(store.get_manifest(saved["job_id"])["checkpoint"],saved["checkpoint"])
+
     def test_first_match_after_preparation_checkpoint_is_immediate_with_adaptive_cadence(self):
         publications = self._checkpoint_publications([(10., {"prepared": 1}),
             (11., {"prepared": 1, "qualified": 1}), (12., {"prepared": 1, "qualified": 1}),

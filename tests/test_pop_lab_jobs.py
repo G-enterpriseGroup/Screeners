@@ -185,6 +185,132 @@ class PopLabJobTests(unittest.TestCase):
                 "min_rr_enabled": False, "max_risk_enabled": True, "min_volume_enabled": False,
                 "strategy_enabled": True, "scan_depth": "Deep", **overrides}
 
+    def pop_first_fixture(self):
+        class ShapedClosingClient(RecordedClosingClient):
+            def get_option_chain(self, symbol, year, month, day, **kwargs):
+                payload = super().get_option_chain(symbol, year, month, day, **kwargs)
+                pairs = []
+                expiry = date(year, month, day)
+                for strike in (674, 682, 690, 698, 706, 714, 722, 730, 738):
+                    time_value = max(.4, 4-abs(strike-706.62)*.12)
+                    for kind in ("CALL", "PUT"):
+                        intrinsic = max(706.62-strike, 0) if kind == "CALL" else max(strike-706.62, 0)
+                        bid = round(intrinsic+time_value, 4)
+                        pairs.append({kind.title(): broker_leg(kind, root=symbol, strikePrice=strike,
+                            bid=bid, ask=bid+.1, timeStamp=int(CLOSED.timestamp()), volume=300,
+                            openInterest=1000, osiKey=f"{symbol}{expiry:%y%m%d}{kind[0]}{strike*1000:08d}")})
+                payload["OptionChainResponse"]["OptionPair"] = pairs
+                return payload
+        settings = self.modern_settings(min_pop_enabled=True, min_pop=80, max_risk=800,
+            strategy="Automatic", assignment_free=False, search_mode="Deep", fee_per_contract=.65,
+            earnings_avoid_days_enabled=False, earnings_avoid_days=0)
+        return settings, ShapedClosingClient
+
+    @staticmethod
+    def all_qualifiers(job):
+        return [candidate for offset in range(0, job.result_count(), 100) for candidate in job.query(offset=offset)]
+
+    def test_exact_pop_first_keeps_every_full_qualifier_and_cursor_counter_without_source_changes(self):
+        from src.pop_lab_math import Analysis
+        settings, client_type = self.pop_first_fixture()
+        fast, reference = start_job(["XSP"], settings), start_job(["XSP"], settings)
+        fast_client, full_client = client_type(), client_type()
+        original_page = pop_lab_jobs.scan_page
+        def full_analysis(*args, **kwargs):
+            kwargs["exact_pop_first"] = False
+            return original_page(*args, **kwargs)
+        for _ in range(2000):
+            actual = fast.advance(fast_client, max_reads=2, max_models=17, seconds=2, now=NOW)
+            with patch.object(pop_lab_jobs, "scan_page", side_effect=full_analysis):
+                expected = reference.advance(full_client, max_reads=2, max_models=17, seconds=2, now=NOW)
+            self.assertEqual(fast_client.calls, full_client.calls)
+            snapshots = []
+            for job in (fast, reference):
+                with job._connect() as connection:
+                    snapshots.append([tuple(row) for row in connection.execute("SELECT symbol,expiry,source,valuation,cursor,status,attempted,evaluated,prefiltered FROM units ORDER BY symbol,expiry")])
+            self.assertEqual(snapshots[0], snapshots[1])
+            if actual["state"].startswith("COMPLETE"):
+                self.assertTrue(expected["state"].startswith("COMPLETE"))
+                break
+        else:
+            self.fail("Lockstep source/model cursors did not complete")
+        qualifiers = self.all_qualifiers(fast)
+        self.assertTrue(qualifiers)
+        self.assertEqual(qualifiers, self.all_qualifiers(reference))
+        self.assertEqual(fast.signature(), reference.signature())
+        self.assertEqual(fast_client.calls, full_client.calls)
+        for key in ("attempted", "evaluated", "prefiltered", "qualified", "done", "n", "tickers_done"):
+            self.assertEqual(actual[key], expected[key], key)
+        self.assertGreater(actual["probability_only"], 0)
+        self.assertTrue(actual["rejected_sampled"])
+        self.assertEqual(expected["probability_only"], 0)
+        retained = qualifiers+fast.query(qualified=False)
+        with fast._connect() as connection:
+            self.assertLessEqual(connection.execute("SELECT COUNT(*) FROM results WHERE qualified=0").fetchone()[0], 100)
+        self.assertTrue(all(isinstance(candidate.analysis, Analysis) and candidate.analysis.stress_pop for candidate in retained))
+
+    def test_legacy_checkpoint_pop_counter_default_pause_and_resume_need_no_source_rereads(self):
+        settings, client_type = self.pop_first_fixture()
+        client = client_type()
+        job = start_job(["XSP"], settings)
+        job.advance(client, max_reads=8, max_models=1, seconds=2, now=NOW)
+        with job._connect() as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM units WHERE source IS NOT NULL").fetchone()[0], 2)
+            connection.execute("DELETE FROM meta WHERE key='probability_only'")
+        job.set_paused(True)
+        path = Path(self.directory.name)/"legacy-pop-counter.sqlite"
+        with job._connect() as source, sqlite3.connect(path) as target:
+            source.backup(target)
+        resumed = ScanJob(str(path), job.generation)
+        before = resumed.summary()
+        self.assertEqual(before["probability_only"], 0)
+        self.assertFalse(before["rejected_sampled"])
+        calls = list(client.calls)
+        self.assertEqual(resumed.advance(client, max_reads=0, now=NOW)["state"], "PAUSED")
+        self.assertEqual(client.calls, calls)
+        resumed.set_paused(False)
+        done = self.complete(resumed, client, max_reads=0, max_models=17)
+        self.assertTrue(done["state"].startswith("COMPLETE"))
+        self.assertGreater(done["probability_only"], 0)
+        self.assertEqual(client.calls, calls)
+        reference = start_job(["XSP"], settings)
+        original_page = pop_lab_jobs.scan_page
+        def full_analysis(*args, **kwargs):
+            kwargs["exact_pop_first"] = False
+            return original_page(*args, **kwargs)
+        with patch.object(pop_lab_jobs, "scan_page", side_effect=full_analysis):
+            expected = self.complete(reference, client_type(), max_reads=2, max_models=17)
+        self.assertEqual(self.all_qualifiers(resumed), self.all_qualifiers(reference))
+        self.assertEqual(done["attempted"], expected["attempted"])
+        self.assertEqual(done["evaluated"], expected["evaluated"])
+
+    def test_criteria_and_recorded_replays_reset_only_new_pop_accounting_and_keep_source(self):
+        settings, client_type = self.pop_first_fixture()
+        client = client_type()
+        source = start_job(["XSP"], settings)
+        self.complete(source, client, max_models=17)
+        self.assertGreater(source.summary()["probability_only"], 0)
+        source_before = self.logical_database(source)
+        old_signature = source.signature()
+        changed = {**settings, "min_pop": 70}
+        replay = replay_recorded_job(source, ["XSP"], changed)
+        self.assertEqual(replay.summary()["probability_only"], 0)
+        self.assertFalse(replay.summary()["rejected_sampled"])
+        self.assertEqual(self.logical_database(source), source_before)
+        self.assertEqual(source.signature(), old_signature)
+        class NoMarket:
+            def __getattr__(self, name):
+                raise AssertionError("Frozen replay requested a source: "+name)
+        self.complete(replay, NoMarket(), max_reads=0, max_models=17)
+        self.assertEqual(self.logical_database(source), source_before)
+        calls = list(client.calls)
+        rescored = start_job(["XSP"], changed, previous=source)
+        self.assertEqual(rescored.summary()["probability_only"], 0)
+        self.assertFalse(rescored.summary()["rejected_sampled"])
+        self.complete(rescored, client, max_reads=0, max_models=17)
+        self.assertEqual(client.calls, calls)
+        self.assertEqual(self.all_qualifiers(rescored), self.all_qualifiers(replay))
+
     def test_live_stale_header_reprepares_before_pending_dates_and_checkpoint_resume(self):
         for modern in (False, True):
             with self.subTest(modern=modern):

@@ -431,5 +431,59 @@ class PopLabExactIntegrationParityTests(unittest.TestCase):
         self.assertEqual(compared,240)
 
 
+class PopLabProbabilityScreenTests(unittest.TestCase):
+    def test_exact_pop_screen_matches_full_analysis_all_families_and_boundaries(self):
+        positions = (
+            (("BUY","CALL",100,5,5.2,1),("SELL","CALL",105,2,2.2,1)),
+            (("SELL","CALL",100,5,5.2,1),("BUY","CALL",105,2,2.2,1)),
+            (("BUY","PUT",105,5,5.2,1),("SELL","PUT",100,2,2.2,1)),
+            (("SELL","PUT",105,5,5.2,1),("BUY","PUT",100,2,2.2,1)),
+            (("BUY","PUT",100,2,2.2,1),("BUY","CALL",100,2,2.2,1)),
+            (("BUY","PUT",95,.8,1,1),("BUY","CALL",105,.8,1,1)),
+            (("BUY","CALL",90,5,5.2,1),("SELL","CALL",100,2,2.2,2),("BUY","CALL",110,.8,1,1)),
+            (("BUY","PUT",90,.8,1,1),("SELL","PUT",100,2,2.2,2),("BUY","PUT",110,5,5.2,1)),
+            (("BUY","PUT",90,.8,1,1),("SELL","PUT",95,2,2.2,1),("SELL","CALL",105,2,2.2,1),("BUY","CALL",110,.8,1,1)),
+            (("BUY","PUT",90,.8,1,1),("SELL","PUT",100,3,3.2,1),("SELL","CALL",100,3,3.2,1),("BUY","CALL",110,.8,1,1)),
+        )
+        screened = admitted = 0
+        for position in positions:
+            legs = tuple(Leg(action,kind,strike,bid,ask,SETTLEMENT.date(),quantity=quantity,
+                             exercise_style="AMERICAN",settlement="PHYSICAL",quote_time=VALUATION)
+                         for action,kind,strike,bid,ask,quantity in position)
+            for pricing in ("natural","midpoint"):
+                for iv,fee,rate in ((.05,0,0),(.3,2.6,.04),(1.2,7,-.01)):
+                    options=dict(spot=100,atm_iv=iv,valuation_time=VALUATION,settlement_time=SETTLEMENT,
+                                 pricing=pricing,fee_dollars=fee,slippage_dollars=.17,
+                                 risk_free_rate=rate,dividend_yield=.02,assignment_free_only=False)
+                    expected=analyze(legs,**options)
+                    percent=expected.pop*100
+                    for minimum in (0,80,100,max(0,percent-1e-8),min(100,percent+.5e-9),min(100,percent+2e-9),
+                                    min(100,math.nextafter(percent+1e-9,-math.inf)),
+                                    min(100,math.nextafter(percent+1e-9,math.inf))):
+                        with self.subTest(position=position,pricing=pricing,iv=iv,minimum=minimum):
+                            if percent+1e-9 < minimum:
+                                with patch.object(model,"_touch_probability",wraps=model._touch_probability) as touch:
+                                    with self.assertRaises(model.ProbabilityRejected) as rejection:
+                                        analyze(legs,**options,minimum_pop_percent=minimum)
+                                self.assertEqual(rejection.exception.pop,expected.pop)
+                                touch.assert_not_called()
+                                screened+=1
+                            else:
+                                self.assertEqual(analyze(legs,**options,minimum_pop_percent=minimum),expected)
+                                admitted+=1
+        self.assertGreater(screened,100)
+        self.assertGreater(admitted,100)
+
+    def test_pop_screen_keeps_invalid_quote_and_position_guards(self):
+        legs=(Leg("BUY","CALL",100,2,2.1,SETTLEMENT.date()),Leg("BUY","PUT",100,2,2.1,SETTLEMENT.date()))
+        options=dict(spot=100,atm_iv=.2,valuation_time=VALUATION,settlement_time=SETTLEMENT)
+        for minimum in (-1,101,float("nan"),float("inf")):
+            with self.subTest(minimum=minimum),self.assertRaises(ValueError):
+                analyze(legs,**options,minimum_pop_percent=minimum)
+        crossed=(model.replace(legs[0],bid=3),legs[1])
+        with self.assertRaisesRegex(ValueError,"Crossed"):
+            analyze(crossed,**options,minimum_pop_percent=100)
+
+
 if __name__ == "__main__":
     unittest.main()

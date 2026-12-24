@@ -25,7 +25,7 @@ from datetime import date, datetime
 from typing import Any, Callable, Sequence
 from zoneinfo import ZoneInfo
 
-from src.pop_lab_math import Leg, analyze
+from src.pop_lab_math import Leg, ProbabilityRejected, analyze
 from src.pop_lab_filters import (expiry_allowed, expiry_bounds, filter_enabled, is_modern,
                                  numeric_limit, score_budget, selected_strategy)
 from src.vertical_options import validate_vertical
@@ -98,6 +98,7 @@ class ScanPage:
     complete: bool
     symbol: str = ""
     contract_rejection_counts: tuple[tuple[str, int], ...] = ()
+    probability_only: int = 0
 
 
 def _finite(value: Any) -> float | None:
@@ -910,10 +911,17 @@ def _deep_spec(unit: dict[str, Any], ordinal: int, *, prioritized: bool = False)
 
 
 def _deep_prefilter(name: str, quotes: tuple[Any, ...], sides: tuple[str, ...],
-                    quantities: tuple[int, ...], settings: dict[str, Any]) -> str | None:
+                    quantities: tuple[int, ...], settings: dict[str, Any], *,
+                    leg_cache: dict[int, str | None] | None = None) -> str | None:
     """Only exact necessary conditions; no POP, strike-distance or rank approximation."""
     for q in quotes:
-        reason = _deep_leg_rejection(q, settings)
+        if leg_cache is None:
+            reason = _deep_leg_rejection(q, settings)
+        else:
+            key = id(q)
+            if key not in leg_cache:
+                leg_cache[key] = _deep_leg_rejection(q, settings)
+            reason = leg_cache[key]
         if reason:
             return reason
     if settings.get("assignment_free", True) and any(
@@ -1116,13 +1124,15 @@ def _ranked_units(units, spot: float, valuation_time: datetime, settings):
 
 def scan_page(symbol: str, spot: float, rows: Sequence[Any], valuation_time: datetime,
               settings: dict[str, Any], *, cursor: dict[str, Any] | None = None,
-              max_attempts: int = 500) -> ScanPage:
+              max_attempts: int = 500, exact_pop_first: bool = False) -> ScanPage:
     """Advance all-strike strategy work without a total combination cutoff.
 
     The JSON cursor fingerprints fixed inputs/settings/model time. Each page
     checks at most ``max_attempts`` structural slots, fairly alternating every
     active expiration/root/family. A partial page is never an exhaustive scan.
     """
+    if type(exact_pop_first) is not bool:
+        raise ValueError("exact_pop_first must be a boolean")
     if type(max_attempts) is not int or max_attempts < 1:
         raise ValueError("max_attempts must be a positive integer")
     if valuation_time.tzinfo is None:
@@ -1163,6 +1173,14 @@ def scan_page(symbol: str, spot: float, rows: Sequence[Any], valuation_time: dat
     active = deque(i for i in (*range(start, len(units)), *range(start)) if positions[i] < units[i]["count"])
     candidates = []
     rejected = Counter()
+    leg_cache = {}
+    sampled_rejections = set()
+    minimum_pop = numeric_limit(settings, "min_pop", 85) if exact_pop_first and not ranked and filter_enabled(settings, "min_pop") else None
+    if minimum_pop is not None and not is_modern(settings):
+        minimum_pop = minimum_pop or 85
+    if minimum_pop is not None and not 0 < minimum_pop <= 100:
+        minimum_pop = None
+    probability_only = 0
     attempted = prefiltered = evaluated = 0
     while active and attempted < max_attempts:
         index = active.popleft()
@@ -1177,7 +1195,7 @@ def scan_page(symbol: str, spot: float, rows: Sequence[Any], valuation_time: dat
             rejected["Outside the selected strategy structure"] += 1
             continue
         quotes, sides, quantities = spec
-        reason = _deep_prefilter(unit["name"], quotes, sides, quantities, settings)
+        reason = _deep_prefilter(unit["name"], quotes, sides, quantities, settings, leg_cache=leg_cache)
         if reason:
             prefiltered += 1
             rejected[reason] += 1
@@ -1190,10 +1208,21 @@ def scan_page(symbol: str, spot: float, rows: Sequence[Any], valuation_time: dat
             fees = sum(quantities) * 2 * float(settings.get("fee_per_contract", .65) or 0)
             slippage = sum(quantities) * float(settings.get("slippage_per_contract", 0) or 0)
             iv = sum(unit["atm_pair"]) / 2
-            analysis = analyze(legs, spot=value, atm_iv=iv, valuation_time=valuation_time,
-                               settlement_time=unit["settlement"], pricing=str(settings.get("pricing", "Natural")).lower(),
-                               fee_dollars=fees, slippage_dollars=slippage,
-                               assignment_free_only=bool(settings.get("assignment_free", True)))
+            arguments = dict(spot=value, atm_iv=iv, valuation_time=valuation_time,
+                             settlement_time=unit["settlement"], pricing=str(settings.get("pricing", "Natural")).lower(),
+                             fee_dollars=fees, slippage_dollars=slippage,
+                             assignment_free_only=bool(settings.get("assignment_free", True)))
+            try:
+                analysis = analyze(legs, **arguments, **({"minimum_pop_percent": minimum_pop} if minimum_pop is not None else {}))
+            except ProbabilityRejected as exc:
+                sample_key = (unit["expiry"], unit["family"])
+                if sample_key in sampled_rejections:
+                    evaluated += 1
+                    probability_only += 1
+                    rejected[str(exc)] += 1
+                    continue
+                sampled_rejections.add(sample_key)
+                analysis = analyze(legs, **arguments)
         except (ValueError, TypeError, ArithmeticError) as exc:
             rejected[str(exc).split(";", 1)[0][:100]] += 1
             continue
@@ -1213,6 +1242,8 @@ def scan_page(symbol: str, spot: float, rows: Sequence[Any], valuation_time: dat
                               settings.get("earnings_date"), bool(settings.get("is_index", False)),
                               reliability, notes, execution, research, research_reasons)
         candidates.append(replace(candidate, reasons=qualification(candidate, settings)))
+    if probability_only:
+        diagnostics.append("Exact POP-first checks retain every qualifier; low-POP rejected rows are a bounded fully analyzed representative sample")
     complete = not active
     next_cursor = None if complete else {"version": cursor_version, "scope": signature,
                                          "positions": positions, "next": active[0]}
@@ -1221,4 +1252,4 @@ def scan_page(symbol: str, spot: float, rows: Sequence[Any], valuation_time: dat
                        "Full-strike work complete" if complete else "Full-strike work in progress; resume the returned cursor")
     return ScanPage(tuple(candidates), next_cursor, attempted, prefiltered, evaluated, len(valid),
                     tuple(diagnostics), tuple(sorted(rejected.items())), complete, symbol,
-                    tuple(sorted(contract_rejections.items())) if cursor is None else ())
+                    tuple(sorted(contract_rejections.items())) if cursor is None else (), probability_only)

@@ -138,7 +138,10 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=5400,
 
     The possible crash-replay window also includes an in-flight publication.
     Explicit numeric checkpoint intervals retain the fixed-cadence behavior.
+    Finalization reserves publication time and five further minutes for bounded
+    I/O, leaving the default runner's last five minutes for local artifacts.
     """
+    started = clock()
     directory = Path(output_dir)
     directory.mkdir(parents=True, exist_ok=True)
     manifest = store.get_manifest(job_id)
@@ -197,7 +200,9 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=5400,
     manifest = store._mutate_manifest(job_id, claim)
     recorder = None if recorded else RawMarketRecorder(store, manifest, secrets)
     job = None
-    started = saved = clock()
+    saved = clock()
+    store.set_io_deadline(started+budget_seconds, clock=clock)
+    publication_duration = 0
     adaptive_checkpoints = checkpoint_seconds is None
     checkpoint_interval = 300 if adaptive_checkpoints else checkpoint_seconds
     control_checked = started-10
@@ -208,7 +213,7 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=5400,
         return {**current, **updates}
     def guard():
         nonlocal control_checked
-        if clock()-started >= budget_seconds:
+        if budget_seconds-(clock()-started) <= max(60, 2*publication_duration):
             raise WorkerStop("partial", "Worker time budget reached; resume the verified checkpoint to continue.")
         if not recorded and datetime.fromisoformat(request["expires_at"]) <= _now():
             raise WorkerStop("partial", "E*TRADE authorization expired; saved coverage is retained.")
@@ -290,7 +295,7 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=5400,
                 or summary.get("done", 0) > 0 or summary.get("prepared", 0) > 0 and elapsed >= 10)
             first_match = summary.get("qualified", 0) > 0 and (manifest.get("summary") or {}).get("qualified") == 0
             if first_progress or first_match or elapsed >= checkpoint_interval:
-                publication_started = clock() if adaptive_checkpoints else None
+                publication_started = clock()
                 try:
                     phase = "raw source publication"
                     if recorder is not None:
@@ -300,18 +305,22 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=5400,
                 phase = "checkpoint publication"
                 manifest = store.checkpoint(manifest, job, log.text(), status="running", lease=owner)
                 saved = clock()
+                publication_duration = max(0, saved-publication_started)
                 if adaptive_checkpoints:
-                    checkpoint_interval = max(300, min(900, 2*max(0, saved-publication_started)))
+                    checkpoint_interval = max(300, min(900, 2*publication_duration))
     except WorkerStop as exc:
         final_status, error = exc.status, log.clean(str(exc))
         log.event("STOP", phase=phase, reason=error)
     except BackgroundError as exc:
+        if exc.diagnostic.get("category") == "deadline":
+            final_status = "partial"
         error = log.clean(str(exc))
         log.event("FAILED", phase=phase, reason=error)
     except Exception as exc:
         error = "Worker failed (" + type(exc).__name__ + "); the last verified checkpoint remains available."
         log.event("FAILED", phase=phase, reason=error, frames=_failure_frames(exc.__traceback__))
     finally:
+        store.set_io_deadline(started+budget_seconds+300, clock=clock)
         log.event("FINISH", status=final_status, error=error)
         cache_updates = {}
         try:
@@ -364,6 +373,7 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=5400,
              "raw_cache_bytes", "raw_cache_gaps", "raw_cache_uncached_reads")}, default=str, indent=2)), encoding="utf-8")
         if recorder is not None:
             recorder.close()
+        store.set_io_deadline()
     return manifest
 
 
