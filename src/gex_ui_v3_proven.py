@@ -241,6 +241,10 @@ def _sync_background_results(vault_key: str) -> int:
         return 0
     result_map = _base.core._results(key)
     result_map.update(pending)
+    # Persist each completed batch immediately, not only when the entire
+    # refresh finishes. Streamlit reruns/restarts must retain successful rows.
+    from src.gex_snapshot_cache import _save_server_snapshot
+    _save_server_snapshot(key, etrade_results=pending)
     return len(pending)
 
 
