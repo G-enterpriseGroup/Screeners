@@ -1385,6 +1385,11 @@ def _render_cboe_overview(
         html_heading="CBOE OVERVIEW",
     )
     st.html(_decorate_cboe_overview_markup(markup, result_map))
+    # Keep failed-refresh diagnostics visible after Streamlit reruns.
+    visible_failures = cboe_snapshot(vault_key).get("failures") or {}
+    for failed_symbol in tickers:
+        if failed_symbol in visible_failures and failed_symbol not in result_map:
+            st.error(f"{failed_symbol} CBOE REFRESH FAILED // {visible_failures[failed_symbol]}")
 
     if tickers:
         st.caption("PER-TICKER REFRESH")
