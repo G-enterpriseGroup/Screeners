@@ -4813,3 +4813,17 @@ Append-only record of production fixes. Read this after `src/ARCHITECTURE.md` be
 - **Boundaries:** Seven production-line changes only. No credential invention, retimed old token, expiry bypass, permission/scope expansion, automatic verifier submission, Disconnect/revoke, global Streamlit patch, session-persistence/core/client/signing change, scanner/model/worker/workflow change, shared theme/navigation or other-feature edit. The broker authorization and final live connection still require actual acceptance; successful synthetic tests are not a live session.
 - **Validation:**38 OAuth/holdings/encrypted-session tests pass in1.399seconds. Ten focused OAuth tests independently pass under allfive hash seeds in1.290/1.291/1.325/1.314/1.318seconds with allthree Python source hashes unchanged. Coverage includes plain and existing real-wrapper connected flows, visible correct authorization link, wrong-code old-pair retention, successful replacement, consumed-request recovery without losing the old pair, and post-exchange account errors without authorization replay. All19 offline current/legacy route-session renders pass in4.439seconds with zero broker clients/credentials and public network calls blocked. Three affected Python syntax checks, architecture guard, exact whitelist, whitespace and independent peer review pass. The existing hosted browser gate retains its clipboard/alignment checks and adds connected reauthorization, failed-code preservation and a second successful exchange. Hosted CI, fresh-process deployment, health and actual broker acceptance follow in the release receipt.
 - **Lesson:** A pending authorization must stay reachable while a previous session remains stored. Preserve valid session material until the new exchange succeeds, and never use token presence to infer that the current exchange completed. Final commit/source and acceptance evidence belong in the release receipt.
+
+## 2026-12-24 — GEX incremental refresh result persistence
+
+- **Feature:** E*TRADE GEX background refresh result persistence.
+- **Production file:** `src/gex_ui_v3_proven.py`.
+- **Problem:** Successfully calculated rows appear during refresh, then disappear after a Streamlit rerun and show REFRESH again.
+- **Cause addressed:** Background results were merged into the in-memory vault before the complete batch ended, but the durable server snapshot was only guaranteed at batch completion.
+- **Change:** Persist each newly synced completed ticker batch via existing `_save_server_snapshot`, preserving last-successful results.
+- **Preserved:** GEX math, concurrency, OAuth, ticker list, other tabs and existing refresh behavior.
+- **Not changed:** Risk, Holdings, navigation, shared core, GEX calculation formulas.
+- **Tests:** Source-level review; GitHub architecture workflow pending; live Streamlit rerun regression not verified.
+- **Architecture guard:** Pending.
+- **Commit:** `80ad383fedac239edb1e7d8ad4aa6d030411c879`.
+- **Lesson:** Do not wait for a long-running all-expirations batch to finish before saving completed rows.
