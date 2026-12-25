@@ -491,14 +491,31 @@ def _delete_href(ticker: str) -> str:
     return "?" + urlencode(params, doseq=True)
 
 
-# Deployment marker 2026-12-23: retain native Streamlit deletion; never navigate the browser.
 def _inject_row_trash(markup: str) -> str:
-    """Avoid full-page navigation that discards the authenticated Streamlit session.
+    """Place one left-aligned clickable trash icon inside every ticker cell."""
+    if 'class="gexv3-summary"' not in markup:
+        return markup
 
-    Use the existing native SAVED TICKERS selector + trash button instead.
-    The table must not contain target=_self deletion hyperlinks.
-    """
-    return markup
+    def replace_symbol(match: re.Match[str]) -> str:
+        ticker = html.unescape(match.group(1)).strip().upper()
+        ticker_html = html.escape(ticker)
+        href = html.escape(_delete_href(ticker), quote=True)
+        return (
+            '<td class="sym">'
+            '<span class="gexv3-symbol-wrap">'
+            f'<a class="gexv3-trash-link" href="{href}" target="_self" '
+            f'aria-label="Delete {ticker_html} from GEX" '
+            f'title="Delete {ticker_html} from GEX">🗑</a>'
+            f'<span class="gexv3-symbol-text">{ticker_html}</span>'
+            '</span>'
+            '</td>'
+        )
+
+    return re.sub(
+        r'<td class="sym">([^<]+)</td>',
+        replace_symbol,
+        markup,
+    )
 
 
 def _gamma_regime(result: dict[str, Any]) -> tuple[str, str]:
