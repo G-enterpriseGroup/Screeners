@@ -68,8 +68,6 @@ def _url_candidates(symbol: str) -> list[str]:
     normalized = _normalize_symbol(symbol)
     normal = f"https://cdn.cboe.com/api/global/delayed_quotes/options/{normalized}.json"
     index = f"https://cdn.cboe.com/api/global/delayed_quotes/options/_{normalized}.json"
-    if normalized == "SPX":
-        return [index, "https://cdn.cboe.com/api/global/delayed_quotes/options/_SPXW.json", normal]
     return [index, normal] if normalized in INDEX_SYMBOLS else [normal, index]
 
 
