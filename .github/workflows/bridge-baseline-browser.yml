@@ -1,0 +1,32 @@
+name: Bridge release baseline browser diagnostic
+
+on:
+  push:
+    branches: ["codex/bridge-baseline-browser-20261226"]
+
+permissions:
+  contents: read
+
+jobs:
+  unchanged-production-browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout unchanged production baseline
+        uses: actions/checkout@v4
+        with:
+          ref: b7a1680c82c330b5e6a839a7f8cda4898c9b238a
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install identical browser regression dependencies
+        run: |
+          python -m pip install -r requirements.txt
+          python -m pip install selenium==4.36.0
+      - name: Verify exact unchanged baseline
+        run: |
+          test "$(git rev-parse HEAD)" = "b7a1680c82c330b5e6a839a7f8cda4898c9b238a"
+          git status --porcelain
+      - name: Run unchanged synthetic browser gate
+        run: python scripts/test_vertical_options_scanner_browser.py
