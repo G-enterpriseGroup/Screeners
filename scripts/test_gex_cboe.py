@@ -27,6 +27,7 @@ from src import gex_workspace_v2 as workspace
 from src import gex_quality
 from tests.test_gex_quality import GexQualityTests  # Keep the existing GEX CI entrypoint complete.
 from tests.test_gex_gamma_profile import GexGammaProfileTests
+from tests.test_gex_interactions import GexTickerIdentityTests, GexIncrementalRecoveryTests, GexOverviewActionTests
 
 
 def occ(symbol: str, expiry, cp: str, strike: float) -> str:
@@ -1746,6 +1747,30 @@ class EtradePublicationTests(unittest.TestCase):
         self.assertEqual(memory.etrade_publication(self.key)["status"], "ERROR")
         self.assertEqual(core._results(self.key)["SPY"]["updated"], self.result["updated"])
 
+    def test_failed_first_ticker_has_no_levels_and_partial_receipt_cannot_hide_extra_rows(self):
+        import hashlib
+
+        state = {**self.state, "tickers": ["SPX", "SPY"]}
+        with patch.object(ui.st, "session_state", {"_gex_state": state}):
+            self.assertTrue(ui._publish_etrade_master_a6(
+                self.key, state, {"SPY": self.result}, {"SPX": "No index chain available"}))
+            receipt = memory.etrade_publication(self.key)
+            self.assertEqual(ui._receipt_quality_error(receipt), "")
+            block = ui._proven._pine_ticker_block(receipt["payload"][1:-1], "SPX")
+            self.assertIn("Exported:", block)
+            self.assertNotIn("SPOT,", block)
+            self.assertNotIn("GFLIP,", block)
+            self.assertEqual(set(receipt["qualityAttestation"]), {"SPY"})
+            valid = copy.deepcopy(receipt)
+            receipt["payload"] = receipt["payload"].replace(
+                "ERROR: No index chain available", "ERROR: No index chain available\nSPOT,999,0")
+            receipt["payloadSha256"] = hashlib.sha256(receipt["payload"].encode()).hexdigest()
+            self.assertIn("failed ticker contains invalid export rows", ui._receipt_quality_error(receipt))
+            receipt.clear()
+            receipt.update(valid)
+            receipt["failures"]["SPY"] = "forged failure"
+            self.assertIn("failure coverage is invalid", ui._receipt_quality_error(receipt))
+
     def test_legacy_calculation_without_quality_cannot_replace_complete_public_txt(self):
         legacy = copy.deepcopy(self.result)
         legacy.pop("dataQuality")
@@ -2002,7 +2027,7 @@ st.session_state["observed_master_source"] = state
             self.assertEqual(etrade.call_count, int(expected == "ETRADE"))
             self.assertEqual(cboe.call_count, int(expected == "CBOE"))
 
-    def test_partial_background_completion_keeps_previous_complete_txt_and_saves_successes(self):
+    def test_partial_background_completion_publishes_successes_and_error_blocks(self):
         failures = {"QQQ": "chain unavailable"}
         state = {**self.state, "tickers": ["SPY", "QQQ"]}
         job = {"status": "DONE_WITH_ERRORS", "results": {"SPY": self.result}, "failures": failures}
@@ -2011,12 +2036,14 @@ st.session_state["observed_master_source"] = state
               patch.dict(ui._proven._BACKGROUND_JOBS, {self.key: job}),
               patch.object(ui.st, "session_state", {})):
             ui._run_background_refresh_with_master_export(self.key, state, state["tickers"], lambda: None)
-        self.publish.assert_not_called()
-        self.assertEqual(self.path.read_text(), "previous-complete-published-file")
+        self.publish.assert_called_once()
+        self.assertIn("SPOT,100,0", self.path.read_text())
+        self.assertIn("Ticker: QQQ\nERROR: chain unavailable", self.path.read_text())
+        self.assertNotIn("SPOT", ui._proven._pine_ticker_block(self.path.read_text(), "QQQ"))
         self.assertEqual(core._results(self.key)["SPY"], self.result)
         receipt = memory.etrade_publication(self.key)
-        self.assertEqual(receipt["status"], "ERROR")
-        self.assertTrue(receipt["refresh_required"])
+        self.assertEqual(receipt["status"], "OK")
+        self.assertFalse(receipt.get("refresh_required"))
         self.assertIn("QQQ", receipt["failures"])
 
     def test_completed_job_keeps_polling_until_publication_finishes_then_rerenders(self):
@@ -2134,8 +2161,8 @@ st.session_state["observed_master_source"] = state
                 finish_upload.set()
                 thread.join(5)
 
-    def test_ticker_add_uses_selected_source_and_rebuilds_missing_saved_tickers_once(self):
-        for existing, expected in (({"SPY": self.result}, ["QQQ"]), ({}, ["SPY", "QQQ"])):
+    def test_ticker_add_queues_background_refresh_without_foreground_market_reads(self):
+        for existing in ({"SPY": self.result}, {}):
             current = copy.deepcopy(existing)
             refreshed = []
             notices = []
@@ -2154,12 +2181,18 @@ st.session_state["observed_master_source"] = state
                   patch.object(core, "_results", return_value=current),
                   patch.object(core, "_refresh_one", side_effect=refresh),
                   patch.object(ui, "_publish_current_etrade_master_a6", return_value=True) as publish,
-                  patch.object(ui, "_refresh_cboe_batch") as cboe):
-                ui.render_gex(object(), self.key, None)
-            self.assertEqual(refreshed, expected)
-            self.assertEqual(set(current), {"SPY", "QQQ"})
-            self.assertIn("GITHUB VERIFIED", notices[0])
-            publish.assert_called_once_with(self.key, state, {})
+                  patch.object(ui, "_refresh_cboe_batch") as cboe,
+                  patch.object(ui._proven, "_start_background_refresh", return_value=True) as start):
+                factory = Mock()
+                touch = Mock()
+                ui.render_gex(object(), self.key, touch, background_client_factory=factory)
+            self.assertEqual(refreshed, [])
+            self.assertEqual(current, existing)
+            self.assertIn("REFRESH QUEUED", notices[0])
+            start.assert_called_once_with(self.key, state, factory)
+            touch.assert_called_once()
+            factory.assert_not_called()
+            publish.assert_not_called()
             cboe.assert_not_called()
 
 
@@ -3265,8 +3298,8 @@ class EtradeDteModePublicationTests(unittest.TestCase):
                   patch.object(ui, "_refresh_cboe_batch") as refresh):
                 ui._render_cboe_overview(self.key, state, base._overview_html)
             markup = render.call_args.args[0]
-            self.assertRegex(markup, r">60(?:</a>)?</td>")
-            self.assertEqual("gex_dte=SPY" in markup, has_editor)
+            self.assertRegex(markup, r">60(?:</button>)?</td>")
+            self.assertEqual('data-gex-action="dte"' in markup, has_editor)
             self.assertEqual(state, original)
             self.assertEqual(results["SPY"]["maxDte"], 60)
             refresh.assert_not_called()
@@ -3283,7 +3316,7 @@ class EtradeDteModePublicationTests(unittest.TestCase):
         self.assertEqual(self.path.read_text(), "previous-published-window")
         self.assertEqual(memory.etrade_publication(self.key)["status"], "ERROR")
 
-    def test_incomplete_master_rejects_missing_empty_and_wrong_scope_tickers(self):
+    def test_incomplete_master_exports_error_only_for_missing_empty_and_wrong_scope_tickers(self):
         self.state["tickers"] = ["SPY", "QQQ"]
         for other in (None, {}, {**self.result, "symbol": "QQQ", "maxDte": 90}):
             with self.subTest(other=other):
@@ -3292,14 +3325,20 @@ class EtradeDteModePublicationTests(unittest.TestCase):
                     results["QQQ"] = other
                 self.path.write_text("previous-complete-txt")
                 with patch.object(ui.st, "session_state", {"_gex_state": self.state}):
-                    self.assertFalse(ui._publish_etrade_master_a6(self.key, self.state, results))
-                self.publish.assert_not_called()
-                self.assertEqual(self.path.read_text(), "previous-complete-txt")
+                    self.assertTrue(ui._publish_etrade_master_a6(self.key, self.state, results))
+                self.assertIn("SPOT,100,0", self.path.read_text())
+                failed_block = ui._proven._pine_ticker_block(self.path.read_text()[1:-1], "QQQ")
+                self.assertIn("ERROR:", failed_block)
+                self.assertNotIn("SPOT,", failed_block)
+                self.assertNotIn("CALLWALL,", failed_block)
                 receipt = memory.etrade_publication(self.key)
-                self.assertTrue(receipt["refresh_required"])
+                self.assertEqual(receipt["status"], "OK")
+                self.assertFalse(receipt.get("refresh_required"))
                 self.assertIn("QQQ", receipt["failures"])
+                self.assertEqual(set(receipt["qualityAttestation"]), {"SPY"})
+                self.assertEqual(ui._receipt_quality_error(receipt), "")
 
-    def test_partial_batch_cannot_be_republished_by_one_manual_success_until_all_failures_recover(self):
+    def test_partial_batch_updates_successes_without_reusing_failed_ticker_levels(self):
         self.state["tickers"] = ["SPY", "QQQ"]
         results = core._results(self.key)
         results["QQQ"] = {**self.result, "symbol": "QQQ"}
@@ -3315,19 +3354,21 @@ class EtradeDteModePublicationTests(unittest.TestCase):
               patch.object(ui.st, "session_state", {"_gex_state": self.state})):
             ui._run_background_refresh_with_master_export(self.key, self.state, self.state["tickers"], lambda: None)
             self.assertEqual(results["SPY"]["updated"], refreshed["updated"])
-            self.assertEqual(self.path.read_text(), complete_payload)
+            self.assertNotEqual(self.path.read_text(), complete_payload)
+            self.assertIn("SPOT,101,0", self.path.read_text())
+            self.assertNotIn("SPOT", ui._proven._pine_ticker_block(self.path.read_text()[1:-1], "QQQ"))
             # SPY succeeding again must not silently erase QQQ's failed read.
             results["SPY"] = {**refreshed, "updated": "2026-12-04T12:02:00-05:00"}
-            self.assertFalse(ui._publish_current_etrade_master_a6(self.key, self.state))
-            self.assertFalse(ui._publish_cached_etrade_payload(self.key, self.state))
-            self.publish.assert_not_called()
-            self.assertEqual(self.path.read_text(), complete_payload)
+            self.assertTrue(ui._publish_current_etrade_master_a6(self.key, self.state))
+            self.assertTrue(ui._publish_cached_etrade_payload(self.key, self.state))
+            self.assertNotEqual(self.path.read_text(), complete_payload)
+            self.assertNotIn("SPOT", ui._proven._pine_ticker_block(self.path.read_text()[1:-1], "QQQ"))
             receipt = memory.etrade_publication(self.key)
             self.assertEqual(set(receipt["failures"]), {"QQQ"})
-            self.assertTrue(receipt["refresh_required"])
+            self.assertFalse(receipt.get("refresh_required"))
             results["QQQ"] = {**results["QQQ"], "updated": "2026-12-04T12:03:00-05:00"}
             self.assertTrue(ui._publish_current_etrade_master_a6(self.key, self.state))
-        self.publish.assert_called_once()
+        self.assertEqual(self.publish.call_count, 4)
         payload = self.publish.call_args.args[1]
         self.assertEqual(self.path.read_text(), payload)
         self.assertNotEqual(payload, complete_payload)

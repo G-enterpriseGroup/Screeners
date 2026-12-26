@@ -196,6 +196,16 @@ def _normalize_many(raw: str) -> list[str]:
 
 
 _YFINANCE_GEX_QUOTE_TYPES = {"EQUITY", "ETF"}
+_GEX_INDEX_ALIASES = {
+    alias: symbol
+    for symbol, aliases in (
+        ("SPX", ("SPX", "$SPX", "^SPX", "^GSPC")),
+        ("XSP", ("XSP", "$XSP", "^XSP")),
+        ("NDX", ("NDX", "$NDX", "^NDX")),
+        ("RUT", ("RUT", "$RUT", "^RUT")),
+    )
+    for alias in aliases
+}
 
 
 @st.cache_data(ttl=900, show_spinner=False)
@@ -249,6 +259,12 @@ def _yfinance_search_quotes(query: str) -> tuple[dict[str, str], ...]:
 
 
 def _yfinance_match(query: str, *, exact_only: bool = False) -> dict[str, str] | None:
+    raw = str(query or "").strip()
+    index_symbol = _GEX_INDEX_ALIASES.get(raw.upper())
+    if index_symbol:
+        # Yahoo's equity/ETF search cannot validate cash-settled index roots.
+        # Keep exact known broker symbols; the broker refresh verifies data.
+        return {"symbol": index_symbol, "name": "", "exchange": ""}
     matches = _yfinance_search_quotes(query)
     if not matches:
         return None
@@ -257,11 +273,25 @@ def _yfinance_match(query: str, *, exact_only: bool = False) -> dict[str, str] |
     for match in matches:
         if match["symbol"] == wanted:
             return match
-    return None if exact_only else matches[0]
+
+    def company_name(value: str) -> str:
+        words = re.sub(r"[^\w]+", " ", value).casefold().split()
+        suffixes = {"inc", "incorporated", "corp", "corporation", "co", "company", "ltd", "limited", "plc"}
+        while len(words) > 1 and words[-1] in suffixes:
+            words.pop()
+        return " ".join(words)
+
+    if not exact_only:
+        name = company_name(raw)
+        for match in matches:
+            if name and company_name(str(match.get("name") or "")) == name:
+                return match
+    ticker_query = bool(re.fullmatch(r"[\^$]?[A-Z][A-Z0-9.\-]{0,14}", raw.upper()))
+    return None if exact_only or ticker_query else matches[0]
 
 
 def _resolve_yfinance_additions(raw: str) -> tuple[list[str], list[str]]:
-    """Resolve ticker/company input through Yahoo Finance before saving GEX symbols."""
+    """Resolve ticker/company input while retaining exact known index identities."""
     text = str(raw or "").strip()
     if not text:
         return [], []

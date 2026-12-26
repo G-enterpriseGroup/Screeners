@@ -22,17 +22,27 @@ behavior and delegates the analytics/layout renderer unchanged.
 from __future__ import annotations
 
 import copy
+import hashlib
 import html
+import json
 import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlencode
 
 import streamlit as st
+import streamlit.components.v1 as components
 
 from src import gex_ui_v3_base as _base
+
+
+_overview_actions = components.declare_component(
+    "raj_gex_overview_actions_v1",
+    path=str(Path(__file__).parent / "components" / "gex_overview_v1"),
+)
 
 
 # ==============================
@@ -235,12 +245,18 @@ def _sync_background_results(vault_key: str) -> int:
         for ticker, result in (job.get("results") or {}).items():
             if ticker not in synced:
                 pending[ticker] = copy.deepcopy(result)
-        synced.update(pending)
 
     if not pending:
         return 0
-    result_map = _base.core._results(key)
-    result_map.update(pending)
+    from src.gex_snapshot_cache import _save_server_snapshot
+
+    # Preserve each completed batch before a long refresh finishes. The snapshot
+    # helper also refuses to overwrite a newer result with older worker data.
+    saved = _save_server_snapshot(key, etrade_results=pending)
+    if saved:
+        with _BACKGROUND_LOCK:
+            if _BACKGROUND_JOBS.get(key) is job:
+                job.setdefault("synced", set()).update(pending)
     return len(pending)
 
 
@@ -495,13 +511,13 @@ def _inject_row_trash(markup: str) -> str:
     def replace_symbol(match: re.Match[str]) -> str:
         ticker = html.unescape(match.group(1)).strip().upper()
         ticker_html = html.escape(ticker)
-        href = html.escape(_delete_href(ticker), quote=True)
         return (
             '<td class="sym">'
             '<span class="gexv3-symbol-wrap">'
-            f'<a class="gexv3-trash-link" href="{href}" target="_self" '
+            '<button type="button" class="gexv3-trash-link" data-gex-action="delete" '
+            f'data-gex-ticker="{html.escape(ticker, quote=True)}" '
             f'aria-label="Delete {ticker_html} from GEX" '
-            f'title="Delete {ticker_html} from GEX">🗑</a>'
+            f'title="Delete {ticker_html} from GEX">🗑</button>'
             f'<span class="gexv3-symbol-text">{ticker_html}</span>'
             '</span>'
             '</td>'
@@ -681,6 +697,41 @@ def _consume_delete_request(vault_key: str) -> None:
     except Exception:
         pass
     st.rerun()
+
+
+def _handle_overview_action(value: Any, vault_key: str, context: str, event_key: str) -> None:
+    """Consume only a current table event without browser navigation or login loss."""
+    if not isinstance(value, dict) or value.get("context") != context:
+        return
+    action = value.get("action")
+    nonce = value.get("nonce")
+    if action not in {"delete", "dte"} or not isinstance(nonce, str) or not 0 < len(nonce) <= 128:
+        return
+    if st.session_state.get(event_key) == nonce:
+        return
+    state = copy.deepcopy(st.session_state.get("_gex_state") or _base.core.DEFAULT_STATE)
+    ticker = _base.core._normalize_ticker(value.get("ticker"))
+    if ticker not in state.get("tickers", []):
+        return
+    st.session_state[event_key] = nonce
+    if action == "delete":
+        _base._remove_ticker(vault_key, state, _base.core._results(vault_key), ticker)
+    else:
+        st.session_state["gex_dte_edit_ticker"] = ticker
+    st.rerun()
+
+
+def _render_overview_actions(markup: str, vault_key: str, styles: list[str], slot: int) -> None:
+    state = st.session_state.get("_gex_state") or _base.core.DEFAULT_STATE
+    scope = hashlib.sha256(str(vault_key).encode()).hexdigest()[:24] + f"_{slot}"
+    context = hashlib.sha256(json.dumps(
+        [scope, state.get("revision", 0), state.get("tickers", [])], separators=(",", ":"),
+    ).encode()).hexdigest()
+    value = _overview_actions(
+        markup=markup, styles="\n".join([*styles, _ROW_ACTION_CSS]), context=context,
+        key="gexv3_overview_actions_" + scope, default=None,
+    )
+    _handle_overview_action(value, vault_key, context, "_gexv3_overview_event_" + scope)
 
 
 # ==============================
@@ -1136,10 +1187,19 @@ def render_gex(
     original_button = st.button
     original_tradingview = _base._render_tradingview
     start_requested = {"value": False}
+    overview_styles: list[str] = []
+    overview_slots = {"count": 0}
 
     def row_action_markdown(body: Any, *args: Any, **kwargs: Any):
-        if isinstance(body, str) and 'class="gexv3-summary"' in body:
-            body = _decorate_overview(body, vault_key)
+        if isinstance(body, str):
+            if body.lstrip().startswith("<style>") and ".gexv3-summary" in body:
+                overview_styles.append(body)
+            if 'class="gexv3-summary"' in body:
+                body = _decorate_overview(body, vault_key)
+                slot = overview_slots["count"]
+                overview_slots["count"] += 1
+                _render_overview_actions(body, vault_key, overview_styles, slot)
+                return None
         return original_markdown(body, *args, **kwargs)
 
     def background_button(label: Any, *args: Any, **kwargs: Any):

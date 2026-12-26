@@ -78,10 +78,13 @@ class DteTests(unittest.TestCase):
         class Params(dict):
             def get_all(self, key): return [self[key]]
         source = '<table class="gexv3-summary"><tr><td class="sym">SPY</td><td>45</td><td>$100</td></tr></table>'
-        with patch.object(ui.st,'query_params',Params(other='kept',gex_delete='QQQ')):
+        params = Params(other='kept',gex_delete='QQQ')
+        with patch.object(ui.st,'query_params',params):
             result = ui._inject_dte_editor_links(source)
-        self.assertIn('gex_dte=SPY',result)
-        self.assertIn('other=kept',result)
+        self.assertIn('data-gex-action="dte"',result)
+        self.assertIn('data-gex-ticker="SPY"',result)
+        self.assertNotIn('href=',result)
+        self.assertEqual(params, {'other':'kept','gex_delete':'QQQ'})
         self.assertNotIn('gex_delete',result)
         self.assertIn('<td>$100</td>',result)
         self.assertIn('Edit SPY DTE',result)
