@@ -46,6 +46,7 @@ These are durable terminal preferences and should be checked on every UI change:
 | Feature | Production entry / owner | Supporting files | Do not edit for normal feature UI work |
 |---|---|---|---|
 | App routing / tab dispatch | `streamlit_app.py` | `src/tab_bar_v4.py` | `src/terminal_core.py` unless changing legacy shared core behavior |
+| Native E*TRADE Bridge | `src/bridge_ui.py` | `src/bridge_tickets.py` ticket validation/risk/handoffs, unchanged shared OAuth/client cache, `src/etrade_client.py` preview and paginated order reads | OAuth/session implementation, Risk/GEX/Holdings, shared theme |
 | E*TRADE Risk Sizing production route | `src/risk_sizing_ui_v7.py` → `src/risk_sizing_ui_v10.py` | `src/risk_sizing_ui_v9.py`, `src/risk_sizing_ui_v2.py`, `src/ticker_autocomplete.py` | GEX, OAuth, Holdings, Schwab files |
 | Vertical Options live order ticket | `src/vertical_options_ui.py` | `src/vertical_options.py`, `src/yfinance_options.py` public chain fallback, read-only option-chain normalization from `src/option_book.py`, existing `src/etrade_client.py` Preview/Place transport | Risk Sizing, Option Book UI, OAuth, GEX, Holdings |
 | R.I.C. reverse iron condor scanner and order ticket | `src/reverse_iron_condor_ui.py` | `src/reverse_iron_condor.py`, `src/reverse_iron_condor_store.py`, private `ric_spread_scroller_v1` / `ric_pricing_preference_v1` components, unchanged quote bridge and existing market-data/E*TRADE transports | Original Vertical Options/Verti Phone owners, OAuth, Risk Sizing, shared theme |
@@ -75,6 +76,16 @@ These are durable terminal preferences and should be checked on every UI change:
 | Bull debit spread UI | `src/bull_debit_ui.py` | `src/bull_debit_spread.py`, `src/yfinance_options.py` public chain fallback | Risk/GEX files |
 | Municipal tools | functions loaded from `src/terminal_core.py` + `src/muni_data.py` / `src/treasury_data.py` | muni/treasury data modules | Risk/GEX/OAuth files |
 | Theme / shared appearance | `src/theme.py`, `src/layout_guardrails.py` | shared CSS helpers | Change only when the requested change is truly global |
+
+## Native Bridge edit map
+
+Production path: `streamlit_app.py` → `src/bridge_ui.py` → `src/bridge_tickets.py`, with the existing live E*TRADE client, shared connection strip and expiration timer. BRIDGE is pinned first in both new and saved navigation layouts. `_terminal_requested_tab` routes scanner handoffs through revision-bound navigation rather than an external page.
+
+- Bridge owns exact stock / one-to-four option ticket editing, plain-text or JSON paste, session drafts, account selection, theoretical expiration risk, current broker previews and paginated order reads. Its new account selector defaults to available suffix `5474` and preserves explicit empty selections.
+- Scanner owners stage exact tickets through `render_send_to_bridge`; handing off a ticket performs no broker call. Research provenance survives editing and draft reload, and blocks broker preview. Native Bridge never places, changes or cancels a broker order. Existing scanners retain their separately reviewed live-order flows.
+- Broker reviews bind exact contracts, quantities, limit, duration, accounts and connection identity and expire after two minutes. Broker errors or partial account acceptance clear the combined review. Aggregate fees/value remain unavailable when the broker supplies only per-instrument values. Risk is theoretical, assumes standard 100-share options, excludes fees/assignment/interim margin, and leaves calendar/closing-basis limits unknown.
+- Session drafts belong only to the current terminal session. Do not claim synchronization with the separate Bridge Site's saved drafts or credentials. The native tab uses the existing Terminal authorization; it neither embeds the remote Site nor introduces another OAuth login.
+- Shared shell edits register only the route/header, navigation order/migration and programmatic handoff. Preserve existing OAuth/session semantics and shared appearance.
 
 ## Risk Sizing edit map
 

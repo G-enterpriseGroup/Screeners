@@ -18,6 +18,11 @@ from __future__ import annotations
 
 
 FEATURE_ROUTES = {
+    "bridge": {
+        "entry": "src/bridge_ui.py",
+        "owner": "src/bridge_ui.py",
+        "support": ["src/bridge_tickets.py", "src/option_book.py", "src/etrade_client.py"],
+    },
     "networth": {
         "entry": "src/networth_ui.py",
         "owner": "src/networth_ui.py",

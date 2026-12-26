@@ -245,7 +245,7 @@ class AcquisitionTests(unittest.TestCase):
         # Prior browser/server layouts lack the newly introduced route.
         old = ["GEX", "PERFORMANCE", "HOLDINGS", "RISK SIZING"]
         restored = _clean_order(old)
-        self.assertEqual(restored[:4], ["GEX", "ACQUISITION", "FIXED INCOME", "HOLDINGS"])
+        self.assertEqual(restored[:5], ["BRIDGE", "GEX", "ACQUISITION", "FIXED INCOME", "HOLDINGS"])
         self.assertNotIn("PERFORMANCE", restored)
         self.assertEqual(restored.count("ACQUISITION"), 1)
         self.assertEqual(_clean_order([]), DEFAULT_TAB_ORDER)
@@ -275,7 +275,7 @@ class AcquisitionTests(unittest.TestCase):
         )
         result = subprocess.run(["node", "-e", js], text=True, capture_output=True, check=True)
         migrated = json.loads(result.stdout)
-        self.assertEqual(migrated[:4], ["GEX", "ACQUISITION", "FIXED INCOME", "HOLDINGS"])
+        self.assertEqual(migrated[:5], ["BRIDGE", "GEX", "ACQUISITION", "FIXED INCOME", "HOLDINGS"])
         self.assertNotIn("PERFORMANCE", migrated)
 
     def test_acquisition_default_raj_and_local_compact_theme(self):

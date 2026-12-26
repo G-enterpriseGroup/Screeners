@@ -155,6 +155,7 @@
     let queuedServerArgs = null;
     let awaitingAck = null;
     let eventId = 0;
+    let routeRevision = 0;
 
     const DRAG_THRESHOLD = 10;
     const ACK_TIMEOUT_MS = 3000;
@@ -211,6 +212,11 @@
         if (popLabIndex !== -1) out.splice(popLabIndex + 1, 0, "EARNINGS CALENDARS");
       }
       allowed.forEach((item) => { if (!out.includes(item)) out.push(item); });
+      if (allowed.includes("BRIDGE")) {
+        const bridgeIndex = out.indexOf("BRIDGE");
+        if (bridgeIndex !== -1) out.splice(bridgeIndex, 1);
+        out.unshift("BRIDGE");
+      }
       return out;
     }
 
@@ -225,7 +231,7 @@
         signature: signature(tabs, active),
         sentAt: Date.now(),
       };
-      send({order:[...tabs], active:active, action:action, event_id:eventId});
+      send({order:[...tabs], active:active, action:action, event_id:eventId, route_revision:routeRevision});
     }
 
     function clearMarkers() {
@@ -248,7 +254,7 @@
         }
       }
       if (sourceIndex < insertion) insertion -= 1;
-      return Math.max(0, Math.min(insertion, tabs.length - 1));
+      return Math.max(tabs[0] === "BRIDGE" ? 1 : 0, Math.min(insertion, tabs.length - 1));
     }
 
     function showInsertion(clientX) {
@@ -299,6 +305,7 @@
           if (!interaction || event.pointerId !== interaction.pointerId) return;
           // Touch swipes scroll the strip; mouse/pen drags still reorder tabs.
           if (event.pointerType === "touch") return;
+          if (interaction.label === "BRIDGE") return;
           const dx = event.clientX - interaction.startX;
           const dy = event.clientY - interaction.startY;
           if (!interaction.dragging && Math.abs(dx) >= DRAG_THRESHOLD && Math.abs(dx) > Math.abs(dy)) {
@@ -397,6 +404,16 @@
     function applyServer(args) {
       const allowed = Array.isArray(args.tabs) ? args.tabs.map(String) : [];
       if (!allowed.length) return;
+      const nextRevision = Number.isSafeInteger(args.route_revision) ? args.route_revision : 0;
+      if (nextRevision < routeRevision) return;
+      const requestedRoute = nextRevision > routeRevision;
+      routeRevision = nextRevision;
+      if (requestedRoute) {
+        // A scanner handoff takes precedence over storage restoration or an
+        // optimistic selection still waiting for its old server acknowledgement.
+        awaitingAck = null;
+        storageHydrated = true;
+      }
 
       const rawDisplayLabels = args.display_labels && typeof args.display_labels === "object"
         ? args.display_labels

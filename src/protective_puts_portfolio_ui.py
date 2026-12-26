@@ -931,6 +931,18 @@ def _selected_order_rows(display: pd.DataFrame, edited: pd.DataFrame) -> list[di
     return result
 
 
+def _bridge_ticket(row):
+    return {
+        "symbol": str(row["Proxy"]), "limit_price": float(row["Ask"]),
+        "price_type": "LIMIT", "order_term": "GOOD_FOR_DAY",
+        "source_status": "PROTECTIVE PUT SCAN",
+        "legs": [{"security_type": "OPTN", "symbol": str(row["Proxy"]),
+                  "action": "BUY_OPEN", "quantity": int(row["Contracts"]),
+                  "expiration": pd.to_datetime(row["Expiration"], format="%m-%d-%y").date().isoformat(),
+                  "option_type": "PUT", "strike": float(row["Strike"])}],
+    }
+
+
 def _render_order_review(
     client: Any, touch_session: Callable, live_etrade: Callable,
     account_key: str, selected: list[dict[str, Any]],
@@ -941,6 +953,12 @@ def _render_order_review(
         st.caption("CHECK PUT CONTRACTS IN THE CHAIN TO ENABLE E*TRADE ORDER REVIEW.")
         st.session_state.pop("pp_hedge_order_preview", None)
         return
+    from src.bridge_tickets import render_send_to_bridge
+    for index, row in enumerate(selected):
+        render_send_to_bridge(
+            _bridge_ticket(row), "PROTECTIVE PUTS", f"pp_bridge_{index}",
+            label=f"SEND {row['Proxy']} {row['Strike']:g} PUT TO BRIDGE",
+        )
     total = sum(int(row["Contracts"]) * float(row["Ask"]) * 100 for row in selected)
     st.caption(
         f"BUY_OPEN PUTS // {len(selected)} CONTRACT LINES // "

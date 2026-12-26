@@ -101,6 +101,7 @@ from src.gex_workspace_v2 import (
 from src.holdings_snapshot_mode import build_manual_holdings_renderer
 from src.lock_screen_v2 import render_seamless_lock_screen
 from src.option_book_ui import render_option_book
+from src.bridge_ui import render_bridge
 from src.pop_lab_ui import render_pop_lab
 from src.earnings_calendar_ui import render_earnings_calendars
 from src.performance_ui import render_performance
@@ -561,6 +562,10 @@ _TERMINAL_PAGE_HEADER_CSS = """
 """
 
 _TERMINAL_PAGE_HEADERS = {
+    "BRIDGE": (
+        "BRIDGE // E*TRADE",
+        "SHARED CONNECTION // STOCK + MULTI-LEG TICKETS // LIVE BROKER PREVIEW // PENDING + OPEN ORDERS",
+    ),
     "NETWORTH": (
         "NETWORTH",
         "PLAID-LINKED ACCOUNTS // DAILY BALANCE SHEET // ASSETS + LIABILITIES + EQUITY",
@@ -787,7 +792,17 @@ with _terminal_tab_layout(_trade_access_code_hash()) as (tab_order, active_tab):
         if active_tab != "GEX":
             maybe_auto_refresh_gex_on_login()
 
-    if active_tab == "HOLDINGS":
+    if active_tab == "BRIDGE":
+        bridge_client = _live_etrade_client()
+        render_bridge(
+            bridge_client,
+            _touch_etrade_session,
+            refresh_accounts=_refresh_accounts,
+            connection_id=_etrade_data_cache.session_namespace(st.session_state.get("etrade_access_token")),
+            expires_at=_etrade_expirations()[0] if bridge_client is not None else None,
+        )
+
+    elif active_tab == "HOLDINGS":
         _render_without_legacy_page_header("HOLDINGS", render_etrade_holdings)
 
     elif active_tab == "NETWORTH":

@@ -91,6 +91,18 @@ def _call_chain(client, symbol: str, expiry, touch_session):
     return rows, False
 
 
+def _bridge_ticket(symbol, winner):
+    return {
+        "symbol": symbol, "limit_price": winner["Natural Debit"],
+        "price_type": "NET_DEBIT", "order_term": "GOOD_UNTIL_CANCEL",
+        "source_status": "SCANNER SNAPSHOT",
+        "legs": [{"security_type": "OPTN", "symbol": symbol, "action": action,
+                  "quantity": 1, "expiration": winner["Expiration"],
+                  "option_type": "CALL", "strike": winner[field]}
+                 for action, field in (("BUY_OPEN", "Buy Call"), ("SELL_OPEN", "Sell Call"))],
+    }
+
+
 def _render_results(result: dict) -> None:
     candidates = result.get("candidates", [])
     diagnostics = result.get("diagnostics", {})
@@ -119,6 +131,8 @@ def _render_results(result: dict) -> None:
 
     winner = candidates[0]
     st.success("WINNER // CHEAPEST QUALIFYING BULL CALL DEBIT SPREAD")
+    from src.bridge_tickets import render_send_to_bridge
+    render_send_to_bridge(_bridge_ticket(symbol, winner), "BULL DEBIT SPREAD", "bull_bridge")
 
     w1, w2, w3, w4, w5, w6 = st.columns(6)
     w1.metric("Expiration", winner["Expiration"], f"{winner['DTE']} DTE")

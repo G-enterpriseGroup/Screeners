@@ -945,8 +945,32 @@ def _verify_closing_positions(client, touch_session, candidate, accounts, quanti
                 raise ValueError("Matching signed option holdings do not cover every closing leg and quantity in every selected account.")
 
 
+def _bridge_ticket(candidate, quantity=1, limit_price=None, *, closing=False):
+    return {
+        "symbol": candidate["symbol"],
+        "limit_price": candidate["spread_mid"] if limit_price is None else limit_price,
+        "price_type": "NET_CREDIT" if closing else "NET_DEBIT", "order_term": "GOOD_FOR_DAY",
+        "research_only": bool(candidate.get("research_stale")),
+        "source_status": "EARNINGS CALENDAR // VERIFY EVENT AND EXIT PLAN",
+        "legs": [{"security_type": "OPTN", "symbol": leg.get("root") or candidate["symbol"],
+                  "action": {"BUY_OPEN": "SELL_CLOSE", "SELL_OPEN": "BUY_CLOSE"}[leg["action"]] if closing else leg["action"],
+                  "quantity": quantity, "expiration": leg["expiry"].isoformat(),
+                  "option_type": leg["call_put"], "strike": leg["strike"]}
+                 for leg in candidate["legs"]],
+    }
+
+
 def _orders(client, touch_session, candidate, prefs, hydrated, vault_key, confirmed_event):
     _section("BROKER REVIEW · ATOMIC CALENDAR LIMIT ORDER")
+    from src.bridge_tickets import render_send_to_bridge
+    bridge_seed = tuple((leg["osi"], leg["action"], leg["strike"], leg["expiry"]) for leg in candidate["legs"])
+    same_ticket = st.session_state.get("_ec_order_seed") == bridge_seed
+    render_send_to_bridge(
+        _bridge_ticket(candidate, st.session_state.get("ec_quantity", 1) if same_ticket else 1,
+                       st.session_state.get("ec_limit") if same_ticket else None,
+                       closing=same_ticket and st.session_state.get("ec_order_action") == "Close matching calendar"),
+        "EARNINGS CALENDARS", "ec_bridge",
+    )
     if st.session_state.get("_ec_order_error"):
         st.error(st.session_state["_ec_order_error"])
     if not hydrated:

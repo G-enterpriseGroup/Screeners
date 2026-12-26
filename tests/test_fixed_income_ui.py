@@ -182,7 +182,7 @@ class SnapshotTest(unittest.TestCase):
         self.assertEqual(migrated.index("FIXED INCOME"), migrated.index("ACQUISITION") + 1)
         self.assertEqual(nav._clean_order(migrated), migrated)
         explicit = nav._clean_order(["FIXED INCOME", "GEX", "ACQUISITION"])
-        self.assertEqual(explicit[0], "FIXED INCOME")
+        self.assertEqual(explicit[:2], ["BRIDGE", "FIXED INCOME"])
 
 
 class FixedIncomeAppTest(unittest.TestCase):

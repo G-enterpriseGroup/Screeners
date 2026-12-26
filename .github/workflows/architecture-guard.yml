@@ -33,6 +33,11 @@ jobs:
       - name: Validate production architecture
         run: python scripts/validate_architecture.py
 
+      - name: Test native Bridge tickets, previews and scanner handoffs
+        run: |
+          python -m py_compile src/bridge_tickets.py src/bridge_ui.py
+          python -m unittest tests.test_bridge_tickets tests.test_bridge_ui tests.test_bridge_scanner_handoffs
+
       - name: Test Touch ID multi-Mac persistence and keypad script
         run: |
           python -m py_compile src/passkey_auth.py src/lock_screen_v2.py scripts/test_touch_id_persistence.py
