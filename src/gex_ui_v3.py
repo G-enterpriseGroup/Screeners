@@ -2245,7 +2245,7 @@ def _maybe_start_login_auto_refresh(
     """Start exactly one automatic Refresh All for the current authenticated login."""
     if not bool(state.get("auto_refresh_on_login", True)):
         return False
-    if live_client is None:
+    if live_client is None or bool(getattr(live_client, "is_yfinance_options_fallback", False)):
         return False
     if not login_marker or background_client_factory is None:
         return False
@@ -2301,6 +2301,8 @@ def maybe_auto_refresh_on_login(
     """
     vault_key = str(vault_key or "default")
     state = copy.deepcopy(_core._load_state(vault_key))
+    if not _core._preferences_ready(vault_key):
+        return False
     state = _proven._base._seed_default_tickers(vault_key, state)
     _core._sync_browser_state(vault_key, state)
     return _maybe_start_login_auto_refresh(
@@ -2328,6 +2330,9 @@ def render_gex(
 ) -> None:
     """Render the proven GEX workspace with source-isolated calculation parity."""
     vault_key = str(vault_key or "default")
+    if bool(getattr(client, "is_yfinance_options_fallback", False)):
+        # E*TRADE-labelled refreshes must never launch a public-source batch.
+        client, background_client_factory = None, None
     if not hydrate_gex_snapshots(vault_key):
         return
     st.html('<style>.gexv3-summary .gexv3-dte-edit {color:#fb8b1e!important;background:none;border:0;padding:0;text-decoration:underline dotted!important;cursor:pointer;font:inherit;}</style>')
