@@ -1593,6 +1593,7 @@ class EtradePublicationTests(unittest.TestCase):
                 self.publish.reset_mock()
                 with patch.object(core, "_build_gex") as chains:
                     self.assertEqual(ui._etrade_raw_txt_url(self.key), ui._ETRADE_BRIDGE_URL)
+                    self.assertEqual(ui._etrade_saved_txt_url(self.key), ui._ETRADE_BRIDGE_URL)
                     self.assertFalse(ui._publish_cached_etrade_payload(self.key))
                 self.assertEqual(receipt["payload"], saved_payload)
                 self.assertIn("older export format", receipt["error"])
@@ -1600,17 +1601,21 @@ class EtradePublicationTests(unittest.TestCase):
                 self.publish.assert_not_called()
                 chains.assert_not_called()
 
-    def test_verified_receipt_binds_commit_to_payload_and_both_actual_raw_links(self):
+    def test_verified_receipt_binds_saved_link_without_pinning_either_latest_link(self):
         with patch.object(ui.st, "session_state", {"_gex_state": self.state}):
             self.assertTrue(ui._publish_current_etrade_master_a6(self.key, self.state))
             receipt = memory.etrade_publication(self.key)
             self.assertEqual(receipt["commit"], self.commit)
             self.assertEqual(receipt["commitPayloadSha256"], receipt["payloadSha256"])
             exact = ui._ETRADE_BRIDGE_URL.replace("/gex-bridge-data/", f"/{self.commit}/")
-            self.assertEqual(ui._etrade_raw_txt_url(self.key), exact)
+            self.assertEqual(ui._etrade_raw_txt_url(self.key), ui._ETRADE_BRIDGE_URL)
+            self.assertEqual(ui._etrade_saved_txt_url(self.key), exact)
             with patch.object(ui.st, "caption") as caption:
                 ui._render_etrade_publication_status(self.key)
-            self.assertIn(exact + "?v=", caption.call_args_list[0].args[0])
+            self.assertIn(ui._ETRADE_BRIDGE_URL + "?v=", caption.call_args_list[0].args[0])
+            self.assertIn("LATEST PUBLISHED TXT", caption.call_args_list[0].args[0])
+            self.assertIn(exact, caption.call_args_list[1].args[0])
+            self.assertIn("SAVED EXPORT // BYTES VERIFIED AT PUBLICATION", caption.call_args_list[1].args[0])
 
         def renderer(client, key, touch, **kwargs):
             base._render_etrade_txt_control()
@@ -1619,14 +1624,15 @@ class EtradePublicationTests(unittest.TestCase):
               patch.object(ui.st, "link_button") as button):
             ui.render_gex(None, self.key, None)
         self.assertEqual(button.call_args.args[0], "E*TRADE TXT ↗")
-        self.assertTrue(button.call_args.args[1].startswith(exact + "?v="))
+        self.assertTrue(button.call_args.args[1].startswith(ui._ETRADE_BRIDGE_URL + "?v="))
 
         receipt.clear()
         memory._read_server_snapshot(self.key)
         with patch.object(ui.st, "session_state", {}):
-            self.assertEqual(ui._etrade_raw_txt_url(self.key), exact)
+            self.assertEqual(ui._etrade_raw_txt_url(self.key), ui._ETRADE_BRIDGE_URL)
+            self.assertEqual(ui._etrade_saved_txt_url(self.key), exact)
 
-    def test_raw_link_falls_back_for_legacy_unbound_changed_mode_or_unverified_receipts(self):
+    def test_saved_link_falls_back_for_legacy_unbound_changed_mode_or_unverified_receipts(self):
         with patch.object(ui.st, "session_state", {}):
             self.assertTrue(ui._publish_current_etrade_master_a6(self.key, self.state))
         receipt = memory.etrade_publication(self.key)
@@ -1648,12 +1654,57 @@ class EtradePublicationTests(unittest.TestCase):
                 else:
                     receipt["status"] = change.upper()
                 with patch.object(ui.st, "session_state", {}):
-                    self.assertEqual(ui._etrade_raw_txt_url(self.key), ui._ETRADE_BRIDGE_URL)
+                    self.assertEqual(ui._etrade_saved_txt_url(self.key), ui._ETRADE_BRIDGE_URL)
         receipt.clear()
         receipt.update(saved)
         changed = {**self.state, "gex_dte_mode": "A_FEW_WEEKS"}
         with patch.object(ui.st, "session_state", {"_gex_state": changed}):
-            self.assertEqual(ui._etrade_raw_txt_url(self.key), ui._ETRADE_BRIDGE_URL)
+            self.assertEqual(ui._etrade_saved_txt_url(self.key), ui._ETRADE_BRIDGE_URL)
+
+    def test_restored_december_7_receipt_keeps_historical_bytes_without_pinning_latest(self):
+        from streamlit.testing.v1 import AppTest
+
+        fixed = datetime.fromisoformat("2026-12-07T06:09:09.909612+00:00")
+
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed if tz is None else fixed.astimezone(tz)
+
+        with (patch.object(ui, "datetime", FixedDateTime),
+              patch.object(gex_quality, "_now", return_value=fixed),
+              patch.object(ui.st, "session_state", {"_gex_state": self.state})):
+            self.assertTrue(ui._publish_current_etrade_master_a6(self.key, self.state))
+        receipt = memory.etrade_publication(self.key)
+        saved = copy.deepcopy(receipt)
+        saved_results = copy.deepcopy(core._results(self.key))
+        receipt.clear()
+        memory._read_server_snapshot(self.key)
+        self.assertEqual(receipt, saved)
+        self.publish.reset_mock()
+        self.token.reset_mock()
+        source = f'from src import gex_ui_v3 as ui\nui._render_etrade_publication_status({self.key!r})'
+        with (patch.object(core, "_build_gex") as chains,
+              patch("urllib.request.urlopen", side_effect=AssertionError("Link display must not fetch or publish")) as network):
+            app = AppTest.from_string(source)
+            app.session_state["_gex_state"] = self.state
+            app.run()
+        self.assertFalse(app.exception)
+        captions = [item.value for item in app.caption]
+        exact = ui._ETRADE_BRIDGE_URL.replace("/gex-bridge-data/", f"/{self.commit}/")
+        self.assertIn(ui._ETRADE_BRIDGE_URL + "?v=", captions[0])
+        self.assertIn("LATEST PUBLISHED TXT", captions[0])
+        self.assertNotIn(exact, captions[0])
+        self.assertTrue(any("SAVED EXPORT // BYTES VERIFIED AT PUBLICATION" in caption
+                            and exact in caption and saved["exported_at"] in caption
+                            for caption in captions))
+        self.assertEqual(receipt, saved)
+        self.assertEqual(core._results(self.key), saved_results)
+        self.assertEqual(self.path.read_text(), saved["payload"])
+        self.publish.assert_not_called()
+        self.token.assert_not_called()
+        chains.assert_not_called()
+        network.assert_not_called()
 
     def test_new_pending_or_failed_payload_never_borrows_old_commit_and_retry_gets_new_one(self):
         with patch.object(ui.st, "session_state", {}):
@@ -1669,6 +1720,7 @@ class EtradePublicationTests(unittest.TestCase):
             self.assertNotIn("commit", receipt)
             self.assertNotIn("commitPayloadSha256", receipt)
             self.assertEqual(ui._etrade_raw_txt_url(self.key), ui._ETRADE_BRIDGE_URL)
+            self.assertEqual(ui._etrade_saved_txt_url(self.key), ui._ETRADE_BRIDGE_URL)
             raise RuntimeError("GitHub HTTP 403")
 
         self.publish.side_effect = reject
@@ -1683,7 +1735,8 @@ class EtradePublicationTests(unittest.TestCase):
             self.assertTrue(ui._publish_cached_etrade_payload(self.key))
             self.assertEqual(receipt["payload"], failed_payload)
             self.assertEqual(receipt["commit"], "b" * 40)
-            self.assertIn("/" + "b" * 40 + "/", ui._etrade_raw_txt_url(self.key))
+            self.assertIn("/" + "b" * 40 + "/", ui._etrade_saved_txt_url(self.key))
+            self.assertEqual(ui._etrade_raw_txt_url(self.key), ui._ETRADE_BRIDGE_URL)
 
     def test_truthy_non_commit_responses_never_become_verified_receipts(self):
         for response in (True, "commit", "g" * 40, "a" * 39):
@@ -1692,6 +1745,7 @@ class EtradePublicationTests(unittest.TestCase):
                 self.assertFalse(ui._publish_current_etrade_master_a6(self.key, self.state))
                 self.assertEqual(memory.etrade_publication(self.key)["status"], "ERROR")
                 self.assertEqual(ui._etrade_raw_txt_url(self.key), ui._ETRADE_BRIDGE_URL)
+                self.assertEqual(ui._etrade_saved_txt_url(self.key), ui._ETRADE_BRIDGE_URL)
 
     def test_pending_export_survives_failure_restart_and_exact_payload_retry(self):
         def reject(token, payload):
@@ -1976,7 +2030,7 @@ ui._render_etrade_publication_status({self.key!r})
             self.assertFalse(app.exception)
             self.assertFalse(app.error)
             captions = [caption.value for caption in app.caption]
-            self.assertTrue(any("GITHUB BYTES VERIFIED" in value and exported in value for value in captions))
+            self.assertTrue(any("SAVED EXPORT // BYTES VERIFIED AT PUBLICATION" in value and exported in value for value in captions))
         fetch.assert_not_called()
         self.publish.assert_called_once_with("fixture-token", payload)
 
@@ -3532,7 +3586,7 @@ class EtradeDteModePublicationTests(unittest.TestCase):
         app.run()
         self.assertFalse(app.exception)
         self.assertTrue(app.error)
-        self.assertFalse(any("GITHUB BYTES VERIFIED" in item.value for item in app.caption))
+        self.assertFalse(any("SAVED EXPORT // BYTES VERIFIED AT PUBLICATION" in item.value for item in app.caption))
         with patch.object(ui.st, "session_state", {"_gex_state": self.state}):
             self.assertTrue(ui._publish_current_etrade_master_a6(self.key, self.state))
         self.assertEqual(receipt["status"], "OK")
@@ -3545,7 +3599,7 @@ class EtradeDteModePublicationTests(unittest.TestCase):
         app.run()
         self.assertFalse(app.exception)
         self.assertFalse(app.error)
-        self.assertTrue(any("GITHUB BYTES VERIFIED" in item.value for item in app.caption))
+        self.assertTrue(any("SAVED EXPORT // BYTES VERIFIED AT PUBLICATION" in item.value for item in app.caption))
 
 
 def live_source_smoke() -> None:

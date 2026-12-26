@@ -527,8 +527,15 @@ def _render_etrade_publication_status(vault_key: str) -> None:
     publication = copy.deepcopy(etrade_publication(vault_key).copy())
     st.caption(
         "TRADINGVIEW DEFAULT // E*TRADE // "
-        f"[RAW TXT ↗]({_cache_busted_txt_url(_etrade_raw_txt_url(vault_key))})"
+        f"[LATEST PUBLISHED TXT ↗]({_cache_busted_txt_url(_etrade_raw_txt_url(vault_key))})"
     )
+    saved_url = _etrade_saved_txt_url(vault_key)
+    if saved_url != _ETRADE_BRIDGE_URL:
+        st.caption(
+            "SAVED EXPORT // BYTES VERIFIED AT PUBLICATION"
+            f" // EXPORTED {publication.get('exported_at', '')}"
+            f" // [SAVED TXT ↗]({saved_url})"
+        )
     state = st.session_state.get("_gex_state")
     if isinstance(state, dict):
         mode = state.get("gex_dte_mode", "CUSTOM")
@@ -549,7 +556,7 @@ def _render_etrade_publication_status(vault_key: str) -> None:
         as_of = sum(value == "ASOF" for value in statuses.values())
         unverified = sum(value == "UNVERIFIED" for value in statuses.values())
         st.caption(
-            f"E*TRADE TXT // GITHUB BYTES VERIFIED // REPORTED {reported} // ASOF {as_of} // UNVERIFIED {unverified}"
+            f"SAVED EXPORT INPUT QUALITY // REPORTED {reported} // ASOF {as_of} // UNVERIFIED {unverified}"
             f" // EXPORTED {publication.get('exported_at', '')}"
             + (f" // PARTIAL: {len(failures)} FAILED TICKER(S) HAVE ERROR BLOCKS ONLY" if failures else "")
         )
@@ -557,10 +564,10 @@ def _render_etrade_publication_status(vault_key: str) -> None:
         st.caption("E*TRADE TXT // WAITING FOR GEX REFRESH TO FINISH")
     elif status in {"ERROR", "PENDING", "STALE"}:
         st.error(
-            "E*TRADE GitHub TXT is not verified: "
+            "Saved E*TRADE export needs refresh: "
             + str(publication.get("error") or "publication is pending or was interrupted")
         )
-        st.caption("LAST PUBLISHED TXT RETAINED // EXPORTED " + str(publication.get("exported_at") or "UNKNOWN IN THIS SESSION"))
+        st.caption("CACHED EXPORT RETAINED // EXPORTED " + str(publication.get("exported_at") or "UNKNOWN IN THIS SESSION"))
         if publication.get("payload"):
             retry_col, download_col = st.columns(2)
             with retry_col:
@@ -671,7 +678,12 @@ _CBOE_MASTER_A6_STATIC_PATH = (
 
 
 def _etrade_raw_txt_url(vault_key: str) -> str:
-    """Link exact verified bytes; legacy/pending receipts keep the stable URL."""
+    """Open the latest shared publication, independently of this browser's receipt."""
+    return _ETRADE_BRIDGE_URL
+
+
+def _etrade_saved_txt_url(vault_key: str) -> str:
+    """Link exact saved verified bytes; unbound receipts keep the stable URL."""
     publication = etrade_publication(vault_key)
     commit = publication.get("commit")
     payload = publication.get("payload")
