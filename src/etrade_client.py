@@ -357,6 +357,7 @@ class ETradeClient:
         status: str | None = None,
         symbol: str | None = None,
         count: int = 100,
+        marker: str | None = None,
     ) -> dict[str, Any]:
         """Return recent E*TRADE orders for fill/status verification."""
         account_id_key = str(account_id_key or "").strip()
@@ -367,6 +368,8 @@ class ETradeClient:
             params["status"] = str(status).strip().upper()
         if symbol:
             params["symbol"] = str(symbol).strip().upper()
+        if marker:
+            params["marker"] = str(marker)
         return self._get(
             f"/v1/accounts/{quote(account_id_key, safe='')}/orders",
             params,

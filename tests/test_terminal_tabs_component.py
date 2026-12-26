@@ -47,19 +47,23 @@ const window = {parent:{postMessage:value => messages.push(value)},
   requestAnimationFrame:callback => callback(), addEventListener:(type, callback) => listeners.set(type, callback)};
 const localStorage = {setItem:(key,value) => stored.set(key,value), getItem:key => stored.get(key)};
 vm.runInNewContext(SOURCE, {window, document, localStorage, console});
-const args = {tabs:["HOLDINGS", "GEX", "RISK SIZING"], active:"HOLDINGS", storage_key:"fixture"};
+const args = {tabs:["HOLDINGS", "GEX", "RISK SIZING"], active:"HOLDINGS", storage_key:"fixture", ...INITIAL_ARGS};
 function render(extra={}) { listeners.get("message")({data:{type:"streamlit:render", args:{...args,...extra}}}); }
 function values() { return messages.filter(message => message.type === "streamlit:setComponentValue").map(message => message.value); }
 function tab(label) { return root.children.find(element => element.textContent === label); }
+if (INITIAL_SAVED) stored.set(args.storage_key, JSON.stringify(INITIAL_SAVED));
 render();
 '''
 
 
 @unittest.skipUnless(NODE, "Node is required for tab pointer protocol tests")
 class TerminalTabsComponentTests(unittest.TestCase):
-    def run_node(self, scenario):
+    def run_node(self, scenario, *, initial_args=None, saved_state=None):
         source = re.search(r"<script>(.*?)</script>", COMPONENT.read_text(), re.S).group(1)
-        program = "const SOURCE = " + json.dumps(source) + ";\n" + HARNESS + scenario
+        program = ("const SOURCE = " + json.dumps(source) + ";\n"
+                   + "const INITIAL_ARGS = " + json.dumps(initial_args or {}) + ";\n"
+                   + "const INITIAL_SAVED = " + json.dumps(saved_state) + ";\n"
+                   + HARNESS + scenario)
         result = subprocess.run([NODE], input=program, text=True, capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
@@ -123,3 +127,56 @@ tab("RISK SIZING").emit("keydown", {key:"Enter"});
 assert.equal(values()[1].active, "RISK SIZING"); assert.equal(values()[1].action, "select");
 assert(messages.filter(message => message.type === "streamlit:setFrameHeight").every(message => message.height === 48));
 ''')
+
+    def test_bridge_is_first_and_other_tabs_keep_their_relative_order(self):
+        self.run_node(r'''
+render({tabs:["GEX", "HOLDINGS", "BRIDGE", "RISK SIZING"], active:"HOLDINGS"});
+assert.deepEqual(root.children.filter(element => element.attributes.role === "tab").map(element => element.textContent),
+  ["BRIDGE", "GEX", "HOLDINGS", "RISK SIZING"]);
+const bridge = tab("BRIDGE");
+bridge.emit("pointerdown", {clientX:50}); bridge.emit("pointermove", {clientX:350}); bridge.emit("pointerup", {clientX:350});
+assert.equal(values().length, 0);
+assert.equal(root.children[0].textContent, "BRIDGE");
+''')
+
+    def test_scanner_revision_overrides_pending_selection_and_old_props(self):
+        self.run_node(r'''
+tab("GEX").emit("keydown", {key:"Enter"});
+assert.equal(values()[0].route_revision, 0);
+render({tabs:["BRIDGE", ...args.tabs], active:"BRIDGE", route_revision:1});
+assert.equal(tab("BRIDGE").attributes["aria-selected"], "true");
+assert.equal(JSON.parse(stored.get("fixture")).active, "BRIDGE");
+render({active:"GEX", route_revision:0});
+assert.equal(tab("BRIDGE").attributes["aria-selected"], "true");
+tab("HOLDINGS").emit("keydown", {key:"Enter"});
+assert.equal(values()[1].active, "HOLDINGS");
+assert.equal(values()[1].route_revision, 1);
+''')
+
+    def test_scanner_request_queued_during_touch_applies_after_cancellation(self):
+        self.run_node(r'''
+const gex = tab("GEX"); gex.emit("pointerdown", {pointerType:"touch"});
+render({tabs:["BRIDGE", ...args.tabs], active:"BRIDGE", route_revision:2});
+assert.equal(tab("HOLDINGS").attributes["aria-selected"], "true");
+gex.emit("pointercancel", {pointerType:"touch"});
+assert.equal(tab("BRIDGE").attributes["aria-selected"], "true");
+assert.equal(values().length, 0);
+''')
+
+    def test_browser_saved_layout_migrates_bridge_first_and_retains_active(self):
+        self.run_node(r'''
+assert.equal(root.children[0].textContent, "BRIDGE");
+assert.equal(tab("GEX").attributes["aria-selected"], "true");
+assert.equal(values()[0].action, "restore");
+assert.deepEqual(Array.from(values()[0].order), ["BRIDGE", "GEX", "HOLDINGS"]);
+''', initial_args={"tabs": ["BRIDGE", "HOLDINGS", "GEX"], "active": "BRIDGE"},
+             saved_state={"order": ["GEX", "HOLDINGS"], "active": "GEX"})
+
+    def test_handoff_on_component_mount_overrides_saved_active_tab(self):
+        self.run_node(r'''
+assert.equal(root.children[0].textContent, "BRIDGE");
+assert.equal(tab("BRIDGE").attributes["aria-selected"], "true");
+assert.equal(JSON.parse(stored.get("fixture")).active, "BRIDGE");
+assert.equal(values().length, 0);
+''', initial_args={"tabs": ["BRIDGE", "HOLDINGS", "GEX"], "active": "BRIDGE", "route_revision": 1},
+             saved_state={"order": ["GEX", "HOLDINGS"], "active": "GEX"})

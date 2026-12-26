@@ -41,7 +41,7 @@ class EarningsCalendarNavigationTests(TestCase):
     def test_explicit_placement_survives_and_legacy_ric_layout_still_discovers_tab(self):
         _, clean = _navigation()
         explicit = [ROUTE, "GEX", "HOLDINGS", "P.O.P LAB", "R.I.C."]
-        self.assertEqual(clean(explicit)[0], ROUTE)
+        self.assertEqual(clean(explicit)[:2], ["BRIDGE", ROUTE])
         legacy = clean(["GEX", "R.I.C.", "HOLDINGS"])
         self.assertEqual(legacy.index(ROUTE), legacy.index("P.O.P LAB") + 1)
         self.assertEqual(clean(legacy), legacy)

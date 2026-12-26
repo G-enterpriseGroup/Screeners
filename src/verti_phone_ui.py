@@ -2392,11 +2392,9 @@ def _render_verti_phone_fragment(client, touch_session, vault_key: str = "defaul
             '<div class="vp-note">VERTI PHONE // ALL YEARS // '
             '<span class="muted">DEBIT / BREAKEVEN IN COLUMN FILTER</span></div>'
         )
-        st.link_button(
-            "MULTI-LEG ORDER → E*TRADE BRIDGE",
-            "https://etrade-bridge.rajsingh-99.chatgpt.site/trade",
-            width="content",
-        )
+        if st.button("OPEN BRIDGE", key="vp_open_bridge", width="content"):
+            st.session_state["_terminal_requested_tab"] = "BRIDGE"
+            st.rerun(scope="app")
         broker_live = client is not None and not bool(getattr(client, "is_offline", False))
         if not broker_live:
             st.warning(
@@ -3248,9 +3246,30 @@ def _validate_current_vertical_limit(client, touch_session, candidate: dict[str,
 
 
 
+def _bridge_ticket(candidate, result, quantity=1, order_term="GOOD_FOR_DAY"):
+    return {
+        "symbol": candidate["symbol"], "limit_price": candidate["debit"],
+        "price_type": "NET_DEBIT", "order_term": order_term,
+        "source_status": str(result.get("source", "UNKNOWN")),
+        "legs": [{"security_type": "OPTN", "symbol": candidate["symbol"],
+                  "action": action, "quantity": quantity,
+                  "expiration": candidate["expiry"].isoformat(),
+                  "option_type": candidate["call_put"], "strike": candidate[field]}
+                 for action, field in (("BUY_OPEN", "buy_strike"), ("SELL_OPEN", "sell_strike"))],
+    }
+
+
 def _render_selected_order(client, touch_session, candidate: dict[str, Any],
                            result: dict[str, Any], broker_live: bool) -> None:
     """Keep the existing reviewed, explicit multi-account order path optional."""
+    from src.bridge_tickets import render_send_to_bridge
+    same_ticket = st.session_state.get("_vp_order_candidate") == candidate["id"]
+    if candidate.get("orderable", False):
+        render_send_to_bridge(
+            _bridge_ticket(candidate, result, st.session_state.get("vp_qty", 1) if same_ticket else 1,
+                           st.session_state.get("vp_duration", "GOOD_FOR_DAY") if same_ticket else "GOOD_FOR_DAY"),
+            "VERTI PHONE", "vp_bridge",
+        )
     if result.get("pricing_policy") != VERTICAL_PRICING_POLICY:
         st.session_state.pop("vp_review_bundle", None)
         st.session_state.pop("vp_live_confirm", None)

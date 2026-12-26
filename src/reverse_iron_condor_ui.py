@@ -3900,9 +3900,33 @@ def _ric_preview_details(payload: dict[str, Any], *, gross_debit: float) -> dict
     return details
 
 
+def _bridge_ticket(candidate, result, quantity=1, order_term="GOOD_FOR_DAY"):
+    return {
+        "symbol": candidate["symbol"], "limit_price": candidate["debit"],
+        "price_type": "NET_DEBIT", "order_term": order_term,
+        "source_status": str(result.get("source", "UNKNOWN")),
+        "legs": [{"security_type": "OPTN", "symbol": candidate["symbol"],
+                  "action": action, "quantity": quantity,
+                  "expiration": candidate["expiry"].isoformat(),
+                  "option_type": kind, "strike": candidate[field]}
+                 for action, kind, field in (("SELL_OPEN", "PUT", "put_sell_strike"),
+                                             ("BUY_OPEN", "PUT", "put_buy_strike"),
+                                             ("BUY_OPEN", "CALL", "buy_strike"),
+                                             ("SELL_OPEN", "CALL", "sell_strike"))],
+    }
+
+
 def _render_selected_order(client, touch_session, candidate: dict[str, Any],
                            result: dict[str, Any], broker_live: bool) -> None:
     """Keep the existing reviewed, explicit multi-account order path optional."""
+    from src.bridge_tickets import render_send_to_bridge
+    same_ticket = st.session_state.get("_ric_order_candidate") == candidate["id"]
+    if candidate.get("orderable", False):
+        render_send_to_bridge(
+            _bridge_ticket(candidate, result, st.session_state.get("ric_qty", 1) if same_ticket else 1,
+                           st.session_state.get("ric_duration", "GOOD_FOR_DAY") if same_ticket else "GOOD_FOR_DAY"),
+            "R.I.C.", "ric_bridge",
+        )
     if result.get("pricing_policy") != RIC_PRICING_POLICY:
         st.session_state.pop("ric_review_bundle", None)
         st.session_state.pop("ric_live_confirm", None)
