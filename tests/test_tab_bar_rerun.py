@@ -6,6 +6,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from src import tab_bar_v4 as nav
+from tests.test_terminal_tabs_component import TerminalTabsComponentTests
 
 
 class RerunRequested(Exception):

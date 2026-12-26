@@ -1,0 +1,61 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+    html,body{margin:0;padding:0;background:#020202;overflow:hidden;font-size:16px}
+    #overview{max-height:12000px;overflow:auto}
+    .gexv3-dte-edit{padding:0;border:0;background:transparent;color:#fb8b1e;text-decoration:underline dotted;cursor:pointer;font:inherit}
+    button:focus-visible{outline:2px solid #fb8b1e;outline-offset:2px}
+  </style>
+</head>
+<body>
+<div id="overview"></div>
+<script>
+(() => {
+  const root = document.getElementById("overview");
+  let context = "", previousMarkup = "", previousStyles = "", lastHeight = -1;
+  function post(type, data) {
+    window.parent.postMessage(Object.assign({isStreamlitMessage:true,type}, data), "*");
+  }
+  function height() {
+    const measured = Math.min(12000, Math.max(1, Math.ceil(root.getBoundingClientRect().height)));
+    if (measured !== lastHeight) {
+      lastHeight = measured;
+      post("streamlit:setFrameHeight", {height:measured});
+    }
+  }
+  function apply(args) {
+    context = String(args.context || "");
+    const markup = String(args.markup || ""), styles = String(args.styles || "");
+    if (markup !== previousMarkup || styles !== previousStyles) {
+      // Both fragments are escaped/rendered by the GEX server owners.
+      root.innerHTML = styles + markup;
+      previousMarkup = markup;
+      previousStyles = styles;
+    }
+    requestAnimationFrame(height);
+  }
+  root.addEventListener("click", event => {
+    const control = event.target.closest("[data-gex-action][data-gex-ticker]");
+    if (!control || !root.contains(control)) return;
+    event.preventDefault();
+    const action = control.dataset.gexAction;
+    if (action !== "delete" && action !== "dte") return;
+    const nonce = typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID() : String(Date.now()) + ":" + String(Math.random());
+    post("streamlit:setComponentValue", {value:{action,ticker:control.dataset.gexTicker,context,nonce},dataType:"json"});
+  });
+  window.addEventListener("message", event => {
+    if (event.source === window.parent && event.data && event.data.type === "streamlit:render") {
+      apply(event.data.args || {});
+    }
+  });
+  new ResizeObserver(height).observe(root);
+  window.addEventListener("resize", height);
+  post("streamlit:componentReady", {apiVersion:1});
+  height();
+})();
+</script>
+</body>
+</html>

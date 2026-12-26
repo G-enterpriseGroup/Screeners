@@ -73,6 +73,114 @@ def option_iv_payload():
 
 
 class GexQualityTests(unittest.TestCase):
+    @staticmethod
+    def _spx_chain(*roots):
+        chain = chain_payload()
+        template = chain["OptionChainResponse"]["OptionPair"][0]
+        pairs = []
+        for root in roots:
+            pair = copy.deepcopy(template)
+            for cp, side in (("C", "Call"), ("P", "Put")):
+                pair[side].update(symbol="SPX", optionRootSymbol=root,
+                                  optionType=side.upper(), strikePrice=7400,
+                                  osiKey=f"{root.ljust(6, '-')}270115{cp}07400000")
+            pairs.append(pair)
+        chain["OptionChainResponse"]["OptionPair"] = pairs
+        return chain
+
+    def test_spx_weekly_root_requires_consistent_contract_proof(self):
+        for proof in ("both", "root", "osi"):
+            chain = self._spx_chain("SPXW")
+            for option in chain["OptionChainResponse"]["OptionPair"][0].values():
+                option["symbol"] = "SPXW"
+                if proof == "root": option.pop("osiKey")
+                if proof == "osi": option.pop("optionRootSymbol")
+            original = copy.deepcopy(chain)
+            contracts, report = quality.parse_chain(chain, symbol="SPX", expiration="2027-01-15",
+                                                    dte=42, spot=7400, now=NOW)
+            with self.subTest(proof=proof):
+                self.assertEqual(len(contracts), 2)
+                self.assertEqual(report["optionRoots"], ["SPXW"])
+                self.assertEqual(report["profileIv"]["value"], .3)
+                self.assertEqual(chain, original)
+        quote = quote_payload(Product={"symbol": "SPXW"})
+        with self.assertRaisesRegex(ValueError, "requested symbol"):
+            quality.read_quote(quote, symbol="SPX", now=NOW)
+
+    def test_spx_root_validation_rejects_unknown_unproven_or_conflicting_contracts(self):
+        for mutation in ("unproven", "unknown_root", "unknown_osi", "root_conflict",
+                         "date", "side", "strike", "underlying", "malformed_osi"):
+            chain = self._spx_chain("SPXW")
+            option = chain["OptionChainResponse"]["OptionPair"][0]["Call"]
+            if mutation == "unproven":
+                option.update(symbol="SPXW")
+                option.pop("optionRootSymbol")
+                option.pop("osiKey")
+            elif mutation == "unknown_root": option["optionRootSymbol"] = "QQQ"
+            elif mutation == "unknown_osi": option["osiKey"] = "QQQ---270115C07400000"
+            elif mutation == "root_conflict": option["optionRootSymbol"] = "SPX"
+            elif mutation == "date": option["osiKey"] = "SPXW--270116C07400000"
+            elif mutation == "side": option["osiKey"] = "SPXW--270115P07400000"
+            elif mutation == "strike": option["osiKey"] = "SPXW--270115C07401000"
+            elif mutation == "underlying": option["symbol"] = "QQQ"
+            else: option["osiKey"] = "SPXW"
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                quality.parse_chain(chain, symbol="SPX", expiration="2027-01-15", dte=42, spot=7400, now=NOW)
+        chain = self._spx_chain("SPXW")
+        with self.assertRaisesRegex(ValueError, "underlying symbol mismatch"):
+            quality.parse_chain(chain, symbol="SPY", expiration="2027-01-15", dte=42, spot=7400, now=NOW)
+
+    def test_distinct_spx_roots_are_counted_once_each_without_an_arbitrary_flip_iv(self):
+        chain = self._spx_chain("SPX", "SPXW")
+        for option in chain["OptionChainResponse"]["OptionPair"][1].values():
+            option["OptionGreeks"]["iv"] = .8
+        original = copy.deepcopy(chain)
+        contracts, report = quality.parse_chain(chain, symbol="SPX", expiration="2027-01-15",
+                                                dte=42, spot=7400, now=NOW)
+        self.assertEqual(len(contracts), 4)
+        self.assertEqual(report["contractsUsed"], 4)
+        self.assertEqual(report["callOpenInterest"], 24)
+        self.assertEqual(report["putOpenInterest"], 24)
+        self.assertEqual(report["optionRoots"], ["SPX", "SPXW"])
+        self.assertTrue(report["profileIv"]["rootAmbiguous"])
+        self.assertIsNone(report["profileIv"]["value"])
+        self.assertEqual(quality.profile_iv_missing_sides(report), [])
+        self.assertEqual(quality.apply_profile_iv_recovery(report, chain, symbol="SPX",
+                         source="TARGETED_CHAIN", now=NOW), report)
+        self.assertEqual(chain, original)
+        profile = build_profile([dict(row, profile_iv=None) for row in contracts],
+                                spot=7400, strike_grid=report["strikeGrid"])
+        self.assertEqual(profile["status"], "INPUTS_MISSING")
+        self.assertIsNone(profile["gammaFlip"])
+        chain["OptionChainResponse"]["OptionPair"].reverse()
+        reversed_contracts, reversed_report = quality.parse_chain(chain, symbol="SPX",
+            expiration="2027-01-15", dte=42, spot=7400, now=NOW)
+        self.assertEqual(report, reversed_report)
+        self.assertCountEqual(contracts, reversed_contracts)
+
+    def test_mixed_spx_roots_need_proof_and_weekly_iv_cannot_recover_without_exact_osi(self):
+        chain = self._spx_chain("SPX", "SPXW")
+        option = chain["OptionChainResponse"]["OptionPair"][0]["Call"]
+        option.pop("optionRootSymbol")
+        option.pop("osiKey")
+        with self.assertRaisesRegex(ValueError, "explicit root or OSI"):
+            quality.parse_chain(chain, symbol="SPX", expiration="2027-01-15", dte=42, spot=7400, now=NOW)
+        chain = self._spx_chain("SPXW")
+        for option in chain["OptionChainResponse"]["OptionPair"][0].values():
+            option.pop("osiKey")
+            option["OptionGreeks"]["iv"] = None
+        _, report = quality.parse_chain(chain, symbol="SPX", expiration="2027-01-15", dte=42, spot=7400, now=NOW)
+        self.assertEqual(quality.profile_iv_missing_sides(report), [])
+        self.assertIsNone(report["profileIv"]["value"])
+
+    def test_spx_duplicate_contracts_remain_fatal_with_or_without_osi_padding(self):
+        for root in ("SPX", "SPXW"):
+            chain = self._spx_chain(root, root)
+            for option in chain["OptionChainResponse"]["OptionPair"][1].values():
+                option["osiKey"] = option["osiKey"].replace("-", " ")
+            with self.subTest(root=root), self.assertRaisesRegex(ValueError, "duplicate"):
+                quality.parse_chain(chain, symbol="SPX", expiration="2027-01-15", dte=42, spot=7400, now=NOW)
+
     def test_exact_option_quotes_recover_reordered_sides_without_changing_exposure_inputs(self):
         contracts, report = missing_profile_report()
         original = copy.deepcopy(report)

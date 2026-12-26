@@ -126,14 +126,12 @@ def _save_ticker_dte(client: Any, key: str, ticker: str, requested: int, touch: 
 
 def _inject_dte_editor_links(markup: str) -> str:
     """Keep the existing table/range/IV widgets; make only each DTE clickable."""
-    params = {key: st.query_params.get_all(key) for key in st.query_params if key not in {"gex_dte", "gex_delete"}}
     def replace(match):
         ticker = html.unescape(match.group(2)).strip()
-        href = "?" + urlencode({**params, "gex_dte": ticker}, doseq=True)
-        return (match.group(1) + '<td><a class="gexv3-dte-edit" target="_self" '
-                f'href="{html.escape(href, quote=True)}" aria-label="Edit {html.escape(ticker, quote=True)} DTE" '
+        return (match.group(1) + '<td><button type="button" class="gexv3-dte-edit" '
+                f'data-gex-action="dte" data-gex-ticker="{html.escape(ticker, quote=True)}" aria-label="Edit {html.escape(ticker, quote=True)} DTE" '
                 'title="Edit max DTE; snaps to nearest E*TRADE expiration">'
-                + match.group(3) + '</a></td>')
+                + match.group(3) + '</button></td>')
     return re.sub(r'(<td class="sym">([^<]+)</td>)<td>([0-9]+)</td>', replace, markup)
 
 
@@ -241,9 +239,17 @@ def _receipt_quality_error(publication: dict[str, Any], *, now: datetime | None 
         return "Saved TXT quality record is invalid. Refresh E*TRADE GEX."
     if digest != publication.get("qualityAttestationSha256"):
         return "Saved TXT provenance changed. Refresh E*TRADE GEX."
+    failures = publication.get("failures") or {}
+    if not isinstance(failures, dict) or set(failures) & set(attestation):
+        return "Saved TXT failure coverage is invalid. Refresh E*TRADE GEX."
     headers = _proven._pine_router_headers(payload[1:-1])
-    if len(headers) != len(set(headers)) or set(headers) != set(attestation):
+    if len(headers) != len(set(headers)) or set(headers) != set(attestation) | set(failures):
         return "Saved TXT ticker coverage does not match its quality record. Refresh E*TRADE GEX."
+    for ticker, error in failures.items():
+        block = _proven._pine_ticker_block(payload[1:-1], ticker)
+        rows = [row for row in block.splitlines()[1:] if row and not row.startswith("Exported: ")]
+        if rows != ["ERROR: " + " ".join(str(error).split())]:
+            return f"{ticker}: failed ticker contains invalid export rows. Refresh E*TRADE GEX."
     for ticker, result in attestation.items():
         error = quality_error(result, now=now)
         if error:
@@ -387,7 +393,8 @@ def _publish_etrade_master_a6(
     publication = etrade_publication(vault_key)
     checked_at = datetime.now().astimezone()
     quality_reviews: dict[str, dict[str, Any]] = {}
-    failures = {_core._normalize_ticker(ticker): error for ticker, error in (failures or {}).items()}
+    failures = {_core._normalize_ticker(ticker): " ".join(str(error).split())[:500]
+                for ticker, error in (failures or {}).items() if _core._normalize_ticker(ticker) in tickers}
     # A single successful refresh cannot erase other tickers' failed batch reads.
     for ticker, error in (publication.get("failures") or {}).items():
         previous = (publication.get("failed_result_updates") or {}).get(ticker)
@@ -396,6 +403,8 @@ def _publish_etrade_master_a6(
             failures.setdefault(ticker, error)
     current_results = {}
     for ticker in tickers:
+        if ticker in failures:
+            continue
         result = result_map.get(ticker)
         if _core._result_matches_gex_dte(state, ticker, result):
             error = quality_error(result, now=checked_at)
@@ -407,12 +416,12 @@ def _publish_etrade_master_a6(
         else:
             failures.setdefault(ticker, "Missing result or expiration coverage changed. Refresh this ticker.")
     result_map = current_results
-    if failures or not tickers:
+    if not result_map or not tickers:
         cached = _core._results(vault_key)
         publication.update(
             status="ERROR", refresh_required=True, failures=failures,
             failed_result_updates={ticker: (result_map.get(ticker) or cached.get(ticker) or {}).get("updated") for ticker in failures},
-            error=f"Incomplete E*TRADE refresh: {len(failures)}/{len(tickers)} tickers need refresh. The last published TXT was retained.",
+            error=f"No validated E*TRADE results: {len(failures)}/{len(tickers)} tickers need refresh. The last published TXT was retained.",
             completed_at=datetime.now().astimezone().isoformat(timespec="microseconds"),
         )
         _save_server_snapshot(vault_key)
@@ -452,6 +461,10 @@ def _publish_etrade_master_a6(
         qualityAttestationSha256=_quality_attestation_digest(attestation),
         qualityStatuses={ticker: report["status"] for ticker, report in quality_reviews.items()},
     )
+    if failures:
+        prepared_publication["failed_result_updates"] = {
+            ticker: (_core._results(vault_key).get(ticker) or {}).get("updated") for ticker in failures
+        }
     # Keep completion polling attached while the receipt is replaced and validated.
     publication.update(prepared_publication)
     for name in tuple(publication):
@@ -514,8 +527,15 @@ def _render_etrade_publication_status(vault_key: str) -> None:
     publication = copy.deepcopy(etrade_publication(vault_key).copy())
     st.caption(
         "TRADINGVIEW DEFAULT // E*TRADE // "
-        f"[RAW TXT ↗]({_cache_busted_txt_url(_etrade_raw_txt_url(vault_key))})"
+        f"[LATEST PUBLISHED TXT ↗]({_cache_busted_txt_url(_etrade_raw_txt_url(vault_key))})"
     )
+    saved_url = _etrade_saved_txt_url(vault_key)
+    if saved_url != _ETRADE_BRIDGE_URL:
+        st.caption(
+            "SAVED EXPORT // BYTES VERIFIED AT PUBLICATION"
+            f" // EXPORTED {publication.get('exported_at', '')}"
+            f" // [SAVED TXT ↗]({saved_url})"
+        )
     state = st.session_state.get("_gex_state")
     if isinstance(state, dict):
         mode = state.get("gex_dte_mode", "CUSTOM")
@@ -536,18 +556,18 @@ def _render_etrade_publication_status(vault_key: str) -> None:
         as_of = sum(value == "ASOF" for value in statuses.values())
         unverified = sum(value == "UNVERIFIED" for value in statuses.values())
         st.caption(
-            f"E*TRADE TXT // GITHUB BYTES VERIFIED // REPORTED {reported} // ASOF {as_of} // UNVERIFIED {unverified}"
+            f"SAVED EXPORT INPUT QUALITY // REPORTED {reported} // ASOF {as_of} // UNVERIFIED {unverified}"
             f" // EXPORTED {publication.get('exported_at', '')}"
-            + (f" // {len(failures)} FAILED TICKER(S) — SEE REFRESH ERRORS" if failures else "")
+            + (f" // PARTIAL: {len(failures)} FAILED TICKER(S) HAVE ERROR BLOCKS ONLY" if failures else "")
         )
     elif status == "REFRESHING":
         st.caption("E*TRADE TXT // WAITING FOR GEX REFRESH TO FINISH")
     elif status in {"ERROR", "PENDING", "STALE"}:
         st.error(
-            "E*TRADE GitHub TXT is not verified: "
+            "Saved E*TRADE export needs refresh: "
             + str(publication.get("error") or "publication is pending or was interrupted")
         )
-        st.caption("LAST PUBLISHED TXT RETAINED // EXPORTED " + str(publication.get("exported_at") or "UNKNOWN IN THIS SESSION"))
+        st.caption("CACHED EXPORT RETAINED // EXPORTED " + str(publication.get("exported_at") or "UNKNOWN IN THIS SESSION"))
         if publication.get("payload"):
             retry_col, download_col = st.columns(2)
             with retry_col:
@@ -658,7 +678,12 @@ _CBOE_MASTER_A6_STATIC_PATH = (
 
 
 def _etrade_raw_txt_url(vault_key: str) -> str:
-    """Link exact verified bytes; legacy/pending receipts keep the stable URL."""
+    """Open the latest shared publication, independently of this browser's receipt."""
+    return _ETRADE_BRIDGE_URL
+
+
+def _etrade_saved_txt_url(vault_key: str) -> str:
+    """Link exact saved verified bytes; unbound receipts keep the stable URL."""
     publication = etrade_publication(vault_key)
     commit = publication.get("commit")
     payload = publication.get("payload")
@@ -2305,7 +2330,7 @@ def render_gex(
     vault_key = str(vault_key or "default")
     if not hydrate_gex_snapshots(vault_key):
         return
-    st.html('<style>.gexv3-summary a.gexv3-dte-edit {color:#fb8b1e!important;text-decoration:underline dotted!important;cursor:pointer;font:inherit;}</style>')
+    st.html('<style>.gexv3-summary .gexv3-dte-edit {color:#fb8b1e!important;background:none;border:0;padding:0;text-decoration:underline dotted!important;cursor:pointer;font:inherit;}</style>')
     if "gex_dte" in st.query_params:
         st.session_state["gex_dte_edit_ticker"] = _core._normalize_ticker(st.query_params["gex_dte"])
         del st.query_params["gex_dte"]
@@ -2427,26 +2452,12 @@ def render_gex(
         if _core._clean_state(state)["master_a6_source"] == "ETRADE":
             if _etrade_export_busy(key):
                 return "E*TRADE TXT UPDATE PENDING // WAIT FOR REFRESH, THEN REFRESH NEW TICKERS"
-            if client is None:
+            if client is None or not callable(background_client_factory):
                 return "E*TRADE TXT UPDATE FAILED // CONNECT E*TRADE AND REFRESH"
-            current = _core._results(key)
-            refresh_tickers = [
-                ticker for ticker in saved_tickers
-                if ticker in added_tickers or not _core._result_matches_gex_dte(state, ticker, current.get(ticker))
-            ]
-            failures: dict[str, str] = {}
-            for ticker in refresh_tickers:
-                try:
-                    original_refresh_symbol(client, key, state, ticker, touch_session)
-                except Exception as exc:
-                    failures[ticker] = " ".join(str(exc).split())[:180]
-            published = _publish_current_etrade_master_a6(key, state, failures)
-            updated = len(refresh_tickers) - len(failures)
-            return (
-                f"E*TRADE TXT {updated}/{len(refresh_tickers)} UPDATED"
-                + (f" // {len(failures)} ERROR" if failures else "")
-                + (" // GITHUB VERIFIED" if published else " // TXT NOT VERIFIED")
-            )
+            started = _proven._start_background_refresh(key, state, background_client_factory)
+            if started and callable(touch_session):
+                touch_session()
+            return "E*TRADE GEX REFRESH QUEUED" if started else "E*TRADE GEX REFRESH ALREADY RUNNING"
 
         current_results = cboe_results(key)
         existing_tickers = [

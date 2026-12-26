@@ -171,6 +171,42 @@ def _scope(option: dict, label: str, issues: list[str]) -> bool:
     return unverified
 
 
+def _chain_contract_root(option: dict, symbol: str, expiration: str, cp: str,
+                         strike: float, label: str) -> str:
+    """Keep SPX/SPXW contract identity distinct without accepting arbitrary aliases."""
+    requested = str(symbol).strip().upper()
+    reported = str(_field(option, "symbol") or "").strip().upper()
+    if requested != "SPX":
+        if reported and reported != requested:
+            raise ValueError(f"{label}: option underlying symbol mismatch")
+        return requested
+
+    # Cboe lists SPXW as the PM-settled root on the SPX index. E*TRADE
+    # documents optionRootSymbol and the full contract identity in osiKey.
+    allowed = {"SPX", "SPXW"}
+    declared = str(_field(option, "optionRootSymbol") or "").strip().upper()
+    if declared and declared not in allowed:
+        raise ValueError(f"{label}: option root is outside the requested SPX index")
+    osi_root = ""
+    osi_raw = _field(option, "osiKey")
+    if osi_raw is not None:
+        osi = _osi_identity(osi_raw)
+        if not isinstance(osi, tuple) or osi[0] not in allowed or (
+            osi[1] != expiration.replace("-", "")[2:] or osi[2] != cp
+            or not math.isclose(int(osi[3]), strike * 1000, rel_tol=0, abs_tol=1e-7)
+        ):
+            raise ValueError(f"{label}: OSI key conflicts with the requested SPX contract")
+        osi_root = osi[0]
+    if declared and osi_root and declared != osi_root:
+        raise ValueError(f"{label}: option root conflicts with its OSI key")
+    root = osi_root or declared or requested
+    if reported and reported != requested and (
+        reported != root or not (declared or osi_root)
+    ):
+        raise ValueError(f"{label}: option underlying symbol mismatch")
+    return root
+
+
 def parse_chain(chain: dict, *, symbol: str, expiration: str, dte: int, spot: float | None = None,
                 now: datetime | None = None) -> tuple[list[dict], dict]:
     """Require OI and feed gamma; preserve zeros and leave unavailable IV empty."""
@@ -203,7 +239,9 @@ def parse_chain(chain: dict, *, symbol: str, expiration: str, dte: int, spot: fl
             raise ValueError(f"{symbol} {expiration}: broker SelectedED expiration mismatch")
     contracts: list[dict] = []
     option_times: list[str] = []
-    identities: set[tuple[str, float]] = set()
+    identities: set[tuple[str, str, float]] = set()
+    contract_roots: set[str] = set()
+    unverified_spx_root = False
     strike_grid: set[float] = set()
     iv_by_strike: dict[float, dict[str, float]] = {}
     osi_by_strike: dict[float, dict[str, str]] = {}
@@ -221,18 +259,21 @@ def parse_chain(chain: dict, *, symbol: str, expiration: str, dte: int, spot: fl
             strike = _number(_field(option, "strikePrice", "strike"))
             if strike is None or strike <= 0:
                 raise ValueError(f"{label}: missing or invalid positive strike")
+            label += f" strike {strike:g}"
+            root = _chain_contract_root(option, symbol, expiration, cp, strike, label)
+            contract_roots.add(root)
+            if str(symbol).strip().upper() == "SPX" and not (
+                _field(option, "optionRootSymbol") or _field(option, "osiKey")
+            ):
+                unverified_spx_root = True
             strike_grid.add(strike)
             osi = _field(option, "osiKey")
             if osi is not None:
                 osi_by_strike.setdefault(strike, {})[cp] = str(osi).strip()
-            label += f" strike {strike:g}"
-            identity = (cp, strike)
+            identity = (root, cp, strike)
             if identity in identities:
                 raise ValueError(f"{label}: duplicate option side/strike for the requested expiration")
             identities.add(identity)
-            underlying = _field(option, "symbol")
-            if underlying is not None and str(underlying).strip().upper() != str(symbol).strip().upper():
-                raise ValueError(f"{label}: option underlying symbol mismatch")
             oi = _number(_field(option, "openInterest", "open_interest", "oi"))
             if oi is None or oi < 0 or not oi.is_integer():
                 raise ValueError(f"{label}: missing or invalid nonnegative integral open interest")
@@ -289,6 +330,20 @@ def parse_chain(chain: dict, *, symbol: str, expiration: str, dte: int, spot: fl
         "vendorEquivalent": False,
         "reason": "Mean of reported call/put IV at the nearest returned strike; no alternate strike or IV default." if average is not None else "The nearest returned strike needs both reported call and put IV; no IV default or farther-strike substitution.",
     }
+    if str(symbol).strip().upper() == "SPX":
+        report["optionRoots"] = sorted(contract_roots)
+        report["profileIv"]["optionRoot"] = next(iter(contract_roots), None) if len(contract_roots) == 1 else None
+        if len(contract_roots) > 1:
+            if unverified_spx_root:
+                raise ValueError(f"{symbol} {expiration}: mixed SPX roots require an explicit root or OSI key on every contract")
+            # The profile currently has one IV per expiry, not per settlement
+            # root. Do not let response order select one of two distinct roots.
+            report["profileIv"].update(
+                callIv=None, putIv=None, value=None, chainIv={"C": None, "P": None},
+                osiKeys={}, rootAmbiguous=True,
+                reason="Multiple SPX option roots share this expiration; current GEX includes each contract, but the single-expiry flip model has no unambiguous root IV.",
+            )
+            _issue(issues, "PROFILE_IV_ROOTS_AMBIGUOUS: multiple SPX settlement roots; no root IV was selected for the flip model")
     report["symbol"] = str(symbol).strip().upper()
     if option_times:
         report["optionAsOfMin"], report["optionAsOfMax"] = min(option_times), max(option_times)
@@ -307,7 +362,10 @@ def profile_iv_missing_sides(report: dict) -> list[str]:
     if not report.get("contractsUsed"):
         return []
     profile = report.get("profileIv") or {}
+    if profile.get("rootAmbiguous") is True:
+        return []
     return [cp for cp, name in (("C", "callIv"), ("P", "putIv"))
+            if not (profile.get("optionRoot") == "SPXW" and not (profile.get("osiKeys") or {}).get(cp))
             if (value := _number(profile.get(name))) is None or value <= 0]
 
 
