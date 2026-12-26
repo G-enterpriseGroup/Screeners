@@ -1,0 +1,32 @@
+name: Bridge release focused browser verification
+
+on:
+  push:
+    branches: ["codex/bridge-release-browser-20261226"]
+
+permissions:
+  contents: read
+
+jobs:
+  release-browser:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout exact Bridge release
+        uses: actions/checkout@v4
+        with:
+          ref: 641e924feae4cdc3bf1d00fd3fe9ba39ee6ac5ca
+          persist-credentials: false
+
+      - name: Assert exact release source
+        run: test "$(git rev-parse HEAD)" = "641e924feae4cdc3bf1d00fd3fe9ba39ee6ac5ca"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install unchanged production requirements and Selenium
+        run: python -m pip install -r requirements.txt selenium==4.36.0
+
+      - name: Run unchanged Vertical Options browser regression
+        run: python scripts/test_vertical_options_scanner_browser.py
