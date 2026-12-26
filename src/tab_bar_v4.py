@@ -44,6 +44,7 @@ from src.layout_guardrails import install_layout_guardrails
 DISABLED_TAB_ROUTES = {"OPTION BOOK", "ORDERS", "MUNI SCREENERS", "BULL DEBIT SPREAD", "PERFORMANCE"}
 
 DEFAULT_TAB_ORDER = [
+    "BRIDGE",
     "HOLDINGS",
     "NETWORTH",
     "ACQUISITION",
@@ -194,6 +195,9 @@ def _clean_order(order: Iterable[str] | None) -> list[str]:
     for item in DEFAULT_TAB_ORDER:
         if item not in out:
             out.append(item)
+    # Bridge is the shared broker workspace and always leads saved layouts.
+    out.remove("BRIDGE")
+    out.insert(0, "BRIDGE")
     return out
 
 
@@ -240,6 +244,13 @@ def _save(vault_key: str, order: Iterable[str], active: Any) -> dict[str, Any]:
 def render_terminal_tab_bar(vault_key: str) -> tuple[list[str], str]:
     """Render navigation only and return the active terminal tab."""
     state = _load(vault_key)
+    requested = st.session_state.pop("_terminal_requested_tab", None)
+    if requested in DEFAULT_TAB_ORDER:
+        state = _save(vault_key, state["order"], requested)
+        st.session_state["_terminal_navigation_revision"] = (
+            int(st.session_state.get("_terminal_navigation_revision", 0)) + 1
+        )
+    route_revision = int(st.session_state.get("_terminal_navigation_revision", 0))
     storage_key = "raj-terminal-tabs-" + str(vault_key)[:16]
 
     st.html(_NAVIGATION_CSS)
@@ -249,6 +260,7 @@ def render_terminal_tab_bar(vault_key: str) -> tuple[list[str], str]:
             active=state["active"],
             display_labels=TAB_DISPLAY_LABELS,
             storage_key=storage_key,
+            route_revision=route_revision,
             height=NAV_FRAME_HEIGHT,
             key="raj_terminal_draggable_tabs_v4_layout_20260923",
             default={
@@ -256,10 +268,11 @@ def render_terminal_tab_bar(vault_key: str) -> tuple[list[str], str]:
                 "active": state["active"],
                 "action": "init",
                 "event_id": 0,
+                "route_revision": route_revision,
             },
         )
 
-    if isinstance(result, dict):
+    if isinstance(result, dict) and result.get("route_revision", 0) == route_revision:
         proposed_order = _clean_order(result.get("order", state["order"]))
         proposed_active = _clean_active(
             result.get("active", state["active"]),

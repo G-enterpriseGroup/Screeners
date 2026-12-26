@@ -526,7 +526,8 @@ class PhoneIsolationTests(unittest.TestCase):
         self.assertEqual([item for item in migrated if item in old], old)
         self.assertEqual(_clean_order(migrated), migrated)
         chosen = ["VERTI PHONE", "GEX", "VERTICAL OPTIONS", "HOLDINGS"]
-        self.assertEqual(_clean_order(chosen)[:3], chosen[:3])
+        self.assertEqual(_clean_order(chosen)[0], "BRIDGE")
+        self.assertEqual([item for item in _clean_order(chosen) if item in chosen], chosen)
 
     def test_phone_reuses_canonical_math_and_has_no_desktop_state_or_css_keys(self):
         self.assertIs(phone.build_vertical_preview_payload, math.build_vertical_preview_payload)

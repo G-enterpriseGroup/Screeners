@@ -746,6 +746,24 @@ def _optionstrat_url(candidate: Any) -> str:
     return f"https://optionstrat.com/build/{strategy}/{url_quote(symbol, safe='')}/{url_quote(','.join(tokens), safe='.,-')}"
 
 
+def _bridge_ticket(candidate, quantity=1, *, recorded=False):
+    roots = {quote.root_symbol for quote in getattr(candidate, "quotes", ())}
+    root = next(iter(roots)) if len(roots) == 1 else candidate.symbol
+    premium = float(candidate.analysis.entry_debit)
+    return {
+        "symbol": root or candidate.symbol, "limit_price": abs(premium),
+        "price_type": "LIMIT" if len(candidate.legs) == 1 else "NET_DEBIT" if premium >= 0 else "NET_CREDIT",
+        "order_term": "GOOD_FOR_DAY",
+        "research_only": bool(recorded or _research_only(candidate) or not root or len(roots) != 1),
+        "source_status": "SAVED RESEARCH" if recorded else "RESEARCH // NOT LIVE" if _research_only(candidate) else "E*TRADE SCAN",
+        "legs": [{"security_type": "OPTN", "symbol": root,
+                  "action": "BUY_OPEN" if leg.action.upper().startswith("BUY") else "SELL_OPEN",
+                  "quantity": quantity * leg.quantity, "expiration": leg.expiration.isoformat(),
+                  "option_type": leg.kind.upper(), "strike": leg.strike}
+                 for leg in candidate.legs],
+    }
+
+
 def _preview(client: Any, candidate: Any, quantity: int, max_contracts: int) -> None:
     if _research_only(candidate):
         st.warning("RESEARCH ONLY // NOT LIVE // Run a fresh live scan before broker preview.")
@@ -1206,6 +1224,7 @@ def _show_results(client: Any, state: dict[str, Any], batches: list[Any], last_u
         st.link_button("OPEN IN OPTIONSTRAT", link)
     else:
         st.caption("Exact OptionStrat prefill is unverified for this strategy/series; link withheld.")
+    bridge_quantity = 1
     if recorded:
         st.caption("SAVED RESEARCH // Start a fresh interactive scan to revalidate current quotes before broker preview.")
     elif _research_only(chosen):
@@ -1221,9 +1240,13 @@ def _show_results(client: Any, state: dict[str, Any], batches: list[Any], last_u
             st.warning("Maximum risk limit prevents broker preview for this quantity.")
             return
         quantity = st.number_input("CONTRACTS FOR PREVIEW", 1, allowed, 1)
+        bridge_quantity = quantity
         _preview(client, chosen, quantity, int(settings["max_contracts"]))
     else:
         st.caption("Broker preview unavailable for more than four legs.")
+    if len(chosen.legs) <= 4:
+        from src.bridge_tickets import render_send_to_bridge
+        render_send_to_bridge(_bridge_ticket(chosen, bridge_quantity, recorded=recorded), "P.O.P LAB", "pop_bridge")
 
 
 def _capture_results(job: ScanJob, summary: dict[str, Any], page: int = 1, *,

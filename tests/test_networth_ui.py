@@ -335,8 +335,8 @@ class NetworthUITests(unittest.TestCase):
             self.assertEqual(self.store.state["preferences"]["a"], {"classification": "Equity", "nickname": "Household Cash"})
 
     def test_saved_tab_order_migration_preserves_explicit_order(self):
-        self.assertEqual(_clean_order(["HOLDINGS", "PERFORMANCE"])[:2], ["HOLDINGS", "NETWORTH"])
-        self.assertEqual(_clean_order(["NETWORTH", "GEX", "HOLDINGS"])[:3], ["NETWORTH", "GEX", "HOLDINGS"])
+        self.assertEqual(_clean_order(["HOLDINGS", "PERFORMANCE"])[:3], ["BRIDGE", "HOLDINGS", "NETWORTH"])
+        self.assertEqual(_clean_order(["NETWORTH", "GEX", "HOLDINGS"])[:4], ["BRIDGE", "NETWORTH", "GEX", "HOLDINGS"])
 
     @unittest.skipUnless(shutil.which("node") or Path("/opt/homebrew/bin/node").exists(), "Node required")
     def test_browser_saved_tab_order_migration(self):
