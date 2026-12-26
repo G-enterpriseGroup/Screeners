@@ -518,13 +518,6 @@ def _overview_html(state: dict[str, Any], result_map: dict[str, Any]) -> str:
         updated = html.escape(_short_updated(result.get("updated")))
         if result.get("_overview_scope_mismatch"):
             status, tone = "CACHED // REFRESH", "orange"
-            updated = "CACHED // DIFFERENT DTE<br>" + updated
-        if _is_etrade_result(result):
-            quality_label, quality_detail = _quality_label(result)
-            updated += (
-                f'<br><small title="{html.escape(quality_detail, quote=True)}">'
-                f"{html.escape(quality_label)}</small>"
-            )
         flip_text, flip_detail = _gamma_flip_display(result)
         flip_title = f' title="{html.escape(flip_detail, quote=True)}"' if flip_detail else ""
         body.append(

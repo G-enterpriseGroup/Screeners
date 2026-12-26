@@ -1840,18 +1840,18 @@ class EtradePublicationTests(unittest.TestCase):
         self.assertTrue(receipt["refresh_required"])
         self.assertIn("SPY", receipt["failures"])
 
-    def test_overview_discloses_broker_quality_and_marks_legacy_levels_unverified(self):
+    def test_overview_updated_column_shows_time_without_quality_labels(self):
         markup = base._overview_html(self.state, {"SPY": self.result})
-        self.assertIn("REPORTED // REALTIME", markup)
-        self.assertIn("Broker quote as of", markup)
-        self.assertIn("BROKER_LAST", markup)
+        self.assertNotIn("REPORTED // REALTIME", markup)
+        self.assertNotIn("Broker quote as of", markup)
+        self.assertNotIn("BROKER_LAST", markup)
         self.assertIn("NET GEX POSITIVE", markup)
         self.assertNotIn("NEUTRAL GAMMA", markup)
         legacy = copy.deepcopy(self.result)
         legacy.pop("dataQuality")
         legacy["gexMethod"] = "CBOE_CODE_GS_V1"
         markup = base._overview_html(self.state, {"SPY": legacy})
-        self.assertIn("UNVERIFIED // REFRESH", markup)
+        self.assertNotIn("UNVERIFIED // REFRESH", markup)
 
     def test_63_ticker_quality_export_fits_pine_and_never_invents_a_gamma_flip(self):
         tickers = ["SPY", "QQQ"] + [f"T{index}" for index in range(61)]
