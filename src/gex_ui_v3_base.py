@@ -34,7 +34,7 @@ import streamlit as st
 import yfinance as yf
 
 import src.gex_ui as core
-from src.gex_quality import review_quality
+from src.gex_quality import quality_error, review_quality
 
 
 # Temporarily pause the CBOE refresh/Overview UI; retain its implementation.
@@ -516,6 +516,9 @@ def _overview_html(state: dict[str, Any], result_map: dict[str, Any]) -> str:
 
         status, tone = _range_status(result)
         updated = html.escape(_short_updated(result.get("updated")))
+        if result.get("_overview_scope_mismatch"):
+            status, tone = "CACHED // REFRESH", "orange"
+            updated = "CACHED // DIFFERENT DTE<br>" + updated
         if _is_etrade_result(result):
             quality_label, quality_detail = _quality_label(result)
             updated += (
@@ -771,7 +774,16 @@ def _render_overview(
                 f"PUT OI {coverage['putOpenInterest']:,.0f}"
             )
 
-    refreshed = [ticker for ticker in state["tickers"] if ticker in result_map]
+    refreshed = [ticker for ticker in state["tickers"] if ticker in result_map
+                 and not result_map[ticker].get("_overview_scope_mismatch")]
+    cached = [ticker for ticker in state["tickers"] if ticker in result_map
+              and result_map[ticker].get("_overview_scope_mismatch")]
+    if cached:
+        st.info(
+            f"{len(cached)} LAST SUCCESSFUL TICKER(S) SHOWN // DIFFERENT DTE WINDOW. "
+            "The table shows their saved DTE and original update time. "
+            "Connect E*TRADE and refresh to calculate the selected window."
+        )
     if refreshed:
         st.caption(
             f"{len(refreshed)}/{len(state['tickers'])} TICKERS REFRESHED // "
@@ -1215,14 +1227,21 @@ def render_gex(client: Any, vault_key: str, touch_session: Any) -> None:
         st.session_state["gexv3_note_text"] = ""
 
     state = core._load_state(vault_key)
+    if not core._preferences_ready(vault_key):
+        st.caption("RESTORING SAVED GEX SETTINGS…")
+        return
     state = copy.deepcopy(state)
     state = _seed_default_tickers(vault_key, state)
     result_map = core._results(vault_key)
-    # Preference and snapshot restoration can finish on different reruns. Hide
-    # another scope without deleting its last successful, recoverable calculation.
+    # Retain usable last-successful values with their actual DTE and timestamp.
+    # A display-only marker prevents confusing them with the selected window.
     visible_results = {
-        ticker: result for ticker, result in result_map.items()
-        if core._result_matches_gex_dte(state, ticker, result)
+        ticker: (result if core._result_matches_gex_dte(state, ticker, result)
+                 else dict(result, _overview_scope_mismatch=True))
+        for ticker, result in result_map.copy().items()
+        if ticker in state["tickers"] and (
+            core._result_matches_gex_dte(state, ticker, result) or not quality_error(result)
+        )
     }
 
     # Legacy GEX header remains here for standalone use; streamlit_app suppresses

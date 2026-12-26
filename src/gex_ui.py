@@ -224,9 +224,18 @@ def _clean_state(raw: Any) -> dict[str, Any]:
     return state
 
 
+def _preferences_ready_key(vault_key: str) -> str:
+    return "_gex_preferences_ready_" + _legacy._state_key(vault_key)
+
+
+def _preferences_ready(vault_key: str) -> bool:
+    return st.session_state.get(_preferences_ready_key(vault_key)) is True
+
+
 def _load_state(vault_key: str) -> dict[str, Any]:
     """Legacy-compatible state load that retains ``iv_history``."""
     key = _legacy._state_key(vault_key)
+    st.session_state.setdefault(_preferences_ready_key(vault_key), False)
     session = st.session_state.get("_gex_state")
     if isinstance(session, dict):
         state = _clean_state(session)
@@ -237,10 +246,12 @@ def _load_state(vault_key: str) -> dict[str, Any]:
     browser = _legacy._gex_state_component(
         storage_key="raj-terminal-" + key,
         server_state=state,
+        report_ready=True,
         key="raj_gex_state_v1",
         default=None,
     )
     if isinstance(browser, dict) and isinstance(browser.get("state"), dict):
+        st.session_state[_preferences_ready_key(vault_key)] = True
         browser_state = _clean_state(browser["state"])
         if browser_state["revision"] > state["revision"] or (
             state["revision"] == 0

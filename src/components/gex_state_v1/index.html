@@ -10,6 +10,7 @@
 <script>
 (function(){
   let lastEvent = "";
+  let initialReplySent = false;
   function post(type,data){
     window.parent.postMessage(Object.assign({isStreamlitMessage:true,type:type},data),"*");
   }
@@ -43,11 +44,16 @@
     lastEvent = event;
 
     if(browser && (br > sr || (sr===0 && (!server.tickers || server.tickers.length===0) && browser.tickers && browser.tickers.length))){
+      initialReplySent = true;
       send({state:browser,source:"browser"});
       height();
       return;
     }
     write(key,server);
+    if(args.report_ready && !initialReplySent){
+      initialReplySent = true;
+      send({state:server,source:browser ? "server" : "empty"});
+    }
     height();
   }
   window.addEventListener("message",e=>{

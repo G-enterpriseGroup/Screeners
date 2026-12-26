@@ -28,6 +28,7 @@ from src import gex_quality
 from tests.test_gex_quality import GexQualityTests  # Keep the existing GEX CI entrypoint complete.
 from tests.test_gex_gamma_profile import GexGammaProfileTests
 from tests.test_gex_interactions import GexTickerIdentityTests, GexIncrementalRecoveryTests, GexOverviewActionTests
+from tests.test_gex_refresh_state import GexRefreshStateTests
 
 
 def occ(symbol: str, expiry, cp: str, strike: float) -> str:
@@ -1123,6 +1124,7 @@ class EtradePublicationTests(unittest.TestCase):
             for owner, name, value in (
                 (ui, "hydrate_gex_snapshots", True), (ui, "persist_gex_snapshots", None),
                 (core, "_load_state", state), (core, "_sync_browser_state", None),
+                (core, "_preferences_ready", True),
                 (ui, "_render_cboe_overview", None), (ui, "_render_morningstar_gex", None),
                 (core, "_build_gex", None), (ui, "build_cboe_gex", None),
                 (ui, "publish_latest_gex_cboe", None),
@@ -3444,6 +3446,7 @@ class EtradeDteModePublicationTests(unittest.TestCase):
         source = f'from src import gex_ui_v3 as ui\nui.render_gex(None, {self.key!r}, None)'
         with (patch.object(ui, "hydrate_gex_snapshots", return_value=True),
               patch.object(ui, "persist_gex_snapshots"),
+              patch.object(core, "_preferences_ready", return_value=True),
               patch.object(base, "_render_overview", side_effect=overview),
               patch.object(ui, "_render_cboe_overview"),
               patch.object(ui, "_render_morningstar_gex")):
@@ -3465,7 +3468,9 @@ class EtradeDteModePublicationTests(unittest.TestCase):
             picker.select("ALL_EXPIRATIONS").run()
             self.assertFalse(app.exception)
             self.assertEqual(app.session_state["_gex_state"]["gex_dte_mode"], "ALL_EXPIRATIONS")
-            self.assertEqual(observed[-1], {})
+            self.assertEqual(set(observed[-1]), set(cached))
+            self.assertTrue(observed[-1]["SPY"]["_overview_scope_mismatch"])
+            self.assertEqual(observed[-1]["SPY"]["maxDte"], cached["SPY"]["maxDte"])
             self.assertEqual(core._results(self.key), cached)
             next(item for item in app.selectbox
                  if item.label == "E*TRADE GEX PRESET // EXPIRATION COVERAGE").select("CUSTOM").run()
@@ -3492,6 +3497,7 @@ class EtradeDteModePublicationTests(unittest.TestCase):
 
         source = f'from src import gex_ui_v3_base as base\nbase.render_gex(None, {self.key!r}, None)'
         with (patch.object(core, "_load_state", return_value=self.state),
+              patch.object(core, "_preferences_ready", return_value=True),
               patch.object(core, "_results", return_value=results),
               patch.object(core, "_sync_browser_state"),
               patch.object(base, "_seed_default_tickers", side_effect=lambda key, state: state),
@@ -3503,7 +3509,9 @@ class EtradeDteModePublicationTests(unittest.TestCase):
             app = AppTest.from_string(source).run()
             self.assertFalse(app.exception)
             self.assertTrue(observed)
-            self.assertEqual(set(observed[-1]), {"QQQ"})
+            self.assertEqual(set(observed[-1]), {"SPY", "QQQ"})
+            self.assertTrue(observed[-1]["SPY"]["_overview_scope_mismatch"])
+            self.assertNotIn("_overview_scope_mismatch", observed[-1]["QQQ"])
             self.assertEqual(set(results), {"SPY", "QQQ"})
             self.assertEqual(results["SPY"]["maxDte"], 60)
             self.state.update(gex_dte_mode="CUSTOM", dte_overrides={"SPY": 60, "QQQ": 90})
@@ -3511,6 +3519,7 @@ class EtradeDteModePublicationTests(unittest.TestCase):
         self.assertFalse(app.exception)
         self.assertEqual(set(observed[-1]), {"SPY", "QQQ"})
         self.assertEqual(observed[-1]["SPY"]["maxDte"], 60)
+        self.assertNotIn("_overview_scope_mismatch", observed[-1]["SPY"])
 
     def test_compact_txt_records_dte_while_receipt_keeps_mode_and_scope(self):
         for mode, cutoff in core.GEX_DTE_MODES.items():
