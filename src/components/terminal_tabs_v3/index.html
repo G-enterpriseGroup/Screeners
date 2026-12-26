@@ -43,6 +43,8 @@
       -webkit-user-select:none;
       overflow-x:auto;
       overflow-y:hidden;
+      -webkit-overflow-scrolling:touch;
+      touch-action:pan-x pan-y;
       scrollbar-width:thin;
       scrollbar-color:var(--bb-orange) var(--bb-black);
       overscroll-behavior-x:contain;
@@ -63,7 +65,6 @@
       min-width:max-content;
       padding:0 14px;
       border:1px solid transparent;
-      border-bottom:0;
       background:var(--bb-black);
       color:var(--bb-orange);
       font:900 14px/1 "Courier New",monospace;
@@ -289,7 +290,9 @@
             dragging:false,
             element:el,
           };
-          try { el.setPointerCapture(event.pointerId); } catch (_) {}
+          if (event.pointerType !== "touch") {
+            try { el.setPointerCapture(event.pointerId); } catch (_) {}
+          }
         });
 
         el.addEventListener("pointermove", (event) => {
@@ -313,6 +316,10 @@
           if (!interaction || event.pointerId !== interaction.pointerId) return;
           const current = interaction;
           interaction = null;
+          if (event.pointerType === "touch" && (
+            Math.abs(event.clientX - current.startX) >= DRAG_THRESHOLD
+            || Math.abs(event.clientY - current.startY) >= DRAG_THRESHOLD
+          )) return;
           clearMarkers();
           try { current.element.releasePointerCapture(event.pointerId); } catch (_) {}
 
@@ -354,7 +361,9 @@
           if (!interaction || event.pointerId !== interaction.pointerId) return;
           interaction = null;
           clearMarkers();
-          render();
+          // Safari cancels pointer events when native scrolling takes over.
+          // Keep its touched nodes alive so the pan and momentum can continue.
+          if (event.pointerType !== "touch") render();
           if (queuedServerArgs) {
             const args = queuedServerArgs;
             queuedServerArgs = null;

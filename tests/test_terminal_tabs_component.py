@@ -88,6 +88,18 @@ assert.equal(values()[0].action, "select");
 assert.deepEqual(Array.from(values()[0].order), args.tabs);
 ''')
 
+    def test_native_touch_scroll_preserves_touched_nodes_and_swipe_cannot_select(self):
+        self.run_node(r'''
+const gex = tab("GEX");
+gex.emit("pointerdown", {pointerType:"touch"});
+gex.emit("pointercancel", {pointerType:"touch"});
+assert.equal(tab("GEX"), gex);
+gex.emit("pointerdown", {pointerType:"touch"});
+gex.emit("pointerup", {pointerType:"touch", clientX:175});
+assert.equal(tab("GEX"), gex);
+assert.equal(values().length, 0);
+''')
+
     def test_scroll_cancellation_applies_props_queued_during_touch(self):
         self.run_node(r'''
 const gex = tab("GEX"); gex.emit("pointerdown", {pointerType:"touch"});
