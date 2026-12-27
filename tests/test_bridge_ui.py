@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import time
 import unittest
+from datetime import date, timedelta
 from unittest.mock import Mock, patch
 
 from streamlit.testing.v1 import AppTest
@@ -58,6 +59,18 @@ def load_stock(result):
     result.text_area(key="bridge_quick_paste").set_value("BUY 100 AAPL @ 180").run()
     result.button(key="bridge_load").click().run()
     return result
+
+
+def option_ticket():
+    expiry = (date.today() + timedelta(days=45)).isoformat()
+    return parse_ticket(
+        f"SELL_OPEN 1 SYN {expiry} PUT 90\nBUY_OPEN 1 SYN {expiry} PUT 95\n"
+        f"BUY_OPEN 1 SYN {expiry} CALL 105\nSELL_OPEN 1 SYN {expiry} CALL 110\nNET_DEBIT 1 GTC"
+    )
+
+
+def option_key(result, index, field):
+    return f"bridge_leg_{result.session_state['bridge_editor_generation']}_{index}_{field}"
 
 
 class BridgeUITests(unittest.TestCase):
@@ -139,8 +152,111 @@ class BridgeUITests(unittest.TestCase):
         self.assertEqual(len(result.session_state["bridge_base_ticket"]["legs"]), 2)
         self.assertTrue(result.button(key="bridge_preview").disabled)
         result.number_input(key="bridge_limit").set_value(3.25).run()
+        result.number_input(key=option_key(result, 0, "quantity")).set_value(3).run()
         self.assertTrue(result.button(key="bridge_preview").disabled)
         self.assertNotIn("previews", result.session_state)
+
+    def test_native_option_controls_show_exact_contracts_and_edits_require_new_preview(self):
+        result = app()
+        ticket = option_ticket()
+        result.session_state["bridge_incoming_ticket"] = {"ticket": ticket, "source": "Synthetic scanner"}
+        result.run()
+        generation = str(result.session_state["bridge_editor_generation"])
+        self.assertEqual(result.number_input(key="bridge_leg_count_" + generation).value, 4)
+        for index, leg in enumerate(ticket["legs"]):
+            self.assertEqual(result.selectbox(key=option_key(result, index, "action")).value, leg["action"])
+            self.assertEqual(result.number_input(key=option_key(result, index, "quantity")).value, leg["quantity"])
+            self.assertEqual(result.text_input(key=option_key(result, index, "expiration")).value, leg["expiration"])
+            self.assertEqual(result.selectbox(key=option_key(result, index, "option_type")).value, leg["option_type"])
+            self.assertEqual(result.number_input(key=option_key(result, index, "strike")).value, leg["strike"])
+        result.button(key="bridge_preview").click().run()
+        self.assertIn("bridge_preview_bundle", result.session_state)
+        result.number_input(key=option_key(result, 0, "quantity")).set_value(2).run()
+        self.assertNotIn("bridge_preview_bundle", result.session_state)
+        result.number_input(key=option_key(result, 0, "strike")).set_value(89.25).run()
+        self.assertEqual(len(result.session_state["previews"]), 1)
+        result.button(key="bridge_preview").click().run()
+        instruments = result.session_state["previews"][-1][1]["PreviewOrderRequest"]["Order"][0]["Instrument"]
+        self.assertEqual([item["orderedQuantity"] for item in instruments], [2, 1, 1, 1])
+        self.assertEqual([item["Product"]["strikePrice"] for item in instruments], [89.25, 95, 105, 110])
+        self.assertEqual([item["Product"]["callPut"] for item in instruments], ["PUT", "PUT", "CALL", "CALL"])
+        result.text_input(key=option_key(result, 0, "expiration")).set_value("not-a-date").run()
+        self.assertTrue(result.button(key="bridge_preview").disabled)
+        self.assertNotIn("bridge_preview_bundle", result.session_state)
+        self.assertEqual(len(result.session_state["previews"]), 2)
+        self.assert_clean(result)
+
+    def test_leg_count_changes_keep_visible_edits_and_new_legs_require_exact_contracts(self):
+        result = app(False)
+        ticket = option_ticket()
+        ticket["legs"] = ticket["legs"][:2]
+        result.session_state["bridge_incoming_ticket"] = {"ticket": ticket, "source": "Synthetic scanner"}
+        result.run()
+        count_key = "bridge_leg_count_" + str(result.session_state["bridge_editor_generation"])
+        result.number_input(key=option_key(result, 0, "quantity")).set_value(3).run()
+        result.number_input(key=count_key).set_value(4).run()
+        self.assertEqual(result.number_input(key=option_key(result, 0, "quantity")).value, 3)
+        self.assertEqual(result.text_input(key=option_key(result, 3, "expiration")).value, "")
+        self.assertEqual(result.number_input(key=option_key(result, 3, "strike")).value, 0)
+        self.assertTrue(result.button(key="bridge_save_draft").disabled)
+        result.number_input(key=count_key).set_value(1).run()
+        self.assertEqual(result.selectbox(key="bridge_price_type").value, "LIMIT")
+        result.button(key="bridge_save_draft").click().run()
+        saved = result.session_state["bridge_session_drafts"][-1]["ticket"]
+        self.assertEqual(len(saved["legs"]), 1)
+        self.assertEqual(saved["legs"][0]["quantity"], 3)
+        self.assertNotIn("previews", result.session_state)
+        self.assert_clean(result)
+
+    def test_new_ticket_clears_mounted_stock_values_and_paste_but_keeps_accounts_and_drafts(self):
+        result = load_stock(app())
+        result.multiselect(key="bridge_accounts").set_value(["synthetic-b"]).run()
+        result.selectbox(key="bridge_stock_action").set_value("SELL_SHORT").run()
+        result.number_input(key="bridge_stock_quantity").set_value(7).run()
+        result.selectbox(key="bridge_duration").set_value("GOOD_FOR_DAY").run()
+        result.button(key="bridge_save_draft").click().run()
+        result.button(key="bridge_preview").click().run()
+        self.assertIn("bridge_preview_bundle", result.session_state)
+        result.button(key="bridge_new").click().run()
+        result.run()
+        self.assertEqual(result.text_input(key="bridge_symbol").value, "")
+        self.assertEqual(result.text_area(key="bridge_quick_paste").value, "")
+        self.assertEqual(result.selectbox(key="bridge_kind").value, "STOCK")
+        self.assertEqual(result.selectbox(key="bridge_stock_action").value, "BUY")
+        self.assertEqual(result.number_input(key="bridge_stock_quantity").value, 1)
+        self.assertEqual(result.number_input(key="bridge_limit").value, 0)
+        self.assertEqual(result.selectbox(key="bridge_duration").value, "GOOD_UNTIL_CANCEL")
+        self.assertEqual(result.multiselect(key="bridge_accounts").value, ["synthetic-b"])
+        self.assertEqual(len(result.session_state["bridge_session_drafts"]), 1)
+        self.assertNotIn("bridge_base_ticket", result.session_state)
+        self.assertNotIn("bridge_preview_bundle", result.session_state)
+        self.assertEqual(len(result.session_state["previews"]), 1)
+        self.assertTrue(result.button(key="bridge_preview").disabled)
+        self.assert_clean(result)
+
+    def test_option_draft_reload_restores_native_edits_and_research_provenance_after_reset(self):
+        result = app(False)
+        ticket = option_ticket()
+        ticket["research_only"] = True
+        result.session_state["bridge_incoming_ticket"] = {"ticket": ticket, "source": "Synthetic research"}
+        result.run()
+        result.number_input(key=option_key(result, 0, "quantity")).set_value(3).run()
+        result.button(key="bridge_save_draft").click().run()
+        result.button(key="bridge_new").click().run()
+        self.assertEqual(result.text_input(key="bridge_symbol").value, "")
+        result.selectbox(key="bridge_kind").set_value("OPTIONS").run()
+        count_key = "bridge_leg_count_" + str(result.session_state["bridge_editor_generation"])
+        self.assertEqual(result.number_input(key=count_key).value, 1)
+        self.assertEqual(result.text_input(key=option_key(result, 0, "expiration")).value, "")
+        self.assertEqual(result.number_input(key=option_key(result, 0, "strike")).value, 0)
+        result.button(key="bridge_load_draft_0").click().run()
+        self.assertEqual(result.number_input(key=option_key(result, 0, "quantity")).value, 3)
+        self.assertEqual(result.text_input(key="bridge_symbol").value, "SYN")
+        self.assertEqual(len(result.session_state["bridge_base_ticket"]["legs"]), 4)
+        self.assertTrue(result.session_state["bridge_base_ticket"]["research_only"])
+        self.assertTrue(result.button(key="bridge_preview").disabled)
+        self.assertNotIn("previews", result.session_state)
+        self.assert_clean(result)
 
     def test_orders_are_cached_refreshable_and_pageable(self):
         result = app()

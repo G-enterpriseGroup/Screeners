@@ -1,7 +1,7 @@
 """Terminal-native E*TRADE Bridge: shared login, drafts, previews and orders.
 
-This workspace only previews orders. Importing, editing, saving, and refreshing
-never place, change, or cancel a broker order.
+Importing, editing, saving, and refreshing never submit an order. An imported
+ChatGPT ticket has a separate exact-preview and explicit live-send review.
 """
 
 from __future__ import annotations
@@ -26,6 +26,10 @@ from src.bridge_tickets import (
 )
 from src.etrade_client import _as_list, _find_key
 from src.option_book import preview_details
+from src.bridge_inbox_ui import (
+    acknowledge_preview, apply_inbox_import, inbox_ticket_matches,
+    render_inbox, render_inbox_send,
+)
 
 
 PREVIEW_MAX_AGE = 120
@@ -69,6 +73,17 @@ def _stage_ticket(ticket: dict[str, Any], source: str) -> None:
 
 
 def _ticket_editor() -> dict[str, Any] | None:
+    def new_ticket() -> None:
+        for key in ("bridge_base_ticket", "bridge_ticket_source", "bridge_preview_bundle"):
+            st.session_state.pop(key, None)
+        st.session_state.pop("bridge_inbox_context", None)
+        st.session_state.update({
+            "bridge_quick_paste": "", "bridge_symbol": "", "bridge_limit": 0.0,
+            "bridge_kind": "STOCK", "bridge_stock_quantity": 1, "bridge_stock_action": "BUY",
+            "bridge_duration": "GOOD_UNTIL_CANCEL", "bridge_price_type": "LIMIT",
+        })
+        st.session_state["bridge_editor_generation"] = st.session_state.get("bridge_editor_generation", 0) + 1
+
     incoming = st.session_state.pop("bridge_incoming_ticket", None)
     if isinstance(incoming, dict):
         try:
@@ -76,7 +91,7 @@ def _ticket_editor() -> dict[str, Any] | None:
         except (ValueError, KeyError, TypeError) as exc:
             st.error(f"Ticket import failed: {exc}")
 
-    st.caption("QUICK PASTE // STOCK OR 1–4 OPTION LEGS // PREVIEW ONLY")
+    st.caption("QUICK PASTE // STOCK OR 1–4 OPTION LEGS")
     paste = st.text_area(
         "Paste a ticket", key="bridge_quick_paste", height=110,
         placeholder="BUY 100 AAPL @ 180\n\nOr: BUY_OPEN 1 AAPL 2027-01-15 CALL 200\nSELL_OPEN 1 AAPL 2027-01-15 CALL 210\nNET_DEBIT 3.50 GTC",
@@ -88,12 +103,7 @@ def _ticket_editor() -> dict[str, Any] | None:
             _stage_ticket(parse_ticket(paste), "Quick paste")
         except (ValueError, TypeError, KeyError) as exc:
             st.error(f"Ticket import failed: {exc}")
-    if clear.button("NEW TICKET", key="bridge_new", width="stretch"):
-        for key in ("bridge_base_ticket", "bridge_ticket_source", "bridge_preview_bundle",
-                    "bridge_symbol", "bridge_limit", "bridge_kind", "bridge_stock_quantity",
-                    "bridge_stock_action", "bridge_duration", "bridge_price_type"):
-            st.session_state.pop(key, None)
-        st.session_state["bridge_editor_generation"] = st.session_state.get("bridge_editor_generation", 0) + 1
+    clear.button("NEW TICKET", key="bridge_new", width="stretch", on_click=new_ticket)
     with help_col.expander("Paste formats"):
         st.code("BUY 100 AAPL @ 180\n\nBUY_OPEN 1 AAPL 2027-01-15 CALL 200\nSELL_OPEN 1 AAPL 2027-01-15 CALL 210\nNET_DEBIT 3.50 GTC", language="text")
         st.caption("JSON tickets are accepted too. GTC is the default; add DAY for a day order. Use NEW TICKET to start a separate ticket.")
@@ -120,18 +130,31 @@ def _ticket_editor() -> dict[str, Any] | None:
                    for leg in base.get("legs", []) if leg.get("security_type") == "OPTN"]
         if not initial:
             initial = [{"action": "BUY_OPEN", "quantity": 1, "expiration": "", "option_type": "CALL", "strike": 0.0}]
-        edited = st.data_editor(
-            pd.DataFrame(initial), num_rows="dynamic", hide_index=True, width="stretch",
-            key="bridge_legs_" + str(st.session_state.get("bridge_editor_generation", 0)),
-            column_config={
-                "action": st.column_config.SelectboxColumn("Action", options=["BUY_OPEN", "SELL_OPEN", "BUY_CLOSE", "SELL_CLOSE"], required=True),
-                "quantity": st.column_config.NumberColumn("Contracts", min_value=1, max_value=10000, step=1, required=True),
-                "expiration": st.column_config.TextColumn("Expiration • YYYY-MM-DD", required=True),
-                "option_type": st.column_config.SelectboxColumn("Type", options=["CALL", "PUT"], required=True),
-                "strike": st.column_config.NumberColumn("Strike", min_value=0.01, required=True),
-            },
-        )
-        legs = [{**row, "symbol": symbol, "security_type": "OPTN"} for row in edited.to_dict("records")]
+        generation = str(st.session_state.get("bridge_editor_generation", 0))
+        count_col, _ = st.columns([1, 4])
+        count = count_col.number_input("Option legs", min_value=1, max_value=4,
+                                       value=len(initial), step=1, key="bridge_leg_count_" + generation)
+        legs = []
+        for index in range(count):
+            row = initial[index] if index < len(initial) else {
+                "action": "BUY_OPEN", "quantity": 1, "expiration": "", "option_type": "CALL", "strike": 0.0,
+            }
+            key = f"bridge_leg_{generation}_{index}_"
+            visibility = "visible" if index == 0 else "collapsed"
+            action_col, quantity_col, expiry_col, type_col, strike_col = st.columns([1.3, .8, 1.5, 1, 1], gap="small")
+            actions = ["BUY_OPEN", "SELL_OPEN", "BUY_CLOSE", "SELL_CLOSE"]
+            action = action_col.selectbox(f"Action • leg {index + 1}", actions,
+                index=actions.index(row["action"]), key=key + "action", label_visibility=visibility)
+            quantity = quantity_col.number_input(f"Contracts • leg {index + 1}", min_value=1, max_value=10000,
+                value=int(row["quantity"]), step=1, key=key + "quantity", label_visibility=visibility)
+            expiration = expiry_col.text_input(f"Expiration • leg {index + 1}", value=row["expiration"],
+                placeholder="YYYY-MM-DD", key=key + "expiration", label_visibility=visibility)
+            option_type = type_col.selectbox(f"Type • leg {index + 1}", ["CALL", "PUT"],
+                index=0 if row["option_type"] == "CALL" else 1, key=key + "option_type", label_visibility=visibility)
+            strike = strike_col.number_input(f"Strike • leg {index + 1}", min_value=0.0,
+                value=float(row["strike"]), step=0.01, format="%.4f", key=key + "strike", label_visibility=visibility)
+            legs.append({"security_type": "OPTN", "symbol": symbol, "action": action, "quantity": quantity,
+                         "expiration": expiration, "option_type": option_type, "strike": strike})
         side_col, limit_col = st.columns(2)
         sides = ["NET_DEBIT", "NET_CREDIT", "NET_EVEN"] if len(legs) > 1 else ["LIMIT"]
         if st.session_state.get("bridge_price_type") not in sides:
@@ -223,6 +246,7 @@ def _render_preview(client: Any, ticket: dict[str, Any] | None, account_keys: li
         if ticket.get("research_only"):
             st.warning("RESEARCH TICKET // This scanner snapshot cannot be broker-previewed. Run a fresh live scan before sending a new ticket.")
     can_preview = live and bool(ticket) and bool(account_keys) and not (ticket or {}).get("research_only")
+    can_preview = can_preview and inbox_ticket_matches(ticket, account_keys)
     if st.button("PREVIEW WITH E*TRADE", key="bridge_preview", type="primary", width="stretch", disabled=not can_preview):
         st.session_state.pop("bridge_preview_bundle", None)
         previews = {}
@@ -235,7 +259,7 @@ def _render_preview(client: Any, ticket: dict[str, Any] | None, account_keys: li
                 summary = _preview_summary(response)
                 if not summary.get("preview_id") or summary["has_error"]:
                     raise ValueError("Broker rejected the preview: " + "; ".join(summary.get("messages") or ["No preview ID returned."]))
-                previews[account] = {"summary": summary, "response": response}
+                previews[account] = {"summary": summary, "response": response, "payload": payload}
             except Exception as exc:
                 st.error(_account_label(accounts[account]) + " // " + str(exc))
         if len(previews) == len(account_keys):
@@ -368,6 +392,7 @@ def render_bridge(client: Any, touch_session: Callable[[], None] = lambda: None,
         except Exception as exc:
             st.error("E*TRADE account refresh failed: " + str(exc))
     by_account = {str(item["accountIdKey"]): item for item in accounts}
+    apply_inbox_import(by_account)
     memory = st.session_state.get("bridge_accounts_memory")
     if memory is None and by_account:
         memory = [key for key, item in by_account.items() if str(item.get("accountId") or "").endswith("5474")][:1]
@@ -379,6 +404,7 @@ def render_bridge(client: Any, touch_session: Callable[[], None] = lambda: None,
     if by_account or memory is not None:
         st.session_state["bridge_accounts_memory"] = list(selected)
 
+    render_inbox(by_account, live, expires_at)
     ticket_tab, orders_tab, drafts_tab = st.tabs(["TICKET + PREVIEW", "PENDING / OPEN ORDERS", "SESSION DRAFTS"])
     with ticket_tab:
         ticket = _ticket_editor()
@@ -387,6 +413,9 @@ def render_bridge(client: Any, touch_session: Callable[[], None] = lambda: None,
             drafts.append({"ticket": copy.deepcopy(ticket), "source": st.session_state.get("bridge_ticket_source") or "Manual ticket", "saved_at": time.time()})
             st.success("Draft saved for this terminal session. No broker order created.")
         _render_preview(client, ticket, selected, by_account, connection_id, live, touch_session)
+        if ticket:
+            acknowledge_preview(ticket, selected, connection_id)
+        render_inbox_send(client, ticket, selected, connection_id, live, expires_at, touch_session)
     with orders_tab:
         _render_orders(client, selected, by_account, connection_id, live, touch_session)
     with drafts_tab:
