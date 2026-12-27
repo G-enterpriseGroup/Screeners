@@ -765,6 +765,9 @@ if not _trade_access_unlocked():
 
 _seed_offline_from_session_state()
 
+from src.bridge_inbox_ui import prepare_bridge_deep_link
+prepare_bridge_deep_link()
+
 st.title("Raj's Terminal")
 
 if st.session_state.pop("_etrade_restored_after_unlock", False):

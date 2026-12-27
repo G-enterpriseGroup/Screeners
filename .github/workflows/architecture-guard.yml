@@ -35,8 +35,8 @@ jobs:
 
       - name: Test native Bridge tickets, previews and scanner handoffs
         run: |
-          python -m py_compile src/bridge_tickets.py src/bridge_ui.py
-          python -m unittest tests.test_bridge_tickets tests.test_bridge_ui tests.test_bridge_scanner_handoffs
+          python -m py_compile src/bridge_tickets.py src/bridge_ui.py src/bridge_inbox.py src/bridge_inbox_ui.py src/bridge_execution.py
+          python -m unittest tests.test_bridge_tickets tests.test_bridge_ui tests.test_bridge_scanner_handoffs tests.test_bridge_inbox tests.test_bridge_inbox_ui tests.test_bridge_execution
 
       - name: Test Touch ID multi-Mac persistence and keypad script
         run: |
