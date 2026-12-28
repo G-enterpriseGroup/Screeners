@@ -7,6 +7,7 @@ import hashlib
 import json
 import time
 import unittest
+from datetime import date, timedelta
 from unittest.mock import patch
 
 from streamlit.testing.v1 import AppTest
@@ -22,8 +23,8 @@ ACCOUNTS = [
 ]
 
 
-def make_draft(*, requested_account="Raj Singh", research=False, **changes):
-    raw = {"symbol": "AAPL", "action": "BUY", "quantity": 100, "limit_price": 180,
+def make_draft(*, requested_account="Raj Singh", research=False, ticket=None, **changes):
+    raw = ticket or {"symbol": "AAPL", "action": "BUY", "quantity": 100, "limit_price": 180,
            "research_only": research, "source_status": "CLOSING SNAPSHOT // NOT LIVE" if research else "ChatGPT exact ticket"}
     ticket_json = json.dumps(raw, indent=2)
     value = {"id": DRAFT_ID, "revision": 1, "state": "QUEUED", "ticket_json": ticket_json,
@@ -61,6 +62,8 @@ class FakeInbox:
         if action not in {"import", "previewed"}:
             raise AssertionError("This UI fixture may not reserve or submit an order")
         self.draft.update(revision=revision + 1, state={"import": "IMPORTED", "previewed": "PREVIEWED"}[action])
+        if "account_selection_name" in kwargs:
+            self.draft["account_selection_name"] = kwargs["account_selection_name"]
         return {"draft": copy.deepcopy(self.draft)}
 
 
@@ -108,6 +111,14 @@ acknowledge_preview(st.session_state['ticket'],st.session_state['selected'],st.s
 st.write('Synthetic preview acknowledgement')
 '''
 
+APPLY_FIXTURE = '''
+import streamlit as st
+from src.bridge_inbox_ui import apply_inbox_import
+from tests.test_bridge_inbox_ui import ACCOUNTS
+apply_inbox_import({account['accountIdKey']:account for account in ACCOUNTS})
+st.write('Synthetic readonly review handoff')
+'''
+
 
 class BridgeInboxUITests(unittest.TestCase):
     def setUp(self):
@@ -137,6 +148,15 @@ class BridgeInboxUITests(unittest.TestCase):
     def assert_no_broker_writes(self, result):
         self.assertNotIn("broker_places", result.session_state)
         self.assertFalse(any(call[0] == "update" and call[1] in {"reserve_submission", "result"} for call in self.inbox.calls))
+
+    def assert_submit_unavailable(self, result):
+        send = [button for button in result.button if button.key == "bridge_inbox_send"]
+        self.assertTrue(not send or send[0].disabled)
+
+    def assert_readonly(self, result):
+        self.assertFalse(any(field.key == "bridge_accounts" for field in result.multiselect))
+        self.assertFalse(any(field.key == "bridge_symbol" for field in result.text_input))
+        self.assertFalse(any(field.key in {"bridge_limit", "bridge_stock_quantity"} for field in result.number_input))
 
     def test_opaque_deep_link_routes_only_after_existing_unlock_gate(self):
         result = AppTest.from_string(DEEP_LINK_FIXTURE)
@@ -172,28 +192,35 @@ class BridgeInboxUITests(unittest.TestCase):
         self.assertNotIn("broker_previews", result.session_state)
         self.assert_no_broker_writes(result)
 
-    def test_import_binds_exact_ticket_and_5474_before_widgets_render(self):
+    def test_review_binds_readonly_exact_ticket_and_account_without_overwriting_manual_preferences(self):
         result = self.app()
         result.multiselect(key="bridge_accounts").set_value(["synthetic-bal"]).run()
         self.import_draft(result)
-        self.assertEqual(result.multiselect(key="bridge_accounts").value, ["synthetic-raj"])
-        self.assertEqual(result.session_state["bridge_accounts_memory"], ["synthetic-raj"])
-        self.assertEqual(result.text_input(key="bridge_symbol").value, "AAPL")
-        self.assertEqual(result.number_input(key="bridge_stock_quantity").value, 100)
-        self.assertEqual(result.number_input(key="bridge_limit").value, 180)
+        self.assert_readonly(result)
+        self.assertEqual(result.session_state["bridge_accounts_memory"], ["synthetic-bal"])
         context = result.session_state["bridge_inbox_context"]
         self.assertEqual(context["account_key"], "synthetic-raj")
+        self.assertEqual(context["account_selection_name"], "Raj Singh • 5474")
         self.assertEqual(context["draft"]["ticket_hash"], self.inbox.draft["ticket_hash"])
-        self.assertEqual(context["draft"]["state"], "IMPORTED")
-        self.assertEqual(self.updates(), ["import"])
-        self.assertNotIn("broker_previews", result.session_state)
-        self.assertTrue(result.button(key="bridge_inbox_send").disabled)
+        self.assertEqual(context["draft"]["ticket"], self.inbox.draft["ticket"])
+        self.assertEqual(context["draft"]["state"], "PREVIEWED")
+        shown = "\n".join(str(item.value) for item in [*result.markdown, *result.caption])
+        for expected in ("AAPL", "Raj Singh • 5474", "Buy 100 shares", "$180", "GTC 60"):
+            self.assertIn(expected, shown)
+        self.assertNotIn("bridge_incoming_ticket", result.session_state)
+        self.assertNotIn("bridge_base_ticket", result.session_state)
+        self.assertEqual(self.updates(), ["import", "previewed"])
+        self.assertEqual(len(result.session_state["broker_previews"]), 1)
+        self.assertEqual(result.session_state["broker_previews"][0][0], "synthetic-raj")
+        self.assert_submit_unavailable(result)
         self.assert_no_broker_writes(result)
 
     def test_explicit_account_overrides_default_and_unknown_account_blocks_claim(self):
         self.inbox = FakeInbox(make_draft(requested_account="Baljinder"))
         result = self.import_draft(self.app())
-        self.assertEqual(result.multiselect(key="bridge_accounts").value, ["synthetic-bal"])
+        self.assert_readonly(result)
+        self.assertEqual(result.session_state["bridge_inbox_context"]["account_key"], "synthetic-bal")
+        self.assertEqual(result.session_state["broker_previews"][0][0], "synthetic-bal")
         self.assert_no_broker_writes(result)
         self.inbox = FakeInbox(make_draft(requested_account="Unknown"))
         result = self.app()
@@ -214,49 +241,176 @@ class BridgeInboxUITests(unittest.TestCase):
             self.assertFalse(any(call[0] == "claim" for call in self.inbox.calls))
             self.assert_no_broker_writes(result)
 
-    def test_ticket_edit_or_account_change_blocks_bound_preview_and_send(self):
-        for change in ("ticket", "account"):
-            self.inbox = FakeInbox()
-            result = self.import_draft(self.app())
-            if change == "ticket":
-                result.number_input(key="bridge_limit").set_value(179.0).run()
-            else:
-                result.multiselect(key="bridge_accounts").set_value(["synthetic-bal"]).run()
-            self.assert_clean(result)
-            self.assertTrue(result.button(key="bridge_preview").disabled)
-            send = [button for button in result.button if button.key == "bridge_inbox_send"]
-            self.assertTrue(not send or send[0].disabled)
-            self.assertNotIn("broker_previews", result.session_state)
-            self.assertEqual(self.updates(), ["import"])
-            self.assert_no_broker_writes(result)
+    def test_hidden_manual_widget_values_cannot_change_the_primary_mcp_review_or_retry_payload(self):
+        result = self.import_draft(self.app())
+        immutable = copy.deepcopy(result.session_state["bridge_inbox_context"]["draft"]["ticket"])
+        for key, value in {"bridge_symbol": "SYN", "bridge_limit": 1.0, "bridge_stock_quantity": 9,
+                           "bridge_accounts": ["synthetic-bal"], "bridge_base_ticket": {"symbol": "SYN"}}.items():
+            result.session_state[key] = value
+        result.run()
+        self.assert_clean(result)
+        self.assert_readonly(result)
+        self.assertEqual(result.session_state["bridge_inbox_context"]["draft"]["ticket"], immutable)
+        self.assertEqual(len(result.session_state["broker_previews"]), 1)
+        result.button(key="bridge_preview").click().run()
+        self.assert_clean(result)
+        self.assertEqual(len(result.session_state["broker_previews"]), 2)
+        account, payload = result.session_state["broker_previews"][-1]
+        request = payload["PreviewOrderRequest"]["Order"][0]
+        self.assertEqual(account, "synthetic-raj")
+        self.assertEqual((request["limitPrice"], request["Instrument"][0]["quantity"],
+                          request["Instrument"][0]["Product"]["symbol"]), (180, 100, "AAPL"))
+        self.assert_submit_unavailable(result)
+        self.assert_no_broker_writes(result)
 
     def test_only_accepted_broker_preview_acknowledges_exact_current_draft(self):
         result = self.import_draft(self.app())
-        result.button(key="bridge_preview").click().run()
         self.assert_clean(result)
         self.assertEqual(len(result.session_state["broker_previews"]), 1)
         self.assertEqual(result.session_state["broker_previews"][0][0], "synthetic-raj")
         self.assertEqual(self.updates(), ["import", "previewed"])
         self.assertTrue(result.session_state["bridge_preview_bundle"]["inbox_acknowledged"])
         self.assertEqual(result.session_state["bridge_inbox_context"]["draft"]["state"], "PREVIEWED")
-        self.assertTrue(result.button(key="bridge_inbox_send").disabled)
+        self.assert_submit_unavailable(result)
         result.run()
+        result.session_state["bridge_inbox_polled"] = 0
+        result.run()
+        result.button(key="bridge_inbox_refresh").click().run()
         self.assertEqual(self.updates(), ["import", "previewed"])
+        self.assertEqual(len(result.session_state["broker_previews"]), 1)
+        self.assertNotIn("bridge_inbox_preview_request", result.session_state)
         self.assert_no_broker_writes(result)
 
     def test_rejected_broker_preview_and_research_ticket_never_acknowledge(self):
         result = self.import_draft(self.app(broker_reject=True))
-        result.button(key="bridge_preview").click().run()
         self.assert_clean(result)
         self.assertNotIn("bridge_preview_bundle", result.session_state)
         self.assertEqual(self.updates(), ["import"])
+        self.assertEqual(len(result.session_state["broker_previews"]), 1)
+        result.run()
+        self.assertEqual(len(result.session_state["broker_previews"]), 1)
+        self.assert_submit_unavailable(result)
         self.assert_no_broker_writes(result)
         self.inbox = FakeInbox(make_draft(research=True))
         result = self.import_draft(self.app())
-        self.assertTrue(result.button(key="bridge_preview").disabled)
-        self.assertTrue(result.session_state["bridge_base_ticket"]["research_only"])
+        previews = [button for button in result.button if button.key == "bridge_preview"]
+        self.assertTrue(not previews or previews[0].disabled)
+        self.assert_readonly(result)
+        self.assertTrue(result.session_state["bridge_inbox_context"]["draft"]["ticket"]["research_only"])
+        self.assertFalse(result.session_state["bridge_inbox_context"]["preview_requested"])
+        self.assertNotIn("bridge_inbox_preview_request", result.session_state)
+        self.assert_submit_unavailable(result)
         self.assertNotIn("broker_previews", result.session_state)
         self.assertEqual(self.updates(), ["import"])
+        self.assert_no_broker_writes(result)
+
+    def test_apply_import_only_queues_an_explicit_preview_request_without_touching_manual_state(self):
+        for requested in (True, False):
+            with self.subTest(preview_requested=requested):
+                value = make_draft(state="IMPORTED", revision=3)
+                result = AppTest.from_string(APPLY_FIXTURE, default_timeout=30)
+                result.session_state["bridge_inbox_pending"] = {"draft": value, "lease_token": "synthetic-lease",
+                    "client_session_id": "synthetic-session", "preview_requested": requested}
+                result.session_state["bridge_accounts"] = ["synthetic-bal"]
+                result.session_state["bridge_accounts_memory"] = ["synthetic-bal"]
+                result.session_state["bridge_preview_bundle"] = {"old": "accepted review"}
+                result.run()
+                self.assert_clean(result)
+                self.assertEqual(result.session_state["bridge_inbox_context"]["draft"]["ticket"], value["ticket"])
+                self.assertEqual(result.session_state["bridge_accounts_memory"], ["synthetic-bal"])
+                self.assertEqual(result.session_state["bridge_accounts"], ["synthetic-bal"])
+                self.assertNotIn("bridge_preview_bundle", result.session_state)
+                self.assertNotIn("bridge_incoming_ticket", result.session_state)
+                self.assertNotIn("bridge_base_ticket", result.session_state)
+                if requested:
+                    self.assertEqual(result.session_state["bridge_inbox_preview_request"], (DRAFT_ID, 3))
+                else:
+                    self.assertNotIn("bridge_inbox_preview_request", result.session_state)
+                self.assertNotIn("broker_previews", result.session_state)
+        self.assertFalse(self.inbox.calls)
+
+    def test_wrong_draft_or_revision_preview_request_is_consumed_without_broker_preview(self):
+        for request in (("t8_" + "b" * 64, 3), (DRAFT_ID, 2), "old-widget-event"):
+            with self.subTest(request=request):
+                self.inbox = FakeInbox()
+                pending = {"draft": make_draft(state="IMPORTED", revision=3), "lease_token": "synthetic-lease",
+                           "client_session_id": "synthetic-session", "preview_requested": False}
+                result = self.app(bridge_inbox_pending=pending)
+                self.assertNotIn("broker_previews", result.session_state)
+                result.session_state["bridge_inbox_preview_request"] = request
+                result.run()
+                self.assert_clean(result)
+                self.assertNotIn("bridge_inbox_preview_request", result.session_state)
+                self.assertNotIn("broker_previews", result.session_state)
+                self.assertFalse(self.updates())
+                self.assert_submit_unavailable(result)
+                self.assert_no_broker_writes(result)
+
+    def test_missing_bound_account_blocks_review_without_falling_back_to_another_account(self):
+        result = self.import_draft(self.app())
+        self.assertIn("bridge_preview_bundle", result.session_state)
+        result.session_state["etrade_accounts"] = [copy.deepcopy(ACCOUNTS[1])]
+        result.run()
+        self.assert_clean(result)
+        self.assert_readonly(result)
+        self.assertEqual(result.session_state["bridge_inbox_context"]["account_key"], "synthetic-raj")
+        self.assertTrue(result.button(key="bridge_preview").disabled)
+        self.assertNotIn("bridge_preview_bundle", result.session_state)
+        self.assertEqual(len(result.session_state["broker_previews"]), 1)
+        self.assert_submit_unavailable(result)
+        self.assert_no_broker_writes(result)
+
+    def test_draft_expiring_during_open_review_blocks_an_exact_queued_preview_and_submission(self):
+        result = self.import_draft(self.app())
+        self.assertIn("bridge_preview_bundle", result.session_state)
+        context = copy.deepcopy(result.session_state["bridge_inbox_context"])
+        context["draft"]["expires_at"] = time.time() - 1
+        context["draft"]["expired"] = False
+        result.session_state["bridge_inbox_context"] = context
+        result.session_state["bridge_inbox_preview_request"] = (DRAFT_ID, context["draft"]["revision"])
+        result.run()
+        self.assert_clean(result)
+        self.assertEqual(len(result.session_state["broker_previews"]), 1)
+        self.assertNotIn("bridge_preview_bundle", result.session_state)
+        self.assertFalse(any(button.key == "bridge_inbox_send" for button in result.button))
+        self.assertTrue(any("This trade expired" in warning.value for warning in result.warning))
+        self.assert_no_broker_writes(result)
+
+    def test_readonly_options_show_each_exact_contract_and_preview_the_received_ratios(self):
+        expiry = (date.today() + timedelta(days=45)).isoformat()
+        raw = {"symbol": "SYN", "legs": [
+            {"action": "BUY_OPEN", "quantity": 2, "expiration": expiry, "option_type": "CALL", "strike": 90},
+            {"action": "SELL_OPEN", "quantity": 4, "expiration": expiry, "option_type": "CALL", "strike": 100},
+            {"action": "BUY_OPEN", "quantity": 2, "expiration": expiry, "option_type": "CALL", "strike": 110}],
+            "price_type": "NET_DEBIT", "limit_price": 1.25, "order_term": "GOOD_FOR_DAY"}
+        self.inbox = FakeInbox(make_draft(ticket=raw))
+        result = self.import_draft(self.app())
+        self.assert_readonly(result)
+        self.assertEqual(len(result.table), 1)
+        shown = result.table[0].value.to_dict("records")
+        self.assertEqual([(row["Action"], row["Contracts"], row["Expiration"], row["Type"], row["Strike"]) for row in shown],
+                         [("Buy to open", 2, expiry, "CALL", "$90"), ("Sell to open", 4, expiry, "CALL", "$100"),
+                          ("Buy to open", 2, expiry, "CALL", "$110")])
+        account, payload = result.session_state["broker_previews"][0]
+        self.assertEqual(account, "synthetic-raj")
+        request = payload["PreviewOrderRequest"]["Order"][0]
+        self.assertEqual([leg["orderedQuantity"] for leg in request["Instrument"]], [2, 4, 2])
+        self.assertEqual((request["limitPrice"], request["priceType"], request["orderTerm"]), (1.25, "NET_DEBIT", "GOOD_FOR_DAY"))
+        self.assert_no_broker_writes(result)
+
+    def test_close_review_clears_preview_context_and_queued_request_before_any_retry(self):
+        result = self.app()
+        result.multiselect(key="bridge_accounts").set_value(["synthetic-bal"]).run()
+        self.import_draft(result)
+        context = result.session_state["bridge_inbox_context"]
+        self.assertIn("bridge_preview_bundle", result.session_state)
+        result.session_state["bridge_inbox_preview_request"] = (DRAFT_ID, context["draft"]["revision"])
+        result.button(key="bridge_inbox_close_review").click().run()
+        self.assert_clean(result)
+        for key in ("bridge_inbox_context", "bridge_preview_bundle", "bridge_inbox_preview_request"):
+            self.assertNotIn(key, result.session_state)
+        self.assertEqual(len(result.session_state["broker_previews"]), 1)
+        self.assertEqual(result.multiselect(key="bridge_accounts").value, ["synthetic-bal"])
         self.assert_no_broker_writes(result)
 
     def test_stale_wrong_fingerprint_account_or_consumed_preview_cannot_acknowledge(self):
