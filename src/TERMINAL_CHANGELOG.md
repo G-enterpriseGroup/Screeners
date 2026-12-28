@@ -4913,3 +4913,23 @@ Append-only record of production fixes. Read this after `src/ARCHITECTURE.md` be
 - **Lesson:** Incoming chat tickets need a dedicated read-only approval view. Keep advanced editor state out of the active order and tie any automatic preview to one explicit, exact revision-bound review action.
 
 - **Local release receipt:** Implementation commit `67cce2fe7781f2be78f0f95d8af2a23e877388bc`, tested source tree `ec72023bd13991dd4036afad024709089e9aacdc`. All 98 focused tests, all 20 route/session renders, affected Python syntax, architecture and whitespace pass. Independent read-only Bridge audit found no blocker; synthetic browser review confirms incoming card, exact option legs, broker fees/warnings and guarded approval. Publish the identical final five-file tree through GitHub; final remote SHA, CI and managed reboot/frontend receipts belong in the release PR and external release record.
+
+## 2026-12-28 — Hide Schwab Risk Sizing, Rebalance Portfolio and Protective Puts
+
+- **Request / root cause:** Raj requested temporarily hiding these three tabs for later use. Their route keys remained in the visible navigation allowlist.
+- **Production trace / exact whitelist:** `streamlit_app.py` → `src/tab_bar_v4.py` → unchanged `src/components/terminal_tabs_v3/index.html`. Change only `src/tab_bar_v4.py` and this required append-only log.
+- **Change / preserved behavior:** Move the three keys from `DEFAULT_TAB_ORDER` to `DISABLED_TAB_ROUTES`. Existing server/browser saved-layout cleaning removes them and stale active selections fall back to BRIDGE. Preserve every renderer, shared header, route dispatch and feature implementation for later reactivation, plus the order of all other tabs.
+- **Intentionally untouched:** Feature modules, `streamlit_app.py`, browser component, theme/CSS/layout, E*TRADE OAuth/session, financial calculations and all unrelated features.
+- **Validation:** 27 existing navigation/component tests PASS; direct production Python/JavaScript checks PASS for all three hidden keys, stale saved orders and active fallback; all 13 remaining top-level tabs plus repeated/second-session smoke checks PASS through `scripts/test_tab_layout.py` (17 checks). Python syntax, whitespace and `scripts/validate_architecture.py` PASS. Actual live-browser and deployed behavior were not tested.
+- **Commit / deployment:** Task commit SHA is reported in the completion response. No production publication or managed reboot performed.
+- **Lesson:** Hide dormant features through the existing navigation allowlist; retain their implementation and use existing saved-state migration.
+
+## 2026-12-28 — Strategies placeholder and requested navigation deployment
+
+- **Request / memory:** Raj authorized deployment and managed reboot, verification that Schwab Risk Sizing, Rebalance Portfolio and Protective Puts are hidden, and a new Strategies tab reserved for the OptionStrat strategies we plan to build.
+- **Production trace / whitelist:** `streamlit_app.py` → `src/tab_bar_v4.py` → unchanged terminal-tabs component. Only `streamlit_app.py`, `src/tab_bar_v4.py`, `src/ARCHITECTURE.md` and this append-only log change. Shell registration is necessary for the new tab's shared header and dispatch; there is no existing Strategies feature owner.
+- **Behavior:** Add the stable STRATEGIES route with visible label Strategies, standard page heading and an OptionStrat placeholder. Existing allowlist cleaning adds it to saved layouts and excludes the three parked routes. Preserve the dormant implementations for later reactivation. Record the Strategies purpose in the architecture map as durable project memory.
+- **Intentionally untouched:** Existing scanners, strategy calculations, theme/CSS/layout, broker transport, E*TRADE OAuth/session/timer, secrets, lock and unrelated feature owners.
+- **Validation:** 27 existing navigation/component tests PASS; all 14 visible top-level routes plus repeated and second-session checks PASS (18 render checks); affected Python syntax, whitespace and architecture guard PASS. Prior hidden-route saved-state checks also passed. No real broker preview or order requested during verification.
+- **Release:** Local source commit follows; remote source/merge SHA, hosted CI, managed reboot, health and live frontend acceptance are recorded in the release receipt after publication. The owner has explicitly authorized deployment/reboot. Production was on f44b270d8cbd08082cd5f75487a9edaf76736a97 before this task.
+- **Lesson:** Register planned work as a minimal placeholder and persist its intended scope in the architecture documentation, without copying existing scanners or implying an integration is already implemented.

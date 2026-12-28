@@ -41,7 +41,7 @@ from src.layout_guardrails import install_layout_guardrails
 
 # Dormant routes stay implemented in streamlit_app.py and their feature modules.
 # Remove a key from this set and add it back to DEFAULT_TAB_ORDER when re-enabled.
-DISABLED_TAB_ROUTES = {"OPTION BOOK", "ORDERS", "MUNI SCREENERS", "BULL DEBIT SPREAD", "PERFORMANCE"}
+DISABLED_TAB_ROUTES = {"OPTION BOOK", "ORDERS", "MUNI SCREENERS", "BULL DEBIT SPREAD", "PERFORMANCE", "SCHWAB RISK SIZING", "REBALANCE PORTFOLIO", "PROTECTIVE PUTS"}
 
 DEFAULT_TAB_ORDER = [
     "BRIDGE",
@@ -55,17 +55,16 @@ DEFAULT_TAB_ORDER = [
     "R.I.C.",
     "P.O.P LAB",
     "EARNINGS CALENDARS",
-    "PROTECTIVE PUTS",
-    "SCHWAB RISK SIZING",
+    "STRATEGIES",
     "GEX",
     "HEATMAPS",
-    "REBALANCE PORTFOLIO",
 ]
 
 TAB_DISPLAY_LABELS = {
     # Keep the stable internal route key so existing saved tab state/order survives.
     "RISK SIZING": "E*TRADE RISK SIZING",
     "P.O.P LAB": "P.O.P Lab",
+    "STRATEGIES": "Strategies",
 }
 
 NAV_FRAME_HEIGHT = 48

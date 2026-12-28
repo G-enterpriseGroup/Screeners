@@ -614,6 +614,10 @@ _TERMINAL_PAGE_HEADERS = {
         "PROTECTIVE PUTS",
         "E*TRADE PROTECTIVE PUT ANALYTICS // LIVE PUT CHAINS // ASK + LAST MAX-LOSS FLOOR // CSV EXPORT // READ-ONLY",
     ),
+    "STRATEGIES": (
+        "STRATEGIES",
+        "OPTIONSTRAT STRATEGIES // PLANNED WORKSPACE",
+    ),
     "SCHWAB RISK SIZING": (
         "SCHWAB RISK SIZING",
         "CROWN MACRO RISK ENGINE // SCHWAB API-READY ROUTE // SEPARATE HOLDINGS + QUOTES // SAME RISK FORMULAS",
@@ -864,6 +868,9 @@ with _terminal_tab_layout(_trade_access_code_hash()) as (tab_order, active_tab):
 
     elif active_tab == "PROTECTIVE PUTS":
         render_protective_puts(_etrade_client(), _touch_etrade_session)
+
+    elif active_tab == "STRATEGIES":
+        st.info("OptionStrat strategies will be added here.")
 
     elif active_tab == "SCHWAB RISK SIZING":
         _render_without_legacy_page_header(
