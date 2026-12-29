@@ -15,6 +15,9 @@ from src.watchlist_sources import holding_tickers
 
 
 class StrategyWatchlistTests(unittest.TestCase):
+    def test_primary_averages_are_first(self):
+        self.assertEqual([entry[0] for entry in strategy.MOVING_AVERAGES[:2]], ["SMA 50", "SMA 200"])
+
     def test_ma_values_signed_distances_and_missing_windows(self):
         close = pd.Series(range(1, 251), dtype=float)
         row = strategy.average_values(close, 300)
@@ -98,6 +101,7 @@ ui.render_strategies(Client(),vault_key='test')
 '''
         app = AppTest.from_string(script).run()
         app.radio(key='strategy_source').set_value('E*TRADE holdings').run()
+        self.assertEqual([tab.label for tab in app.tabs], ['SMA'])
         self.assertEqual(app.multiselect(key='strategy_account_picker').value,['one'])
         app.multiselect(key='strategy_account_picker').set_value([]).run()
         app.radio(key='strategy_source').set_value('GEX').run()
