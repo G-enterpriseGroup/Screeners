@@ -15,12 +15,12 @@ from src.watchlist_sources import gex_tickers, holding_tickers
 
 
 MOVING_AVERAGES = (
-    ("EMA 9", 9, "EMA", "A fast trend and momentum gauge used to follow short swings. It responds quickly and can whipsaw in sideways markets."),
-    ("EMA 21", 21, "EMA", "Roughly one trading month of trend. Often watched for pullbacks within a short-term trend; recent sessions receive more weight."),
-    ("SMA 20", 20, "SMA", "The average of about one trading month. Commonly used as the center of Bollinger Bands and a short-term trend reference."),
     ("SMA 50", 50, "SMA", "An intermediate trend reference often watched for support, resistance and changes in momentum."),
-    ("SMA 100", 100, "SMA", "A medium-to-long-term trend reference that smooths more short-term noise than the 50-day average."),
     ("SMA 200", 200, "SMA", "A widely watched long-term trend reference. Price above or below it helps describe the prevailing trend; it does not guarantee future direction."),
+    ("EMA 21", 21, "EMA", "Roughly one trading month of trend. Often watched for pullbacks within a short-term trend; recent sessions receive more weight."),
+    ("EMA 9", 9, "EMA", "A fast trend and momentum gauge used to follow short swings. It responds quickly and can whipsaw in sideways markets."),
+    ("SMA 20", 20, "SMA", "The average of about one trading month. Commonly used as the center of Bollinger Bands and a short-term trend reference."),
+    ("SMA 100", 100, "SMA", "A medium-to-long-term trend reference that smooths more short-term noise than the 50-day average."),
 )
 
 
@@ -82,6 +82,12 @@ def _render_table(symbols: list[str], histories: dict[str, pd.Series], quotes: d
 
 
 def render_strategies(client: Any, *, vault_key: str = "") -> None:
+    sma_tab, = st.tabs(["SMA"])
+    with sma_tab:
+        _render_sma_watchlists(client, vault_key=vault_key)
+
+
+def _render_sma_watchlists(client: Any, *, vault_key: str = "") -> None:
     with st.container(key="strategies"):
         source = st.radio("WATCHLIST", ("GEX", "E*TRADE holdings"), horizontal=True, key="strategy_source")
         refresh = st.button("REFRESH WATCHLIST / PRICES", key="strategy_refresh")
