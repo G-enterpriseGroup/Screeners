@@ -106,6 +106,10 @@ if "_pop_batches" not in st.session_state:
     st.session_state["_pop_loaded"] = {"XSP": LoadedSymbol(
         "XSP", 706.62, tuple(quotes), (expiry,), (), now, spot, (), True)}
 ui.render_pop_lab(NoBroker(), vault_key="pop-browser-fixture")
+# Outside the P.O.P container: this must be readable through the shared theme,
+# without the feature-local chip overrides masking an account-picker failure.
+st.multiselect("E*TRADE ACCOUNTS", ["Preview account • 5474", "Preview account • 1111"],
+               default=["Preview account • 5474"], key="shared_account_chip")
 ui._scan_activity(True, "SCANNING FIXTURE")
 if st.button("RUNNING TOOLBAR TEST", key="fixture_running_toolbar"):
     import time as _time
@@ -315,12 +319,21 @@ def main() -> int:
                     .map(el=>({text:el.textContent.trim(),ratio:contrast(
                         getComputedStyle(el).webkitTextFillColor || getComputedStyle(el).color,
                         paintedBackground(el))}));
+                const sharedAccounts=[...document.querySelectorAll('.st-key-shared_account_chip [data-tag]')]
+                    .map(tag=>{
+                        const label=tag.querySelector('[title]'), icon=tag.querySelector('button path');
+                        const backdrop=paintedBackground(tag), box=tag.getBoundingClientRect();
+                        return {label:label?.textContent?.trim(),
+                            textRatio:label?contrast(getComputedStyle(label).color,backdrop):0,
+                            removeRatio:icon?contrast(getComputedStyle(icon).stroke,backdrop):0,
+                            left:box.left,right:box.right};
+                    });
                 return {
                   viewport, documentWidth: document.documentElement.scrollWidth,
                   bodyWidth: document.body.scrollWidth, cardCount: cards.length,
                   cardsWithinViewport: cards.every(el => el.getBoundingClientRect().right <= viewport+3),
                   controlCount: buttons.length, chartWidth: chart && chart.getBoundingClientRect().width,
-                  gridColumns: cell, inputs, alignmentGaps, switches, tags, uploaderHints,
+                  gridColumns: cell, inputs, alignmentGaps, switches, tags, uploaderHints, sharedAccounts,
                 };
                 """)
                 assert observed["viewport"] == width, observed
@@ -348,6 +361,10 @@ def main() -> int:
                     item["textRatio"] >= 4.5 and item["removeRatio"] >= 3 and
                     item["left"] >= -2 and item["right"] <= width+3
                     for item in observed["tags"]), observed
+                assert len(observed["sharedAccounts"]) == 1 and all(item["label"] and
+                    item["textRatio"] >= 4.5 and item["removeRatio"] >= 3 and
+                    item["left"] >= -2 and item["right"] <= width+3
+                    for item in observed["sharedAccounts"]), observed
                 assert observed["uploaderHints"] and all(item["text"] and
                     item["ratio"] >= 4.5 for item in observed["uploaderHints"]), observed
                 assert "E*TRADE PREVIEW ACCEPTED" not in driver.find_element(By.TAG_NAME, "body").text
