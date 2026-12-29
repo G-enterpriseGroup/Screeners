@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import math
+import re
 import time
 from typing import Any
 
@@ -56,6 +57,35 @@ def average_values(close: pd.Series, price: float | None = None) -> dict[str, An
         result[label] = value
         result[label + " %"] = (price / value - 1) * 100 if price and value else None
     return result
+
+
+def filter_symbols(symbols, histories, quotes, *, tickers="", average="SMA 50",
+                   side="All", minimum=None, maximum=None):
+    if minimum is not None and maximum is not None and minimum > maximum:
+        raise ValueError("Minimum distance must be less than or equal to maximum distance.")
+    wanted = {s.upper() for s in re.split(r"[,;\s]+", tickers.strip()) if s}
+    constrained = side != "All" or minimum is not None or maximum is not None
+    result = []
+    for symbol in symbols:
+        if wanted and symbol.upper() not in wanted:
+            continue
+        if constrained:
+            distance = average_values(histories.get(symbol, pd.Series(dtype=float)), quotes.get(symbol))[average + " %"]
+            if distance is None or not math.isfinite(distance):
+                continue
+            if side == "Above" and distance <= 0 or side == "Below" and distance >= 0:
+                continue
+            if minimum is not None and distance < minimum or maximum is not None and distance > maximum:
+                continue
+        result.append(symbol)
+    return result
+
+
+def _clear_filters():
+    for key, value in {"strategy_filter_tickers":"", "strategy_filter_average":"SMA 50",
+                       "strategy_filter_side":"All", "strategy_filter_min":None,
+                       "strategy_filter_max":None}.items():
+        st.session_state[key] = value
 
 
 def _render_table(symbols: list[str], histories: dict[str, pd.Series], quotes: dict[str, float]) -> None:
@@ -148,5 +178,26 @@ def _render_sma_watchlists(client: Any, *, vault_key: str = "") -> None:
                                 quotes[quote["symbol"]] = quote["last"]
                     except Exception:
                         pass  # Daily close is explicitly labeled for each fallback row.
-        _render_table(symbols, histories, quotes)
+        with st.expander("FILTER SMA WATCHLIST", expanded=False):
+            first = st.columns((2, 1, 1), gap="small")
+            tickers = first[0].text_input("TICKER FILTER", key="strategy_filter_tickers",
+                help="Exact tickers separated by commas or spaces. Leave blank for all tickers.")
+            average = first[1].selectbox("MOVING AVERAGE", [entry[0] for entry in MOVING_AVERAGES], key="strategy_filter_average")
+            side = first[2].selectbox("PRICE VS AVERAGE", ["All", "Above", "Below"], key="strategy_filter_side")
+            bounds = st.columns((1, 1, 1), gap="small", vertical_alignment="bottom")
+            minimum = bounds[0].number_input("MIN DISTANCE %", value=None, step=0.5, key="strategy_filter_min",
+                help="Signed percentage: negative is below the selected average. Blank means no minimum.")
+            maximum = bounds[1].number_input("MAX DISTANCE %", value=None, step=0.5, key="strategy_filter_max",
+                help="Blank means no maximum. Bounds apply to the selected moving average.")
+            bounds[2].button("CLEAR FILTERS", on_click=_clear_filters, key="strategy_filter_clear")
+        try:
+            shown = filter_symbols(symbols, histories, quotes, tickers=tickers, average=average,
+                                   side=side, minimum=minimum, maximum=maximum)
+        except ValueError as exc:
+            st.warning(str(exc))
+            return
+        st.caption(f"Showing {len(shown)} of {len(symbols)} tickers")
+        if not shown:
+            st.info("No tickers match these filters. Clear or adjust the filters to see more rows.")
+        _render_table(shown, histories, quotes)
         st.caption("Daily history: Yahoo adjusted prices, cached up to 5 minutes. E*TRADE last prices may be delayed; unavailable quotes fall back to the dated daily close. Averages require their full observation window.")
