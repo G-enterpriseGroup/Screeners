@@ -21,7 +21,7 @@ FEATURE_ROUTES = {
     "strategies": {
         "entry": "src/strategies_ui.py",
         "owner": "src/strategies_ui.py",
-        "support": ["src/watchlist_sources.py", "src/etrade_client.py"],
+        "support": ["src/watchlist_sources.py", "src/pop_lab_universe.py", "src/etrade_client.py", "src/components/strategy_ma_grid_v1/index.html"],
     },
     "bridge": {
         "entry": "src/bridge_ui.py",

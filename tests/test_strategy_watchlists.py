@@ -15,16 +15,24 @@ from src.watchlist_sources import holding_tickers
 
 
 class StrategyWatchlistTests(unittest.TestCase):
-    def test_filters_combine_tickers_side_and_signed_bounds_without_fabricating_history(self):
-        histories = {s:pd.Series([100.] * 250) for s in ['SPY','QQQ','IWM']}
-        quotes = {'SPY':105.,'QQQ':95.,'IWM':100.}
-        symbols = ['SPY','QQQ','IWM','NEW']
-        self.assertEqual(strategy.filter_symbols(symbols,histories,quotes),symbols)
-        self.assertEqual(strategy.filter_symbols(symbols,histories,quotes,tickers='spy, qqq',side='Above'),['SPY'])
-        self.assertEqual(strategy.filter_symbols(symbols,histories,quotes,side='Below',minimum=-6,maximum=-4),['QQQ'])
-        self.assertEqual(strategy.filter_symbols(symbols,histories,quotes,minimum=0,maximum=0),['IWM'])
-        with self.assertRaises(ValueError):
-            strategy.filter_symbols(symbols,histories,quotes,minimum=5,maximum=-5)
+    def test_header_filter_sort_logic_uses_numeric_distance_and_keeps_missing_last(self):
+        import subprocess
+        from pathlib import Path
+        html=Path(strategy.__file__).with_name("components").joinpath("strategy_ma_grid_v1/index.html").read_text()
+        core=html.split("/* MODEL START */")[1].split("/* MODEL END */")[0]
+        checks="""
+const assert=require('assert');
+const cols=[{key:'ticker',kind:'text'},{key:'SMA 50',kind:'ma'}];
+const rows=[{ticker:'SPY',averages:{'SMA 50':{value:100,distance:10}}},
+{ticker:'QQQ',averages:{'SMA 50':{value:200,distance:-2}}},
+{ticker:'NEW',averages:{'SMA 50':{value:null,distance:null}}}];
+assert.deepStrictEqual(filterRows(rows,cols,{}, {key:'SMA 50',metric:'distance',direction:'asc'}).map(r=>r.ticker),['QQQ','SPY','NEW']);
+assert.deepStrictEqual(filterRows(rows,cols,{}, {key:'SMA 50',metric:'value',direction:'desc'}).map(r=>r.ticker),['QQQ','SPY','NEW']);
+assert.deepStrictEqual(filterRows(rows,cols,{'ticker':{text:'sp'},'SMA 50':{metric:'distance',min:0,max:11}},null).map(r=>r.ticker),['SPY']);
+assert.equal(filterRows(rows,cols,{'SMA 50':{metric:'distance',min:0,max:0}},null).length,0);
+assert.equal(filterRows(rows,cols,{},null).length,3);
+"""
+        subprocess.run(['node','-e',core+checks],check=True,capture_output=True,text=True)
 
     def test_primary_averages_are_first(self):
         self.assertEqual([entry[0] for entry in strategy.MOVING_AVERAGES[:2]], ["SMA 50", "SMA 200"])
@@ -111,17 +119,13 @@ ui._history=lambda symbols,refresh=0:{s:pd.Series(range(1,251),index=pd.date_ran
 ui.render_strategies(Client(),vault_key='test')
 '''
         app = AppTest.from_string(script).run()
-        app.radio(key='strategy_source').set_value('E*TRADE holdings').run()
+        app.selectbox(key='strategy_source').set_value('E*TRADE holdings').run()
         self.assertEqual([tab.label for tab in app.tabs], ['SMA'])
         self.assertEqual(app.multiselect(key='strategy_account_picker').value,['one'])
-        app.text_input(key='strategy_filter_tickers').set_value('QQQ').run()
-        self.assertTrue(any('No tickers match' in item.value for item in app.info))
-        app.button(key='strategy_filter_clear').click().run()
-        self.assertEqual(app.text_input(key='strategy_filter_tickers').value,'')
-        self.assertFalse(app.exception)
+        self.assertIn('S&P 500 Companies', app.selectbox(key='strategy_source').options)
         app.multiselect(key='strategy_account_picker').set_value([]).run()
-        app.radio(key='strategy_source').set_value('GEX').run()
-        app.radio(key='strategy_source').set_value('E*TRADE holdings').run()
+        app.selectbox(key='strategy_source').set_value('GEX').run()
+        app.selectbox(key='strategy_source').set_value('E*TRADE holdings').run()
         self.assertEqual(app.multiselect(key='strategy_account_picker').value,[])
         app.multiselect(key='strategy_account_picker').set_value(['two']).run()
         self.assertEqual(app.session_state['_strategy_accounts_test'],['two'])
