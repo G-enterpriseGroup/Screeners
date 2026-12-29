@@ -149,6 +149,14 @@ class ScanJob:
     def set_paused(self, paused: bool) -> None:
         with _lock(self.path), self._connect() as connection:
             if self._meta(connection, "generation") == self.generation:
+                was_paused = bool(self._meta(connection, "paused"))
+                clock = time.time()
+                if paused and not was_paused:
+                    self._set(connection, "paused_at", clock)
+                elif was_paused and not paused:
+                    since = self._meta(connection, "paused_at") or clock
+                    self._set(connection, "paused_seconds", float(self._meta(connection, "paused_seconds") or 0) + max(0, clock - since))
+                    self._set(connection, "paused_at", None)
                 self._set(connection, "paused", bool(paused))
 
     def summary(self) -> dict[str, Any]:
@@ -186,6 +194,9 @@ class ScanJob:
             result["state"] = ("PAUSED" if result["paused"] and pending else
                                "RUNNING" if pending else
                                finished)
+            result.update(finished_at=self._meta(connection, "finished_at"),
+                          paused_at=self._meta(connection, "paused_at"),
+                          paused_seconds=float(self._meta(connection, "paused_seconds") or 0))
             counts = connection.execute("""SELECT COALESCE(SUM(qualified),0) AS qualified,
                 COALESCE(SUM(qualified=0),0) AS near,MAX(pop) AS highest_pop,MAX(rr) AS best_rr,
                 COALESCE(MAX(unbounded),0) AS unbounded,COALESCE(MAX(research),0) AS research FROM results""").fetchone()
@@ -473,6 +484,9 @@ class ScanJob:
                         NOT EXISTS(SELECT 1 FROM units WHERE units.symbol=symbols.symbol AND status IN ('PENDING','LOADED'))""",
                         ("QUICK CHECKED" if quick else "COMPLETE",))
                     connection.commit()
+                pending = connection.execute("SELECT 1 FROM symbols WHERE status='PENDING' UNION ALL SELECT 1 FROM units WHERE status IN ('PENDING','LOADED') LIMIT 1").fetchone()
+                if pending is None and self._meta(connection, "finished_at") is None:
+                    self._set(connection, "finished_at", time.time())
             return self.summary()
         finally:
             _lock(self.path).release()
@@ -514,6 +528,8 @@ def start_job(symbols: list[str], settings: dict[str, Any], *, vault_key: str = 
                 qualified INTEGER,score REAL,pop REAL,rr REAL,unbounded INTEGER,research INTEGER,
                 failure_count INTEGER,payload BLOB,strategy TEXT,reasons BLOB);
             CREATE INDEX IF NOT EXISTS result_rank ON results(qualified,score DESC);
+            CREATE INDEX IF NOT EXISTS unit_work ON units(status,turn,symbol,expiry);
+            CREATE INDEX IF NOT EXISTS symbol_work ON symbols(status,rank);
             CREATE TABLE IF NOT EXISTS diagnostics(symbol TEXT,expiry TEXT,reason TEXT,n INTEGER,
                 PRIMARY KEY(symbol,expiry,reason));
         """)
@@ -539,7 +555,8 @@ def start_job(symbols: list[str], settings: dict[str, Any], *, vault_key: str = 
         for key, value in {"generation": job.generation, "settings": model_settings, "depth": depth,
                            "signature": job_signature(symbols, settings), "source_scope": scope,
                            "source_research": source_research,
-                           "paused": False, "turn": 0, "started": datetime.now(timezone.utc).isoformat()}.items():
+                           "paused": False, "paused_at": None, "paused_seconds": 0,
+                           "finished_at": None, "turn": 0, "started": datetime.now(timezone.utc).isoformat()}.items():
             job._set(connection, key, value)
     Path(path).chmod(0o600)
     return job

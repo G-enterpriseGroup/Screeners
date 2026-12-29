@@ -68,9 +68,8 @@ CHART_COLORWAY = [
 def install_native_switch_theme(widget_key: str) -> None:
     """Give one native switch a visible track/thumb in both resting states.
 
-    Streamlit derives an unchecked thumb from bodyText, which is intentionally
-    black for our dataframe headers. Emit per render/session; never globally
-    recolor all checkboxes or replace the native keyboard/state behavior.
+    Use the same palette as the terminal-wide native boolean controls.
+    Preserve the native keyboard/state behavior and emit per render/session.
     """
     if not widget_key.isidentifier():
         raise ValueError("Switch theme requires a static widget key.")
@@ -428,6 +427,67 @@ textarea:not(:disabled),
     border:0 !important;
     background:transparent !important;
 }
+
+/* One native boolean-control appearance, including controls added in the
+   future. Retain real inputs, labels, checked state and keyboard semantics.
+   The visual indicator is the first div; the label text is a separate div. */
+[data-testid="stCheckbox"] label:has(input[type="checkbox"]) > div:first-of-type {
+    position:relative!important;
+    width:32px!important;min-width:32px!important;height:18px!important;
+    flex:0 0 32px!important;box-sizing:border-box!important;
+    border:1px solid __RAJ_DROPDOWN_ACCENT__!important;
+    border-radius:999px!important;background:#000!important;
+    outline:1px solid __RAJ_DROPDOWN_ACCENT__!important;outline-offset:1px;
+}
+[data-testid="stCheckbox"] label:has(input[type="checkbox"]:checked) > div:first-of-type {
+    background:__RAJ_DROPDOWN_ACCENT__!important;
+}
+[data-testid="stCheckbox"] label:has(input[type="checkbox"]) > div:first-of-type > * {
+    display:none!important;
+}
+[data-testid="stCheckbox"] label:has(input[type="checkbox"]) > div:first-of-type::after {
+    content:""!important;position:absolute!important;top:2px!important;left:2px!important;
+    width:12px!important;height:12px!important;border-radius:50%!important;
+    background:__RAJ_DROPDOWN_ACCENT__!important;transform:none!important;
+    transition:left .12s ease!important;
+}
+[data-testid="stCheckbox"] label:has(input[type="checkbox"]:checked) > div:first-of-type::after {
+    left:16px!important;background:#000!important;
+}
+[data-testid="stCheckbox"] label:has(input[type="checkbox"]:focus-visible) > div:first-of-type {
+    outline:2px solid #0068ff!important;outline-offset:2px!important;
+}
+[data-testid="stCheckbox"] label:has(input[type="checkbox"]:disabled) {
+    opacity:.55!important;cursor:not-allowed!important;
+}
+[data-testid="stCheckbox"] label:has(input[type="checkbox"]:not(:disabled)):hover > div:first-of-type {
+    border-color:#fff!important;
+}
+@media(prefers-reduced-motion:reduce) {
+    [data-testid="stCheckbox"] label > div:first-of-type::after {transition:none!important}
+}
+/* Keep the icon font intact when surrounding buttons/labels use Courier. */
+[data-testid="stIconMaterial"], [data-testid="stIconMaterial"] * {
+    font-family:"Material Symbols Rounded"!important;
+    -webkit-text-fill-color:currentColor!important;
+}
+body [data-testid="stMain"] :is(.stButton,.stDownloadButton,.stFormSubmitButton) > button,
+body [data-testid="stMain"] .stLinkButton > a {
+    border-radius:4px!important;font-family:"Courier New",monospace!important;
+    min-height:32px;box-sizing:border-box;
+    background:#0068ff!important;color:#fff!important;
+    -webkit-text-fill-color:#fff!important;border:1px solid #66adff!important;
+}
+body [data-testid="stMain"] :is(.stButton,.stDownloadButton,.stFormSubmitButton) > button *,
+body [data-testid="stMain"] .stLinkButton > a * {
+    color:inherit!important;-webkit-text-fill-color:inherit!important;
+}
+body [data-testid="stMain"] :is(.stButton,.stDownloadButton,.stFormSubmitButton) > button:hover:not(:disabled),
+body [data-testid="stMain"] .stLinkButton > a:hover {
+    background:#2388ff!important;border-color:#a8d2ff!important;
+}
+[data-testid="stDataFrameColumnVisibilityMenu"] input {accent-color:__RAJ_DROPDOWN_ACCENT__}
+[data-testid="stDataFrameColumnVisibilityMenu"] label svg {color:__RAJ_DROPDOWN_ACCENT__!important}
 </style>
 """.replace("__RAJ_CARET_COLOR__", BB_ORANGE).replace("__RAJ_DROPDOWN_ACCENT__", BB_ORANGE)
 

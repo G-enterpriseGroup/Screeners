@@ -72,7 +72,7 @@ These are durable terminal preferences and should be checked on every UI change:
 | Networth | `src/networth_ui.py` | `src/networth.py` Plaid/balance-sheet service, `src/networth_store.py` encrypted private storage, `src/networth_email.py` balance-sheet emails, `scripts/sync_networth.py` scheduled worker, `src/components/networth_buckets_v1/index.html` account classification buckets | E*TRADE, Risk/GEX/Holdings, terminal authentication/session files, shared theme |
 | Acquisition (shares FIFO/Pine + vertical history) | `src/acquisition_ui.py` | `src/components/acquisition_vertical_blotter_v1/index.html` header-filtered vertical table; existing `src/etrade_client.py` transactions/portfolio and Performance read-only normalization | Risk Sizing, Performance UI, OAuth, shared broker transport, GEX |
 | Top navigation | `src/tab_bar_v4.py` | `src/components/terminal_tabs_v3/` | Feature content renderers |
-| Strategies (planned OptionStrat workspace) | `streamlit_app.py` placeholder route | `src/tab_bar_v4.py` navigation registration | Existing option scanners, broker transport and theme |
+| Strategies moving-average watchlists | `streamlit_app.py` → `src/strategies_ui.py` | `src/watchlist_sources.py` read-only GEX/holdings ticker extraction; unchanged E*TRADE reads; yfinance daily history | Existing option scanners, broker transport and GEX state writes |
 | Rebalance Portfolio | `src/rebalance_portfolio_ui.py` | `src/risk_sizing_ui.py`, `src/risk_sizing_ui_v2.py`, `src/risk_sizing.py` for shared read-only Risk book normalization/classification/intent memory | `streamlit_app.py`, Risk live-order workflow, OAuth/session UI, Holdings/GEX/Performance |
 | Bull debit spread UI | `src/bull_debit_ui.py` | `src/bull_debit_spread.py`, `src/yfinance_options.py` public chain fallback | Risk/GEX files |
 | Municipal tools | functions loaded from `src/terminal_core.py` + `src/muni_data.py` / `src/treasury_data.py` | muni/treasury data modules | Risk/GEX/OAuth files |
@@ -367,7 +367,7 @@ Production path: `streamlit_app.py` → `src/heatmaps_ui.py`.
 
 ## Top navigation edit map
 
-- **Raj's Strategies intent (2026-12-28):** The Strategies tab is reserved for the OptionStrat strategies we plan to build. It currently contains a placeholder only; add future strategy features under their own owner rather than importing or changing existing scanners implicitly. Schwab Risk Sizing, Rebalance Portfolio and Protective Puts are temporarily hidden, with their implementations retained for later use.
+- **Raj's Strategies intent (2026-12-28):** The Strategies tab now contains GEX and selected E*TRADE account watchlists with daily moving averages and signed percentage price distances, owned by `src/strategies_ui.py`. `src/watchlist_sources.py` reads the canonical `_gex_state` hydrated by the existing terminal background hook; neither consumer mounts another GEX memory component or changes GEX state. P.O.P Lab's linked GEX watchlist always includes every source ticker. Future OptionStrat strategies belong under their own owner. Schwab Risk Sizing, Rebalance Portfolio and Protective Puts remain temporarily hidden.
 
 Production path:
 

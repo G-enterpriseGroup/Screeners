@@ -32,12 +32,14 @@ from src.pop_lab_jobs import ScanJob, job_signature, start_job
 from src.pop_lab_filters import expiry_bounds, filter_enabled, is_modern, numeric_limit, selected_strategy
 from src.pop_lab_universe import SCAN_UNIVERSE_MODES, resolve_scan_universe, universe_metadata, universe_watchlists
 from src.theme import install_native_switch_theme
+from src.watchlist_sources import gex_tickers
 
 
 # ==============================
 # PREFERENCES AND WATCHLISTS
 # ==============================
 DEFAULT_WATCHLISTS = {
+    "GEX": [],
     "Cash-Settled Indexes": ["XSP", "SPX", "RUT", "NDX", "XND", "MRUT"],
     "Liquid ETFs": ["SPY", "QQQ", "IWM", "DIA", "GLD", "TLT", "XLF"],
     "Liquid Stocks": ["AAPL", "MSFT", "AMZN", "GOOGL", "META", "TSLA", "AMD", "ORCL", "NKE", "PAYX"],
@@ -331,17 +333,26 @@ def _source_window_note(summary: dict[str, Any]) -> str:
 
 def _watchlist_controls(state: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     watchlists = {name: list(items) for name, items in state["watchlists"].items()}
+    watchlists["GEX"] = _tickers(gex_tickers())
     names = list(watchlists)
-    selected_list = st.selectbox("WATCHLIST", names, index=names.index(state["selected_list"]))
+    pending = st.session_state.pop("_pop_watchlist_pending", None)
+    if pending in names:
+        st.session_state["pop_watchlist_picker"] = pending
+    if st.session_state.get("pop_watchlist_picker") not in names:
+        st.session_state["pop_watchlist_picker"] = state["selected_list"]
+    selected_list = st.selectbox("WATCHLIST", names, key="pop_watchlist_picker")
+    linked = selected_list == "GEX"
     metadata = universe_metadata()
-    st.caption(f"{len(watchlists[selected_list]):,} available tickers // S&P 500 snapshot {metadata['source_as_of']}")
+    st.caption(f"{len(watchlists[selected_list]):,} available tickers // " +
+               ("Synced from GEX; all GEX tickers included. Edit the source in GEX." if linked else
+                f"S&P 500 snapshot {metadata['source_as_of']}"))
     with st.expander("MANAGE WATCHLIST", expanded=False):
         cols = st.columns(2, gap="small")
         raw = cols[0].text_input("ADD TICKERS (comma separated)", value="", key="pop_add_tickers")
         file = cols[1].file_uploader("IMPORT TXT", type=["txt"], key="pop_import_txt")
-        if raw and st.button("ADD TICKERS", key="pop_add"):
+        if st.button("ADD TICKERS", key="pop_add", disabled=linked or not raw):
             watchlists[selected_list] = _tickers(watchlists[selected_list] + _tickers(raw))
-        if file is not None and st.button("IMPORT WATCHLIST", key="pop_import"):
+        if st.button("IMPORT WATCHLIST", key="pop_import", disabled=linked or file is None):
             watchlists[selected_list] = _tickers(watchlists[selected_list] + _tickers(file.getvalue().decode("utf-8-sig", errors="replace")))
         new_cols = st.columns((2, 1), gap="small", vertical_alignment="bottom")
         new_name = new_cols[0].text_input("NEW CUSTOM WATCHLIST", value="", key="pop_new_watchlist")
@@ -350,12 +361,17 @@ def _watchlist_controls(state: dict[str, Any]) -> tuple[dict[str, Any], list[str
             if clean_name not in watchlists:
                 watchlists[clean_name] = []
             selected_list = clean_name
-        to_delete = st.multiselect("DELETE TICKERS FROM THIS WATCHLIST", watchlists[selected_list], default=[], key="pop_remove_tickers")
-        if st.button("DELETE CHOSEN TICKERS", key="pop_delete") and to_delete:
+            st.session_state["_pop_watchlist_pending"] = selected_list
+        to_delete = st.multiselect("DELETE TICKERS FROM THIS WATCHLIST", watchlists[selected_list], default=[], key="pop_remove_tickers_" + selected_list, disabled=linked)
+        if st.button("DELETE CHOSEN TICKERS", key="pop_delete", disabled=linked or not to_delete):
             watchlists[selected_list] = [x for x in watchlists[selected_list] if x not in to_delete]
         if selected_list not in DEFAULT_WATCHLISTS and st.button("DELETE CUSTOM WATCHLIST", key="pop_delete_list"):
             del watchlists[selected_list]
             selected_list = "Cash-Settled Indexes"
+            st.session_state["_pop_watchlist_pending"] = selected_list
+    if selected_list == "GEX":
+        return {"watchlists": watchlists, "selected_list": selected_list,
+                "selected": list(watchlists["GEX"])}, list(watchlists["GEX"])
     selected_default = ([x for x in state["selected"] if x in watchlists[selected_list]]
                         if selected_list == state["selected_list"] else watchlists[selected_list])
     if len(watchlists[selected_list]) > 20:
@@ -367,7 +383,7 @@ def _watchlist_controls(state: dict[str, Any]) -> tuple[dict[str, Any], list[str
             selected = [x for x in watchlists[selected_list] if x not in excluded]
     else:
         selected = st.multiselect("SCAN TICKERS // DESELECT TO REMOVE FROM SCAN", watchlists[selected_list],
-                                  default=selected_default)
+                                  default=selected_default, key="pop_scan_tickers_" + selected_list)
     return {"watchlists": watchlists, "selected_list": selected_list, "selected": selected}, selected
 
 
@@ -1278,18 +1294,47 @@ def _progress_status(summary: dict[str, Any]) -> tuple[float, str]:
         text = (f"RANKED // {summary['state']} // {summary['tickers_done']:,}/{summary['requested']:,} tickers checked"
                 f" // {summary['evaluated']:,} modeled // {summary['qualified']:,} matches"
                 f" // bounded combinations; not exhaustive // {summary['activity']}")
-        return fraction, text
+        return fraction, text + " // " + _scan_timing(summary)
     if summary.get("depth") == "Quick":
         status = summary["state"] if summary["state"].startswith("QUICK") else "QUICK // " + summary["state"]
         text = (f"{status} // {summary['tickers_done']:,}/{summary['requested']:,} tickers checked"
                 f" // {summary['evaluated']:,} modeled // {summary['qualified']:,} matches"
                 f" // {summary['activity']}")
-        return fraction, text
+        return fraction, text + " // " + _scan_timing(summary)
     text = (f"{summary['state']} // {summary['tickers_done']:,}/{summary['requested']:,} tickers complete"
             f" // {summary['prepared']:,} checked // {summary['done']:,}/{summary['n']:,} dates complete"
             f" // {summary['evaluated']:,} modeled // {summary['qualified']:,} matches"
             f" // {summary['activity']}")
-    return fraction, text
+    return fraction, text + " // " + _scan_timing(summary)
+
+
+def _scan_timing(summary: dict[str, Any]) -> str:
+    def duration(seconds: float) -> str:
+        seconds = max(0, int(seconds))
+        hours, rest = divmod(seconds, 3600)
+        minutes, seconds = divmod(rest, 60)
+        return f"{hours}h {minutes:02}m {seconds:02}s" if hours else f"{minutes}m {seconds:02}s"
+
+    elapsed = summary.get("elapsed_seconds")
+    if elapsed is None:
+        try:
+            elapsed = max(0, (summary.get("finished_at") or time.time()) - datetime.fromisoformat(summary["started"]).timestamp())
+        except (KeyError, TypeError, ValueError):
+            return "Elapsed: — // Estimated remaining: estimating…"
+    state = summary.get("state", "RUNNING")
+    if "PAUSED" in state:
+        remaining = "paused"
+    elif "COMPLETE" in state:
+        remaining = "0m 00s"
+    elif any(status in state for status in ("FAILED", "CANCELLED", "PARTIAL")):
+        remaining = "stopped"
+    else:
+        done, total = summary.get("tickers_done", 0), summary.get("requested", 0)
+        active = max(0, elapsed - float(summary.get("paused_seconds") or 0))
+        remaining = ("~" + duration(summary.get("active_seconds", active) / done * max(0, total - done))
+                     if done and total else "estimating after first ticker…")
+    return f"Elapsed: {duration(elapsed)} // Estimated remaining: {remaining}" + (
+        " (varies with chain size)" if state == "RUNNING" else "")
 
 
 def _render_job_results(client: Any, state: dict[str, Any], current: ScanJob,
@@ -1398,6 +1443,8 @@ def render_pop_lab(client: Any, *, vault_key: str = "") -> None:
         watch, symbols = _watchlist_controls(state)
         state = _save(vault_key, state, {**state, "settings": settings, **watch,
                                        "workspace": workspace, "execution": execution})
+        if st.session_state.get("_pop_watchlist_pending"):
+            st.rerun()
         if execution == "GitHub Actions":
             from src.pop_lab_background_ui import render_background_scan
             render_background_scan(client, state, symbols, vault_key=vault_key)
@@ -1480,7 +1527,7 @@ def render_pop_lab(client: Any, *, vault_key: str = "") -> None:
                 st.session_state["_pop_start_pending"] = True
         active = bool(st.session_state.get("_pop_start_pending") or before and before["state"] == "RUNNING")
         quick = settings["scan_depth"] == "Quick"
-        run_every = timedelta(seconds=(1 if quick else 3) if active else int(settings["refresh_seconds"])) if active or settings["auto_refresh"] else None
+        run_every = timedelta(seconds=1 if active else int(settings["refresh_seconds"])) if active or settings["auto_refresh"] else None
 
         @st.fragment(run_every=run_every)
         def scan_progress_fragment() -> None:

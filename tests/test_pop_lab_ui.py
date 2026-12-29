@@ -287,7 +287,7 @@ class PopLabUiTests(unittest.TestCase):
         finally:
             del globals()["_progress_worker_fixture"]
 
-    def test_deep_scan_retains_three_second_timer_and_full_work_quantum(self) -> None:
+    def test_deep_scan_uses_one_second_timer_and_retains_full_work_quantum(self) -> None:
         initial = ui._clean_state({"watchlists":{"Cash-Settled Indexes":["XSP"]},
                                   "selected":["XSP"], "settings":{"scan_depth":"Deep"}})
         def restored(vault):
@@ -305,7 +305,7 @@ class PopLabUiTests(unittest.TestCase):
                                       "render_pop_lab(None,vault_key='deep-worker-policy')\n").run(timeout=20)
             app.button(key="pop_run").click().run(timeout=20)
             self.assertFalse(app.exception,[repr(x) for x in app.exception])
-            self.assertEqual(intervals[-1],timedelta(seconds=3))
+            self.assertEqual(intervals[-1],timedelta(seconds=1))
             self.assertTrue(budgets)
             self.assertTrue(all(budget == {"max_reads":2,"max_models":2000,"seconds":1.2}
                                 for budget in budgets))
