@@ -276,8 +276,8 @@ def main() -> int:
                     .map(input => {
                         const label=input.closest('label');
                         const track=label?.querySelector(':scope > div:first-of-type');
-                        const thumb=track?.querySelector(':scope > div:first-of-type');
-                        if (!track || !thumb) return {missingParts: true, label:label?.textContent};
+                        if (!track) return {missingParts: true, label:label?.textContent};
+                        const thumb=getComputedStyle(track,'::after');
                         const surface=paintedBackground(track.parentElement);
                         const style=getComputedStyle(track);
                         const edge=Math.max(
@@ -290,7 +290,7 @@ def main() -> int:
                             label:label.textContent.trim(), checked:input.checked,
                             disabled:input.disabled || input.getAttribute('aria-disabled')==='true',
                             edgeRatio:edge,
-                            thumbRatio:contrast(paintedBackground(thumb),paintedBackground(track)),
+                            thumbRatio:contrast(thumb.backgroundColor,paintedBackground(track)),
                             width:rect.width,height:rect.height,
                             left:rect.left,right:rect.right,
                             opacity:getComputedStyle(track).opacity,

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 import hashlib
 import io
 import json
@@ -231,6 +231,13 @@ def render_background_scan(client: Any, state: dict, symbols: list[str], *, vaul
             status = "RANKED // " + status
         text = (f"{status} // {summary.get('tickers_done', 0):,}/{summary.get('requested', len(symbols)):,} tickers"
                 f" // {summary.get('evaluated', 0):,} modeled // {summary.get('qualified', 0):,} matches")
+        timing = {**summary, "state": status, "started": summary.get("started") or latest.get("created_at")}
+        if latest.get("status") not in _ACTIVE and not timing.get("finished_at"):
+            try:
+                timing["finished_at"] = datetime.fromisoformat(latest["updated_at"].replace("Z", "+00:00")).timestamp()
+            except (KeyError, TypeError, ValueError):
+                pass
+        text += " // " + ui._scan_timing(timing)
         st.progress(min(1., max(0., fraction)), text=text)
         if latest.get("cancel_requested") and latest.get("status") in _ACTIVE:
             st.caption("Stop requested. The worker will finish its current bounded step and preserve the checkpoint.")

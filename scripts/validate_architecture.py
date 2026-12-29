@@ -32,6 +32,8 @@ SRC = ROOT / "src"
 PRODUCTION_PYTHON_FILES = [
     ROOT / "streamlit_app.py",
     SRC / "theme.py",
+    SRC / "strategies_ui.py",
+    SRC / "watchlist_sources.py",
     SRC / "layout_guardrails.py",
     SRC / "risk_sizing_ui_v7.py",
     SRC / "risk_sizing_ui_v10.py",
@@ -86,6 +88,7 @@ PRODUCTION_PYTHON_FILES = [
 
 
 REQUIRED_APP_IMPORTS = [
+    "from src.strategies_ui import render_strategies",
     "from src.etrade_connection_ui_v2 import render_compact_etrade_connection",
     "from src.gex_workspace_v2 import render_gex as render_gex_workspace",
     "from src.heatmaps_ui import render_heatmaps",

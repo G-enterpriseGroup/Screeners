@@ -103,6 +103,7 @@ from src.lock_screen_v2 import render_seamless_lock_screen
 from src.option_book_ui import render_option_book
 from src.bridge_ui import render_bridge
 from src.pop_lab_ui import render_pop_lab
+from src.strategies_ui import render_strategies
 from src.earnings_calendar_ui import render_earnings_calendars
 from src.performance_ui import render_performance
 from src.fixed_income_ui import render_fixed_income
@@ -616,7 +617,7 @@ _TERMINAL_PAGE_HEADERS = {
     ),
     "STRATEGIES": (
         "STRATEGIES",
-        "OPTIONSTRAT STRATEGIES // PLANNED WORKSPACE",
+        "WATCHLISTS // MOVING AVERAGES & PRICE DISTANCE",
     ),
     "SCHWAB RISK SIZING": (
         "SCHWAB RISK SIZING",
@@ -870,7 +871,7 @@ with _terminal_tab_layout(_trade_access_code_hash()) as (tab_order, active_tab):
         render_protective_puts(_etrade_client(), _touch_etrade_session)
 
     elif active_tab == "STRATEGIES":
-        st.info("OptionStrat strategies will be added here.")
+        render_strategies(_etrade_client(), vault_key=_trade_access_code_hash())
 
     elif active_tab == "SCHWAB RISK SIZING":
         _render_without_legacy_page_header(
