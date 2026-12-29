@@ -1425,18 +1425,9 @@ def render_pop_lab(client: Any, *, vault_key: str = "") -> None:
             st.session_state["_pop_active_execution"] = execution
         settings = _settings_controls(state["settings"])
         depth_generation = int(st.session_state.get("_pop_controls_generation", 0))
-        search = "Ranked" if settings.get("search_mode") == "Ranked" else settings["scan_depth"]
-        search = st.radio("SEARCH DEPTH", ("Ranked", "Quick", "Deep"),
-            index=("Ranked", "Quick", "Deep").index(search), horizontal=True,
-            key=f"pop_scan_depth_{depth_generation}")
-        settings["search_mode"] = "Ranked" if search == "Ranked" else "Deep"
-        settings["scan_depth"] = "Deep" if search == "Ranked" else search
-        if search == "Ranked":
-            st.caption("RANKED // Prioritize valid spreads and high-probability combinations, then verify them with the existing models. Up to 64 model candidates per eligible date; bounded search, not exhaustive.")
-        elif settings["scan_depth"] == "Quick":
-            st.caption("QUICK // One eligible expiration and up to 128 prioritized combination checks per ticker. Limited coverage; choose Deep for the remaining dates and combinations.")
-        else:
-            st.caption("DEEP // All eligible dates and supported combinations from returned strikes. Broad lists take longer; results appear while work continues.")
+        settings["search_mode"] = "Deep"
+        settings["scan_depth"] = "Deep"
+        st.caption("FULL COVERAGE // All eligible dates and supported combinations from returned strikes. No ticker, strike or combination cutoff; results appear while scanning continues.")
         settings["universe_mode"] = st.selectbox("SCAN UNIVERSE", SCAN_UNIVERSE_MODES,
             index=SCAN_UNIVERSE_MODES.index(settings["universe_mode"]), key=f"pop_universe_mode_{depth_generation}")
         st.caption(_criteria_caption(settings))

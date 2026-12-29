@@ -184,11 +184,8 @@ def main() -> int:
                     WebDriverWait(driver, 20).until(open_panel)
                 assert driver.find_element(By.CSS_SELECTOR, 'input[aria-label="CUSTOM POP %"]').get_attribute('value') == '80'
                 assert float(driver.find_element(By.CSS_SELECTOR, 'input[aria-label="MAX RISK $"]').get_attribute('value')) == 800
-                deep = driver.find_element(By.XPATH, "//label[.//input[@type='radio']][contains(.,'Deep')]//input")
-                assert deep.is_selected()
-                ranked = driver.find_element(By.XPATH, "//label[.//input[@type='radio']][contains(.,'Ranked')]//input")
-                assert not ranked.is_selected()
-                assert "DEEP // All eligible dates" in driver.find_element(By.TAG_NAME, "body").text
+                assert not driver.find_elements(By.XPATH, "//label[.//input[@type='radio']][contains(.,'Ranked') or contains(.,'Quick') or contains(.,'Deep')]"), "Limited-depth controls returned"
+                assert "FULL COVERAGE // All eligible dates" in driver.find_element(By.TAG_NAME, "body").text
                 ring = driver.find_element(By.CSS_SELECTOR, '.pop-scan-activity .pop-scan-ring')
                 activity = driver.execute_script("""
                     const style=getComputedStyle(arguments[0]),box=arguments[0].getBoundingClientRect();

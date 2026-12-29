@@ -50,6 +50,30 @@ BASE_SETTINGS = {
 
 
 class PopLabScanTests(unittest.TestCase):
+    def test_cached_full_search_matches_uncached_leg_checks_and_cursor_exactly(self):
+        rows, settings = self._deep_rows(7), self._deep_settings(strategy="Automatic")
+        pop_lab_scan._cached_page.cache_clear()
+        with patch.object(pop_lab_scan, "_deep_units", wraps=pop_lab_scan._deep_units) as prepare:
+            fast = self._pages(rows, settings, quantum=7)
+            self.assertEqual(prepare.call_count, 1)
+        original = pop_lab_scan._deep_prefilter
+        def checked(*args, **kwargs):
+            return original(*args, validated_legs=False)
+        with patch.object(pop_lab_scan, "_cached_page", new=pop_lab_scan._prepare_page), \
+             patch.object(pop_lab_scan, "_deep_prefilter", side_effect=checked):
+            baseline = self._pages(rows, settings, quantum=7)
+        self.assertEqual(fast, baseline)
+        # Source/settings/time changes must still invalidate a saved cursor.
+        first = fast[0]
+        for changed_rows, changed_settings, changed_time in (
+            ([replace(rows[0], bid=rows[0].bid+.001), *rows[1:]], settings, VALUATION),
+            (rows, {**settings,"min_pop":99}, VALUATION),
+            (rows, settings, VALUATION+timedelta(seconds=1)),
+        ):
+            with self.assertRaisesRegex(ValueError,"cursor does not match"):
+                scan_page("XSP",100,changed_rows,changed_time,changed_settings,
+                          cursor=first.next_cursor,max_attempts=50)
+
     def _xsp(self):
         rows = [
             quote("PUT", 660, .08, .10), quote("PUT", 665, .35, .40),

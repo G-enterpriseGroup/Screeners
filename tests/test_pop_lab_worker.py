@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from scripts.run_pop_lab_scan import MarketOnlyClient, ScanLog, WorkerStop, _failure_frames, run_job
+from scripts.run_pop_lab_scan import MarketOnlyClient, ScanLog, WorkerStop, _failure_frames, run_job, run_continuous_job
 from src.etrade_client import ETradeError
 from src.pop_lab_background import BackgroundError
 from tests.test_pop_lab_background import fixture, credentials
@@ -13,6 +13,30 @@ from tests.test_pop_lab_jobs import BatchClosingClient, SETTINGS
 
 
 class WorkerTests(unittest.TestCase):
+    def test_default_worker_continues_beyond_former_90_minute_stop(self):
+        _, elapsed, summary = self._slow_publications(publication_seconds=0, steps=70)
+        self.assertGreater(elapsed,5400)
+        self.assertEqual(summary["state"],"COMPLETE")
+
+    def test_hosted_handoff_continues_only_verified_runtime_checkpoint(self):
+        from unittest.mock import Mock
+        store = Mock()
+        saved = {"job_id":"same-logical-scan", "status":"partial", "checkpoint":"verified",
+                 "error":"Runner handoff; continuing the saved scan in a fresh worker."}
+        queued = {**saved, "generation":2, "status":"queued"}
+        store.resume.return_value = queued
+        with patch("scripts.run_pop_lab_scan.run_job", return_value=saved) as worker:
+            self.assertEqual(run_continuous_job(store, saved["job_id"]), queued)
+            worker.assert_called_once_with(store, saved["job_id"], handoff_seconds=19800)
+        store.resume.assert_called_once_with(saved, automatic=True)
+        for update in ({"status":"complete"}, {"publication_failed":True}, {"checkpoint":None},
+                       {"cancel_requested":True}, {"error":"Broker rate limit reached"},
+                       {"error":"E*TRADE authorization expired"}):
+            with self.subTest(update=update), patch("scripts.run_pop_lab_scan.run_job", return_value={**saved, **update}):
+                store.resume.reset_mock()
+                run_continuous_job(store, saved["job_id"])
+                store.resume.assert_not_called()
+
     def setUp(self):
         # Fixtures are local workers even when the suite itself runs in CI.
         environment = patch.dict("os.environ", {"GITHUB_RUN_ID": "local-test-worker"})
@@ -102,7 +126,7 @@ class WorkerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, \
              patch.object(store, "restore_job", return_value=job), \
              patch.object(store, "checkpoint", side_effect=publish):
-            result = run_job(store, manifest["job_id"], output_dir=directory, budget_seconds=100000,
+            result = run_job(store, manifest["job_id"], output_dir=directory,
                 client_factory=lambda *a: raw, clock=lambda: instant[0], checkpoint_seconds=checkpoint_seconds)
         self.assertEqual(result["status"], "complete")
         self.assertEqual(job.index, steps)

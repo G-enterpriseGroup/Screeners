@@ -262,7 +262,7 @@ class PopLabUiTests(unittest.TestCase):
                 self.assertFalse(app.exception, [repr(x) for x in app.exception])
                 self.assertEqual(fixture["interval"], timedelta(seconds=1))
                 self.assertTrue(fixture["budgets"])
-                self.assertTrue(all(budget == {"max_reads":3,"max_models":256,"seconds":1.2}
+                self.assertTrue(all(budget == {"max_reads":2,"max_models":2000,"seconds":1.2}
                                     for budget in fixture["budgets"]))
                 snapshot = app.session_state["_pop_result_snapshot"]
                 saved = copy.deepcopy(snapshot)
@@ -310,31 +310,26 @@ class PopLabUiTests(unittest.TestCase):
             self.assertTrue(all(budget == {"max_reads":2,"max_models":2000,"seconds":1.2}
                                 for budget in budgets))
 
-    def test_search_depth_starts_and_resets_deep_but_keeps_manual_ranked_choice(self) -> None:
-        def restored(vault):
-            return ui._clean_state(ui.st.session_state.get("_pop_state_"+ui._memory_key(vault))), True
-        with patch.object(ui,"_load",side_effect=restored), patch.object(ui,"_MEMORY",return_value=None):
-            app = AppTest.from_string("from src.pop_lab_ui import render_pop_lab\n"
-                                      "render_pop_lab(None,vault_key='depth-choice')\n").run(timeout=20)
-            self.assertFalse(app.exception,[repr(x) for x in app.exception])
-            self.assertEqual(app.radio(key="pop_scan_depth_0").value,"Deep")
-            settings = next(box for box in app.expander if box.label == "SCANNER SETTINGS")
-            self.assertFalse(settings.proto.expanded)
-            self.assertFalse(any(radio.key == "pop_scan_depth_0" for radio in settings.get("radio")))
-            app.radio(key="pop_scan_depth_0").set_value("Ranked").run(timeout=20)
-            app.run(timeout=20)
-            state_key = "_pop_state_" + ui._memory_key("depth-choice")
-            self.assertEqual(app.session_state[state_key]["settings"]["scan_depth"],"Deep")
-            self.assertEqual(app.radio(key="pop_scan_depth_0").value,"Ranked")
-            self.assertEqual(app.session_state[state_key]["settings"]["search_mode"],"Ranked")
-            self.assertNotIn("_pop_job",app.session_state)
-            app.button(key="pop_reset").click().run(timeout=20)
-            self.assertFalse(app.exception,[repr(x) for x in app.exception])
-            self.assertEqual(app.radio(key="pop_scan_depth_1").value,"Deep")
-            self.assertEqual(app.session_state[state_key]["settings"]["scan_depth"],"Deep")
-            self.assertEqual(app.session_state[state_key]["settings"]["search_mode"],"Deep")
+    def test_new_scans_always_use_full_coverage_including_saved_limited_preferences(self) -> None:
+        for old_depth, old_mode in (("Quick", "Deep"), ("Deep", "Ranked"), ("Deep", "Deep")):
+            with self.subTest(old_depth=old_depth, old_mode=old_mode):
+                initial = ui._clean_state({"settings":{"scan_depth":old_depth,"search_mode":old_mode}})
+                def restored(vault):
+                    return ui._clean_state(ui.st.session_state.get("_pop_state_"+ui._memory_key(vault), initial)), True
+                with patch.object(ui,"_load",side_effect=restored), patch.object(ui,"_MEMORY",return_value=None):
+                    app = AppTest.from_string("from src.pop_lab_ui import render_pop_lab\n"
+                                              "render_pop_lab(None,vault_key='full-coverage')\n").run(timeout=20)
+                    self.assertFalse(app.exception,[repr(x) for x in app.exception])
+                    self.assertFalse(any(r.label == "SEARCH DEPTH" for r in app.radio))
+                    state_key = "_pop_state_" + ui._memory_key("full-coverage")
+                    settings = app.session_state[state_key]["settings"]
+                    self.assertEqual((settings["scan_depth"],settings["search_mode"]),("Deep","Deep"))
+                    self.assertTrue(any("FULL COVERAGE // All eligible dates" in x.value for x in app.caption))
+                    app.button(key="pop_reset").click().run(timeout=20)
+                    self.assertFalse(app.exception,[repr(x) for x in app.exception])
+                    self.assertEqual(app.session_state[state_key]["settings"]["search_mode"],"Deep")
 
-    def test_quick_then_deep_resumes_saved_models_and_reads_only_deferred_chains(self) -> None:
+    def test_previously_quick_preferences_now_scan_all_dates_and_more_than_128_slots(self) -> None:
         initial = ui._clean_state({"watchlists":{"Cash-Settled Indexes":["XSP","MRUT"]},
             "selected":["XSP","MRUT"], "settings":{"min_pop":1,"min_rr":0,"max_risk":1000,"scan_depth":"Quick"}})
         def restored(vault):
@@ -345,40 +340,16 @@ class PopLabUiTests(unittest.TestCase):
             with patch.object(ui,"_load",side_effect=restored), patch.object(ui,"_MEMORY",return_value=None):
                 app = AppTest.from_string("from src.pop_lab_ui import render_pop_lab\n"
                     "from tests.test_pop_lab_ui import _quick_depth_client\n"
-                    "render_pop_lab(_quick_depth_client,vault_key='quick-deep-resume')\n").run(timeout=30)
+                    "render_pop_lab(_quick_depth_client,vault_key='full-coverage-scan')\n").run(timeout=30)
                 app.button(key="pop_run").click().run(timeout=30)
-                quick = self._complete_job(app)
-                summary = quick.summary()
-                self.assertEqual(summary["state"],"QUICK COMPLETE // LIMITED COVERAGE")
-                self.assertEqual((summary["tickers_done"],summary["limited"],summary["deferred"],summary["attempted"]),
-                                 (2,2,2,256))
-                self.assertEqual(summary["done"],0)
-                self.assertEqual(sum(call[0] == "quote" for call in client.calls),1)
-                self.assertEqual(next(call[1] for call in client.calls if call[0] == "quote"),"XSP,MRUT")
-                self.assertEqual([call[2] for call in client.calls if call[0] == "chain"],[client.expiry]*2)
-                self.assertTrue(any("QUICK //" in item.value and "Limited coverage" in item.value for item in app.caption))
-                details = next(box for box in app.expander if box.label == "DATA DETAILS / SCAN COVERAGE")
-                audit_text = " ".join(item.value for item in details.get("caption"))
-                self.assertIn("2 date cursors have remaining combinations; 2 dates deferred to Deep",audit_text)
-                self.assertIn("not an exhaustive search",audit_text)
-                saved = {ui._result_key(candidate):candidate.analysis
-                         for offset in range(0,quick.result_count(),100) for candidate in quick.query(offset=offset)}
-                self.assertTrue(saved)
-                before = list(client.calls)
-                app.radio(key="pop_scan_depth_0").set_value("Deep").run(timeout=30)
-                deep = self._complete_job(app)
-                self.assertFalse(quick.valid())
-                self.assertEqual(deep.summary()["depth"],"Deep")
-                self.assertEqual((deep.summary()["done"],deep.summary()["limited"],deep.summary()["deferred"]),(4,0,0))
-                self.assertGreater(deep.summary()["attempted"],summary["attempted"])
-                additional = client.calls[len(before):]
-                self.assertEqual({call[0] for call in additional},{"chain"})
-                self.assertEqual({(call[1],call[2]) for call in additional},
-                    {(symbol,client.expiry+timedelta(days=7)) for symbol in ("XSP","MRUT")})
-                self.assertEqual(len(additional),2)
-                completed = {ui._result_key(candidate):candidate.analysis
-                    for offset in range(0,deep.result_count(),100) for candidate in deep.query(offset=offset)}
-                self.assertTrue(all(completed[key] == analysis for key,analysis in saved.items()))
+                job = self._complete_job(app)
+                summary = job.summary()
+                self.assertEqual(summary["depth"],"Deep")
+                self.assertEqual((summary["done"],summary["limited"],summary["deferred"]),(4,0,0))
+                self.assertGreater(summary["attempted"],256)
+                self.assertEqual({(call[1],call[2]) for call in client.calls if call[0] == "chain"},
+                    {(symbol,expiry) for symbol in ("XSP","MRUT")
+                     for expiry in (client.expiry,client.expiry+timedelta(days=7))})
                 self.assertFalse(any(button.key == "pop_preview_order" for button in app.button))
         finally:
             del globals()["_quick_depth_client"]

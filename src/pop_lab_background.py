@@ -819,7 +819,7 @@ class BackgroundStore:
         if any(current.get(key) != supplied.get(key) for key in ("scope", "signature", "generation")):
             raise BackgroundError("Background job scope or generation changed; reload its status.")
 
-    def resume(self, manifest, *, depth=None, credentials=None, vaultkey=None, environment=None):
+    def resume(self, manifest, *, depth=None, credentials=None, vaultkey=None, environment=None, automatic=False):
         if credentials is not None:
             latest = self.get_manifest(manifest["job_id"], vaultkey if vaultkey is not None else "")
             if latest is None:
@@ -902,6 +902,8 @@ class BackgroundStore:
         self._update_document(index_path, reserve_resume, {"jobs": [manifest["job_id"]]})
         def restart(m):
             self._same_job(m, manifest)
+            if automatic and m.get("cancel_requested"):
+                raise BackgroundError("Automatic continuation cancelled; saved coverage is retained.")
             if m["status"] in {"queued", "discovering", "running"}:
                 raise BackgroundError("This background scan is already active.")
             update = {**m, "generation": m["generation"]+1, "status": "queued", "cancel_requested": False,
