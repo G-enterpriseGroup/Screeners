@@ -488,6 +488,28 @@ body [data-testid="stMain"] .stLinkButton > a:hover {
 }
 [data-testid="stDataFrameColumnVisibilityMenu"] input {accent-color:__RAJ_DROPDOWN_ACCENT__}
 [data-testid="stDataFrameColumnVisibilityMenu"] label svg {color:__RAJ_DROPDOWN_ACCENT__!important}
+
+/* Selected account/ticker chips share the same readable surface in every tab.
+   Dropdown descendants are orange, so a native orange chip fill hides both
+   its selected label and its remove icon unless these states are explicit. */
+body [data-testid="stMultiSelect"] :is([data-tag],[data-baseweb="tag"]) {
+    background:#171717!important;color:#f7f7f7!important;
+    -webkit-text-fill-color:#f7f7f7!important;border:1px solid __RAJ_DROPDOWN_ACCENT__!important;
+}
+body [data-testid="stMultiSelect"] :is([data-tag],[data-baseweb="tag"]) span {
+    color:#f7f7f7!important;-webkit-text-fill-color:#f7f7f7!important;
+}
+body [data-testid="stMultiSelect"] :is([data-tag],[data-baseweb="tag"]) :is(button,svg) {
+    background:transparent!important;color:#ffb261!important;
+    -webkit-text-fill-color:#ffb261!important;stroke:currentColor!important;
+}
+body [data-testid="stMultiSelect"] :is([data-tag],[data-baseweb="tag"]):hover {
+    background:#292929!important;border-color:#fff!important;
+}
+body [data-testid="stMultiSelect"] :is([data-tag],[data-baseweb="tag"]):focus-visible,
+body [data-testid="stMultiSelect"] :is([data-tag],[data-baseweb="tag"]) button:focus-visible {
+    outline:2px solid #0068ff!important;outline-offset:2px!important;
+}
 </style>
 """.replace("__RAJ_CARET_COLOR__", BB_ORANGE).replace("__RAJ_DROPDOWN_ACCENT__", BB_ORANGE)
 
