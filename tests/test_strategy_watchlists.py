@@ -15,6 +15,17 @@ from src.watchlist_sources import holding_tickers
 
 
 class StrategyWatchlistTests(unittest.TestCase):
+    def test_filters_combine_tickers_side_and_signed_bounds_without_fabricating_history(self):
+        histories = {s:pd.Series([100.] * 250) for s in ['SPY','QQQ','IWM']}
+        quotes = {'SPY':105.,'QQQ':95.,'IWM':100.}
+        symbols = ['SPY','QQQ','IWM','NEW']
+        self.assertEqual(strategy.filter_symbols(symbols,histories,quotes),symbols)
+        self.assertEqual(strategy.filter_symbols(symbols,histories,quotes,tickers='spy, qqq',side='Above'),['SPY'])
+        self.assertEqual(strategy.filter_symbols(symbols,histories,quotes,side='Below',minimum=-6,maximum=-4),['QQQ'])
+        self.assertEqual(strategy.filter_symbols(symbols,histories,quotes,minimum=0,maximum=0),['IWM'])
+        with self.assertRaises(ValueError):
+            strategy.filter_symbols(symbols,histories,quotes,minimum=5,maximum=-5)
+
     def test_primary_averages_are_first(self):
         self.assertEqual([entry[0] for entry in strategy.MOVING_AVERAGES[:2]], ["SMA 50", "SMA 200"])
 
@@ -103,6 +114,11 @@ ui.render_strategies(Client(),vault_key='test')
         app.radio(key='strategy_source').set_value('E*TRADE holdings').run()
         self.assertEqual([tab.label for tab in app.tabs], ['SMA'])
         self.assertEqual(app.multiselect(key='strategy_account_picker').value,['one'])
+        app.text_input(key='strategy_filter_tickers').set_value('QQQ').run()
+        self.assertTrue(any('No tickers match' in item.value for item in app.info))
+        app.button(key='strategy_filter_clear').click().run()
+        self.assertEqual(app.text_input(key='strategy_filter_tickers').value,'')
+        self.assertFalse(app.exception)
         app.multiselect(key='strategy_account_picker').set_value([]).run()
         app.radio(key='strategy_source').set_value('GEX').run()
         app.radio(key='strategy_source').set_value('E*TRADE holdings').run()
