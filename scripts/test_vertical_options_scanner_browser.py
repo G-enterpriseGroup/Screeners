@@ -1323,9 +1323,16 @@ def test() -> None:
                         const label=input.closest('label');
                         const track=label?.querySelector(':scope > div:first-of-type');
                         const thumb=track?.firstElementChild;
-                        if(!track||!thumb)return null;
-                        const t=getComputedStyle(track), h=getComputedStyle(thumb);
-                        const box=track.getBoundingClientRect(), dot=thumb.getBoundingClientRect();
+                        if(!track)return null;
+                        const t=getComputedStyle(track), pseudo=getComputedStyle(track,'::after');
+                        const shared=pseudo.content!=='none' && parseFloat(pseudo.width)>=5;
+                        if(!shared&&!thumb)return null;
+                        const h=shared?pseudo:getComputedStyle(thumb);
+                        const box=track.getBoundingClientRect();
+                        const dot=shared?{
+                            left:box.left+parseFloat(t.borderLeftWidth)+parseFloat(pseudo.left),
+                            width:parseFloat(pseudo.width)
+                        }:thumb.getBoundingClientRect();
                         if(box.width<10||dot.width<5||t.outlineStyle!=='solid')return null;
                         return {checked:input.checked,hover:label.matches(':hover'),
                             focus:input.matches(':focus-visible'),track:t.backgroundColor,
