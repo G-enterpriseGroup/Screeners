@@ -1,13 +1,15 @@
 # P.O.P Lab durable Actions scans
 
-The Actions worker continues on GitHub while this terminal tab or the Mac is asleep. Browser scans still require the tab to remain open. A job has a 90-minute work budget, periodically saves an encrypted SQLite checkpoint, and can resume its saved work while the same E*TRADE authorization remains valid. Quick coverage is one eligible date and 128 structural attempts per ticker; Deep retains every eligible date and supported combination within the chosen DTE range. Neither mode guarantees a qualifying trade.
+The Actions worker continues on GitHub while this terminal tab or the Mac is asleep. Browser scans require the tab to remain open. New scans always search full Deep coverage over all selected tickers, eligible returned dates and supported combinations, with no application-wide ticker/strike/combination cutoff or total time budget. They periodically save encrypted SQLite checkpoints. Previously signed Quick/Ranked requests and results retain their original, explicitly limited coverage; new scan preferences no longer offer those modes. Neither full coverage nor faster execution guarantees a qualifying trade.
+
+GitHub-hosted runners have a [six-hour job limit](https://docs.github.com/en/actions/reference/limits). The CLI checkpoints after 5.5 hours and automatically queues a fresh worker generation for the same logical scan, without resetting its results or cursor. Continuation requires a confirmed checkpoint, unchanged ownership, no cancellation and still-valid authorization. This removes the old 90-minute application stop; broker/network/storage failures and authorization expiry remain visible rather than being bypassed.
 
 Configure these dedicated values in Streamlit Secrets:
 
 - `POP_LAB_GITHUB_TOKEN`: a fine-grained token for `G-enterpriseGroup/Screeners`, with Contents read/write and Actions read/write. No other feature's token is used automatically.
 - `POP_LAB_RUNNER_KEY`: a Fernet key, generated privately with `Fernet.generate_key()`. Also save this same key as the repository's single required Actions secret, `POP_LAB_RUNNER_KEY`. Never commit or paste it into workflow inputs, logs or screenshots.
 
-Actions uses its short-lived built-in `github.token`, with Contents write and Actions read permissions. The app's dedicated dispatch token is not copied into the runner or saved as an Actions secret.
+Actions uses its short-lived built-in `github.token`, with Contents write and Actions write permissions so a checkpointed runner can dispatch its continuation. The app's dedicated dispatch token is not copied into the runner or saved as an Actions secret.
 
 Streamlit also accepts `[pop_lab] github_token` and `runner_key`. Environment variables with the uppercase names take precedence. Existing `[etrade]` consumer credentials and the currently connected session provide the per-job authorization. Reconnect normally before starting; tokens expire at midnight Eastern and cannot be extended past that boundary without login. The worker does not save or handle an E*TRADE password or one-time verification code. See the [E*TRADE OAuth lifecycle](https://developer.etrade.com/getting-started/developer-guides).
 

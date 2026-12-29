@@ -17,6 +17,7 @@ import itertools
 import hashlib
 import json
 import math
+from functools import lru_cache
 from heapq import nsmallest
 from bisect import bisect_left, bisect_right
 from collections import Counter, deque
@@ -910,12 +911,14 @@ def _deep_spec(unit: dict[str, Any], ordinal: int, *, prioritized: bool = False)
 
 
 def _deep_prefilter(name: str, quotes: tuple[Any, ...], sides: tuple[str, ...],
-                    quantities: tuple[int, ...], settings: dict[str, Any]) -> str | None:
+                    quantities: tuple[int, ...], settings: dict[str, Any], *,
+                    validated_legs: bool = False) -> str | None:
     """Only exact necessary conditions; no POP, strike-distance or rank approximation."""
-    for q in quotes:
-        reason = _deep_leg_rejection(q, settings)
-        if reason:
-            return reason
+    if not validated_legs:
+        for q in quotes:
+            reason = _deep_leg_rejection(q, settings)
+            if reason:
+                return reason
     if settings.get("assignment_free", True) and any(
         side == "SELL" and q.exercise_style != "EUROPEAN" for q, side in zip(quotes, sides)
     ):
@@ -1114,6 +1117,23 @@ def _ranked_units(units, spot: float, valuation_time: datetime, settings):
     return selected, diagnostics
 
 
+def _prepare_page(symbol, value, rows, valuation_time, settings_json, source_identity):
+    settings = json.loads(settings_json)
+    units, valid, diagnostics, contract_rejections = _deep_units(rows, value, valuation_time, settings)
+    if settings.get("search_mode") == "Ranked":
+        units, ranked_diagnostics = _ranked_units(units, value, valuation_time, settings)
+        diagnostics = [note for note in diagnostics if not note.startswith("Iron condors cover every returned")]
+        diagnostics.extend(ranked_diagnostics)
+    signature = hashlib.sha256(json.dumps((symbol, value, valuation_time.isoformat(), settings,
+        [repr(row) for row in valid]), sort_keys=True, default=str).encode()).hexdigest()
+    return units, valid, tuple(diagnostics), contract_rejections, signature
+
+
+# Reuse only identical immutable source/settings/time inputs. Eviction merely
+# rebuilds the plan; it never removes contracts, combinations or saved results.
+_cached_page = lru_cache(maxsize=4)(_prepare_page)
+
+
 def scan_page(symbol: str, spot: float, rows: Sequence[Any], valuation_time: datetime,
               settings: dict[str, Any], *, cursor: dict[str, Any] | None = None,
               max_attempts: int = 500) -> ScanPage:
@@ -1137,13 +1157,16 @@ def scan_page(symbol: str, spot: float, rows: Sequence[Any], valuation_time: dat
     ranked = search_mode == "Ranked"
     if ranked and (type(settings.get("ranked_version", 1)) is not int or settings.get("ranked_version", 1) != 1):
         raise ValueError("Unsupported ranked search version")
-    units, valid, diagnostics, contract_rejections = _deep_units(rows, value, valuation_time, settings)
-    if ranked:
-        units, ranked_diagnostics = _ranked_units(units, value, valuation_time, settings)
-        diagnostics = [note for note in diagnostics if not note.startswith("Iron condors cover every returned")]
-        diagnostics.extend(ranked_diagnostics)
-    signature = hashlib.sha256(json.dumps((symbol, value, valuation_time.isoformat(), settings,
-        [repr(row) for row in valid]), sort_keys=True, default=str).encode()).hexdigest()
+    fixed_rows = tuple(rows)
+    try:
+        hash(fixed_rows)
+        prepare = _cached_page
+    except TypeError:
+        prepare = _prepare_page
+    units, valid, notes, contract_rejections, signature = prepare(
+        symbol, value, fixed_rows, valuation_time, json.dumps(settings, sort_keys=True, default=str),
+        (valuation_time.isoformat(), tuple(repr(row) for row in fixed_rows)))
+    diagnostics = list(notes)
     cursor_version = cursor.get("version") if isinstance(cursor, dict) else 3 if ranked else 2
     if cursor is not None:
         if (not isinstance(cursor, dict) or cursor_version not in ((3,) if ranked else (1, 2)) or cursor.get("scope") != signature
@@ -1177,7 +1200,7 @@ def scan_page(symbol: str, spot: float, rows: Sequence[Any], valuation_time: dat
             rejected["Outside the selected strategy structure"] += 1
             continue
         quotes, sides, quantities = spec
-        reason = _deep_prefilter(unit["name"], quotes, sides, quantities, settings)
+        reason = _deep_prefilter(unit["name"], quotes, sides, quantities, settings, validated_legs=True)
         if reason:
             prefiltered += 1
             rejected[reason] += 1

@@ -132,8 +132,9 @@ def _failure_frames(traceback):
     return frames[-12:]
 
 
-def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=5400,
-            client_factory=ETradeClient, clock=time.monotonic, checkpoint_seconds=None):
+def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=None,
+            client_factory=ETradeClient, clock=time.monotonic, checkpoint_seconds=None,
+            handoff_seconds=None):
     """Save default progress after 5–15 active minutes, adapting to upload cost.
 
     The possible crash-replay window also includes an in-flight publication.
@@ -208,8 +209,10 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=5400,
         return {**current, **updates}
     def guard():
         nonlocal control_checked
-        if clock()-started >= budget_seconds:
+        if budget_seconds is not None and clock()-started >= budget_seconds:
             raise WorkerStop("partial", "Worker time budget reached; resume the verified checkpoint to continue.")
+        if handoff_seconds is not None and clock()-started >= handoff_seconds:
+            raise WorkerStop("partial", "Runner handoff; continuing the saved scan in a fresh worker.")
         if not recorded and datetime.fromisoformat(request["expires_at"]) <= _now():
             raise WorkerStop("partial", "E*TRADE authorization expired; saved coverage is retained.")
         if clock()-control_checked >= 5:
@@ -367,6 +370,22 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=5400,
     return manifest
 
 
+def run_continuous_job(store, job_id):
+    """Continue one logical scan across hosted runner windows without a total deadline."""
+    manifest = run_job(store, job_id, handoff_seconds=5.5 * 3600)
+    if (manifest.get("status") == "partial" and not manifest.get("publication_failed")
+            and manifest.get("checkpoint") and not manifest.get("cancel_requested")
+            and manifest.get("error") == "Runner handoff; continuing the saved scan in a fresh worker."):
+        try:
+            manifest = store.resume(manifest, automatic=True)
+        except BackgroundError:
+            latest = store.get_manifest(job_id)
+            if not latest or not latest.get("cancel_requested"):
+                raise
+            manifest = latest
+    return manifest
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--job-id", required=True)
@@ -375,7 +394,7 @@ def main():
         config = BackgroundConfig.from_runtime({})
         if config is None:
             raise BackgroundError("Configure the dedicated P.O.P Actions secrets first.")
-        manifest = run_job(BackgroundStore(config, rate_wait=True), args.job_id)
+        manifest = run_continuous_job(BackgroundStore(config, rate_wait=True), args.job_id)
         print("P.O.P background scan: " + manifest["status"] + ". See sanitized scan.log.txt artifact.")
         return 1 if manifest["status"] == "failed" or manifest.get("publication_failed") else 0
     except Exception as exc:

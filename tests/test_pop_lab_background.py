@@ -71,6 +71,18 @@ def credentials():
 
 
 class BackgroundTests(unittest.TestCase):
+    def test_automatic_runner_continuation_does_not_override_concurrent_cancel(self):
+        store, http = fixture()
+        manifest = store.submit(["XSP"], SETTINGS, credentials(), "owner")
+        cancelled = store.cancel(manifest)
+        dispatches = sum(path.endswith("/dispatches") for _,path,_ in http.calls)
+        with self.assertRaisesRegex(BackgroundError,"Automatic continuation cancelled"):
+            store.resume(manifest, automatic=True)
+        latest = store.get_manifest(manifest["job_id"])
+        self.assertEqual(latest["generation"],cancelled["generation"])
+        self.assertTrue(latest["cancel_requested"])
+        self.assertEqual(sum(path.endswith("/dispatches") for _,path,_ in http.calls),dispatches)
+
     def test_transient_github_get_recovers_without_changing_request_or_etag(self):
         store, http = fixture()
         calls = []

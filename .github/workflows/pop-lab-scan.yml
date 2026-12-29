@@ -9,7 +9,7 @@ on:
         type: string
 permissions:
   contents: write
-  actions: read
+  actions: write
 concurrency:
   group: pop-lab-market-research
   cancel-in-progress: false
@@ -17,7 +17,7 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 100
+    timeout-minutes: 360
     env:
       POP_LAB_GITHUB_TOKEN: ${{ github.token }}
       POP_LAB_RUNNER_KEY: ${{ secrets.POP_LAB_RUNNER_KEY }}
