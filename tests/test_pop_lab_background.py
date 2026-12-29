@@ -1022,6 +1022,32 @@ class RecordedComparisonTests(unittest.TestCase):
 class CheckpointStorageTests(unittest.TestCase):
     """Chunk storage tests use real SQLite and an in-memory Contents API only."""
 
+    def test_larger_checkpoints_reduce_uploads_and_restore_old_one_mib_chunks(self):
+        path = Path(self.directory.name)/"compatibility.sqlite"
+        path.write_bytes(os.urandom(8*1024*1024+731))
+        prefix = "pop-lab/v1/checkpoints/chunks/"
+        with patch("src.pop_lab_background._CHECKPOINT_CHUNK_BYTES",1024*1024):
+            legacy = self.store._publish_sqlite_checkpoint(path)
+        old_puts = sum(p.startswith(prefix) for p in self.http.put_paths)
+        self.assertEqual(old_puts,9)
+        # A fresh reader must accept the existing 1 MiB descriptor unchanged.
+        reader = BackgroundStore(self.store.config,self.http)
+        old_copy = Path(self.directory.name)/"old-restored.sqlite"
+        reader._restore_sqlite_checkpoint(legacy,old_copy)
+        self.assertEqual(self.digest(path),self.digest(old_copy))
+        current = self.store._publish_sqlite_checkpoint(path)
+        new_puts = sum(p.startswith(prefix) for p in self.http.put_paths)-old_puts
+        self.assertLessEqual(new_puts,3)
+        self.assertEqual(current["chunk_bytes"],4*1024*1024)
+        self.assertEqual(len(current["chunks"]),3)
+        new_copy = Path(self.directory.name)/"new-restored.sqlite"
+        reader._restore_sqlite_checkpoint(current,new_copy)
+        self.assertEqual(self.digest(path),self.digest(new_copy))
+        self.assertLess(max(self.http.put_sizes),11_000_000)
+        # A declared arbitrary block size must not relax size/count validation.
+        with self.assertRaises(ValueError):
+            reader._restore_sqlite_checkpoint({**current,"chunk_bytes":2*1024*1024},new_copy)
+
     class GitHub(MemoryGitHub):
         def __init__(self):
             super().__init__()
@@ -1092,8 +1118,8 @@ class CheckpointStorageTests(unittest.TestCase):
         descriptor = parent["sqlite"]
         self.assertGreater(descriptor["bytes"], 36_000_000)
         self.assertEqual(descriptor["format"], "pop-lab-sqlite-chunks-v1")
-        self.assertGreater(len(descriptor["chunks"]), 35)
-        self.assertLess(max(self.http.put_sizes), 3_000_000)
+        self.assertGreater(len(descriptor["chunks"]), 8)
+        self.assertLess(max(self.http.put_sizes), 11_000_000)
         restored = self.track(self.store.restore_job(saved))
         self.assertEqual(self.digest(restored.path), descriptor["sha256"])
         with job._connect() as before, restored._connect() as after:
@@ -1115,7 +1141,7 @@ class CheckpointStorageTests(unittest.TestCase):
         self.assertLessEqual(changed, 4)
         changed_parent = self.store.load_document(self.store._job_path(saved["job_id"], saved["checkpoint"]))
         self.assertEqual(self.digest(self.track(self.store.restore_job(saved)).path), changed_parent["sqlite"]["sha256"])
-        self.assertLess(max(self.http.put_sizes), 3_000_000)
+        self.assertLess(max(self.http.put_sizes), 11_000_000)
 
     def test_direct_chunk_roundtrip_is_exact_and_fresh_store_verifies_existing_objects(self):
         import base64
@@ -1163,7 +1189,7 @@ class CheckpointStorageTests(unittest.TestCase):
         self.assertEqual(self.track(self.store.restore_recorded_source(saved, saved["scope"])).query(), job.query())
 
     def test_descriptor_order_path_size_hash_and_truncation_are_rejected(self):
-        saved, _ = self.saved(blocks=3)
+        saved, _ = self.saved(blocks=5)
         parent_path = self.store._job_path(saved["job_id"], saved["checkpoint"])
         original = self.store.load_document(parent_path)
         def wrong_path(value): value["chunks"][0]["path"] = "pop-lab/v1/checkpoints/chunks/"+"0"*64+".enc"
@@ -1186,14 +1212,14 @@ class CheckpointStorageTests(unittest.TestCase):
         import base64
         import zlib
         path = Path(self.directory.name)/"source.sqlite"
-        path.write_bytes(os.urandom(1024*1024+9))
+        path.write_bytes(os.urandom(4*1024*1024+9))
         descriptor = self.store._publish_sqlite_checkpoint(path)
         pointer = descriptor["chunks"][0]["path"]
         original = self.store.load_document(pointer)
         modifications = [lambda d: d.update(content=d["content"][:-4]),
             lambda d: d.update(content=base64.b64encode(base64.b64decode(d["content"])+b"trailing").decode()),
-            lambda d: d.update(content=base64.b64encode(zlib.compress(b"x"*(1024*1024+1))).decode()),
-            lambda d: d.update(content=base64.b64encode(zlib.compress(b"x"*(1024*1024))).decode()),
+            lambda d: d.update(content=base64.b64encode(zlib.compress(b"x"*(4*1024*1024+1))).decode()),
+            lambda d: d.update(content=base64.b64encode(zlib.compress(b"x"*(4*1024*1024))).decode()),
             lambda d: d.update(sha256="0"*64), lambda d: d.update(bytes=True)]
         for change in modifications:
             with self.subTest(change=change):
@@ -1232,7 +1258,7 @@ class CheckpointStorageTests(unittest.TestCase):
         ensure = self.store._ensure_sqlite_chunk
         def bounded_chunk(path, raw, digest):
             sizes.append(len(raw))
-            self.assertLessEqual(len(raw), 1024*1024)
+            self.assertLessEqual(len(raw), 4*1024*1024)
             return ensure(path, raw, digest)
         with patch.object(Path, "read_bytes", side_effect=AssertionError("Whole-file reads are forbidden")), \
              patch.object(self.store, "_ensure_sqlite_chunk", side_effect=bounded_chunk):
@@ -1242,10 +1268,10 @@ class CheckpointStorageTests(unittest.TestCase):
             self.assertEqual(self.digest(restored.path), descriptor["sha256"])
         self.assertGreater(descriptor["bytes"], 150_000_000)
         self.assertLess(descriptor["bytes"], 512*1024*1024)
-        self.assertEqual(descriptor["chunk_bytes"], 1024*1024)
-        self.assertEqual(len(descriptor["chunks"]), (descriptor["bytes"]+1024*1024-1)//(1024*1024))
-        self.assertEqual(max(sizes), 1024*1024)
-        self.assertLess(max(self.http.put_sizes), 3_000_000)
+        self.assertEqual(descriptor["chunk_bytes"], 4*1024*1024)
+        self.assertEqual(len(descriptor["chunks"]), (descriptor["bytes"]+4*1024*1024-1)//(4*1024*1024))
+        self.assertEqual(max(sizes), 4*1024*1024)
+        self.assertLess(max(self.http.put_sizes), 11_000_000)
         for key in ("job_id", "settings", "symbols", "signature", "scan_signature"):
             self.assertEqual(updated[key], saved[key])
         self.assertEqual(restored.signature(), job.signature())
@@ -1295,7 +1321,7 @@ class CheckpointStorageTests(unittest.TestCase):
         previous = self.store.load_document(self.store._job_path(saved["job_id"], saved["checkpoint"]))
         with job._connect() as connection:
             connection.execute("CREATE TABLE synthetic_checkpoint_noise(payload BLOB)")
-            connection.execute("INSERT INTO synthetic_checkpoint_noise VALUES (?)", (os.urandom(3*1024*1024),))
+            connection.execute("INSERT INTO synthetic_checkpoint_noise VALUES (?)", (os.urandom(5*1024*1024),))
         ensure = self.store._ensure_sqlite_chunk
         published = []
         def fail_second(path, raw, digest):

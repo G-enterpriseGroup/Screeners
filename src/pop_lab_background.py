@@ -35,7 +35,8 @@ _MAX_DOCUMENT = 45_000_000
 _PREFIX = "pop-lab/v1/"
 _RAW_PREFIX = _PREFIX + "raw/"
 _RAW_LIMIT = 16 * 1024 * 1024
-_CHECKPOINT_CHUNK_BYTES = 1024 * 1024
+_LEGACY_CHECKPOINT_CHUNK_BYTES = 1024 * 1024
+_CHECKPOINT_CHUNK_BYTES = 4 * 1024 * 1024
 _CHECKPOINT_SQLITE_LIMIT = 512 * 1024 * 1024
 _CHECKPOINT_CHUNK_PREFIX = _PREFIX + "checkpoints/chunks/"
 ENGINE_SCHEMA = 2
@@ -1024,13 +1025,14 @@ class BackgroundStore:
             if not isinstance(value, dict) or value.get("format") != "pop-lab-sqlite-chunks-v1":
                 raise ValueError
             size, digest, chunks = value.get("bytes"), value.get("sha256"), value.get("chunks")
+            chunk_bytes = value.get("chunk_bytes")
             if (type(size) is not int or not 0 < size <= _CHECKPOINT_SQLITE_LIMIT
-                    or type(value.get("chunk_bytes")) is not int or value["chunk_bytes"] != _CHECKPOINT_CHUNK_BYTES
+                    or type(chunk_bytes) is not int or chunk_bytes not in {_LEGACY_CHECKPOINT_CHUNK_BYTES, _CHECKPOINT_CHUNK_BYTES}
                     or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
-                    or not isinstance(chunks, list) or len(chunks) != (size+_CHECKPOINT_CHUNK_BYTES-1)//_CHECKPOINT_CHUNK_BYTES):
+                    or not isinstance(chunks, list) or len(chunks) != (size+chunk_bytes-1)//chunk_bytes):
                 raise ValueError
             for index, chunk in enumerate(chunks):
-                expected_size = min(_CHECKPOINT_CHUNK_BYTES, size-index*_CHECKPOINT_CHUNK_BYTES)
+                expected_size = min(chunk_bytes, size-index*chunk_bytes)
                 if not isinstance(chunk, dict):
                     raise ValueError
                 chunk_digest = chunk.get("sha256")
