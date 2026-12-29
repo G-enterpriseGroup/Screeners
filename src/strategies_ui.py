@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
-import html
 import math
-import re
 import time
+from pathlib import Path
 from typing import Any
 
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 import yfinance as yf
 
 from src.watchlist_sources import gex_tickers, holding_tickers
+from src.pop_lab_universe import universe_watchlists
+
+CATEGORY_WATCHLISTS = universe_watchlists()
 
 
 MOVING_AVERAGES = (
@@ -59,56 +62,34 @@ def average_values(close: pd.Series, price: float | None = None) -> dict[str, An
     return result
 
 
-def filter_symbols(symbols, histories, quotes, *, tickers="", average="SMA 50",
-                   side="All", minimum=None, maximum=None):
-    if minimum is not None and maximum is not None and minimum > maximum:
-        raise ValueError("Minimum distance must be less than or equal to maximum distance.")
-    wanted = {s.upper() for s in re.split(r"[,;\s]+", tickers.strip()) if s}
-    constrained = side != "All" or minimum is not None or maximum is not None
-    result = []
-    for symbol in symbols:
-        if wanted and symbol.upper() not in wanted:
-            continue
-        if constrained:
-            distance = average_values(histories.get(symbol, pd.Series(dtype=float)), quotes.get(symbol))[average + " %"]
-            if distance is None or not math.isfinite(distance):
-                continue
-            if side == "Above" and distance <= 0 or side == "Below" and distance >= 0:
-                continue
-            if minimum is not None and distance < minimum or maximum is not None and distance > maximum:
-                continue
-        result.append(symbol)
-    return result
+_GRID = components.declare_component(
+    "raj_strategy_ma_grid_v1", path=str(Path(__file__).parent / "components" / "strategy_ma_grid_v1"))
 
 
-def _clear_filters():
-    for key, value in {"strategy_filter_tickers":"", "strategy_filter_average":"SMA 50",
-                       "strategy_filter_side":"All", "strategy_filter_min":None,
-                       "strategy_filter_max":None}.items():
-        st.session_state[key] = value
-
-
-def _render_table(symbols: list[str], histories: dict[str, pd.Series], quotes: dict[str, float]) -> None:
-    headers = '<th scope="col">TICKER</th><th scope="col">PRICE</th><th scope="col">DAILY DATA</th>'
-    for label, _, _, explanation in MOVING_AVERAGES:
-        tip = html.escape(explanation + " Distance = (price / moving average − 1) × 100. Positive is above; negative is below. These are references, not trade signals.", quote=True)
-        headers += f'<th scope="col">{label} <abbr title="{tip}" tabindex="0" aria-label="{tip}">?</abbr><br>VALUE / DISTANCE</th>'
+def table_rows(symbols, histories, quotes):
     rows = []
     for symbol in symbols:
         close = histories.get(symbol, pd.Series(dtype=float))
         values = average_values(close, quotes.get(symbol))
-        price = values["Price"]
-        source = "E*TRADE last" if symbol in quotes else "Daily close"
-        stamp = str(close.index[-1].date()) if len(close) else "Unavailable"
-        cells = f'<th scope="row">{html.escape(symbol)}</th><td>{price:,.2f}<br><small>{source}</small></td>' if price is not None else f'<th scope="row">{html.escape(symbol)}</th><td>—</td>'
-        cells += f'<td>{stamp}</td>'
-        for label, _, _, _ in MOVING_AVERAGES:
-            value, distance = values[label], values[label + " %"]
-            color = "#4af6c3" if distance is not None and distance >= 0 else "#ff433d"
-            cells += (f'<td>{value:,.2f}<br><span style="color:{color}">{distance:+.2f}%</span></td>'
-                      if value is not None else '<td>—<br><small>Insufficient history</small></td>')
-        rows.append('<tr>' + cells + '</tr>')
-    st.html('<style>.strategy-ma{overflow-x:auto}.strategy-ma table{width:100%;border-collapse:collapse;font:12px "Courier New",monospace}.strategy-ma th,.strategy-ma td{padding:7px;border:1px solid #333;text-align:right;white-space:nowrap}.strategy-ma thead th{background:#fb8b1e;color:#000}.strategy-ma tbody th{text-align:left}.strategy-ma abbr{cursor:help;text-decoration:none;border:1px solid currentColor;border-radius:50%;padding:0 4px}.strategy-ma small{font-size:10px}</style><div class="strategy-ma"><table><thead><tr>' + headers + '</tr></thead><tbody>' + ''.join(rows) + '</tbody></table></div>')
+        def finite(value):
+            return value if value is not None and math.isfinite(value) else None
+        rows.append({"ticker":symbol, "price":finite(values["Price"]),
+                     "date":str(close.index[-1].date()) if len(close) else None,
+                     "source":"E*TRADE last" if symbol in quotes else "Daily close",
+                     "averages":{label:{"value":finite(values[label]), "distance":finite(values[label + " %"])}
+                                 for label, _, _, _ in MOVING_AVERAGES}})
+    return rows
+
+
+def _render_table(symbols, histories, quotes, *, scope):
+    columns = [{"key":"ticker", "label":"TICKER", "kind":"text"},
+               {"key":"price", "label":"PRICE", "kind":"number"},
+               {"key":"date", "label":"DAILY DATA", "kind":"text"}]
+    columns += [{"key":label,"label":label,"kind":"ma","help":explanation +
+                 " Distance = (price / moving average − 1) × 100. Positive is above; negative is below."}
+                for label, _, _, explanation in MOVING_AVERAGES]
+    _GRID(rows=table_rows(symbols,histories,quotes), columns=columns,
+          scope=scope + ":" + ",".join(symbols), key="strategy_ma_grid", default=None)
 
 
 def render_strategies(client: Any, *, vault_key: str = "") -> None:
@@ -119,11 +100,11 @@ def render_strategies(client: Any, *, vault_key: str = "") -> None:
 
 def _render_sma_watchlists(client: Any, *, vault_key: str = "") -> None:
     with st.container(key="strategies"):
-        source = st.radio("WATCHLIST", ("GEX", "E*TRADE holdings"), horizontal=True, key="strategy_source")
+        source = st.selectbox("WATCHLIST / CATEGORY", ("GEX", "E*TRADE holdings", *CATEGORY_WATCHLISTS), key="strategy_source")
         refresh = st.button("REFRESH WATCHLIST / PRICES", key="strategy_refresh")
         if refresh:
             st.session_state["_strategy_price_revision"] = int(st.session_state.get("_strategy_price_revision", 0)) + 1
-        symbols = gex_tickers()
+        symbols = gex_tickers() if source == "GEX" else list(CATEGORY_WATCHLISTS.get(source, []))
         if source == "E*TRADE holdings":
             if client is None or getattr(client, "is_offline", False) or getattr(client, "is_public", False):
                 st.info("Connect E*TRADE to load an account's holdings watchlist.")
@@ -178,26 +159,5 @@ def _render_sma_watchlists(client: Any, *, vault_key: str = "") -> None:
                                 quotes[quote["symbol"]] = quote["last"]
                     except Exception:
                         pass  # Daily close is explicitly labeled for each fallback row.
-        with st.expander("FILTER SMA WATCHLIST", expanded=False):
-            first = st.columns((2, 1, 1), gap="small")
-            tickers = first[0].text_input("TICKER FILTER", key="strategy_filter_tickers",
-                help="Exact tickers separated by commas or spaces. Leave blank for all tickers.")
-            average = first[1].selectbox("MOVING AVERAGE", [entry[0] for entry in MOVING_AVERAGES], key="strategy_filter_average")
-            side = first[2].selectbox("PRICE VS AVERAGE", ["All", "Above", "Below"], key="strategy_filter_side")
-            bounds = st.columns((1, 1, 1), gap="small", vertical_alignment="bottom")
-            minimum = bounds[0].number_input("MIN DISTANCE %", value=None, step=0.5, key="strategy_filter_min",
-                help="Signed percentage: negative is below the selected average. Blank means no minimum.")
-            maximum = bounds[1].number_input("MAX DISTANCE %", value=None, step=0.5, key="strategy_filter_max",
-                help="Blank means no maximum. Bounds apply to the selected moving average.")
-            bounds[2].button("CLEAR FILTERS", on_click=_clear_filters, key="strategy_filter_clear")
-        try:
-            shown = filter_symbols(symbols, histories, quotes, tickers=tickers, average=average,
-                                   side=side, minimum=minimum, maximum=maximum)
-        except ValueError as exc:
-            st.warning(str(exc))
-            return
-        st.caption(f"Showing {len(shown)} of {len(symbols)} tickers")
-        if not shown:
-            st.info("No tickers match these filters. Clear or adjust the filters to see more rows.")
-        _render_table(shown, histories, quotes)
+        _render_table(symbols, histories, quotes, scope=source)
         st.caption("Daily history: Yahoo adjusted prices, cached up to 5 minutes. E*TRADE last prices may be delayed; unavailable quotes fall back to the dated daily close. Averages require their full observation window.")

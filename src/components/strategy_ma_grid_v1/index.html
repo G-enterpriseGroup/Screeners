@@ -1,0 +1,78 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+*{box-sizing:border-box}body{margin:0;background:#000;color:#fb8b1e;font:12px "Courier New",monospace}
+button,input,select{font:inherit}button{cursor:pointer}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid #0068ff;outline-offset:2px}
+#bar{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:4px 0}button.action{background:#0068ff;color:#fff;border:1px solid #66adff;padding:5px 8px;border-radius:4px}
+#viewport{overflow:auto;max-height:560px}table{width:100%;min-width:1020px;border-collapse:separate;border-spacing:0;table-layout:fixed}
+th,td{border-right:1px solid #333;border-bottom:1px solid #333;padding:6px;text-align:right;white-space:nowrap}th{position:sticky;top:0;background:#fb8b1e;color:#000;z-index:1;padding:0}th:first-child,td:first-child{text-align:left;width:90px}th:nth-child(3){width:108px}
+.heading{display:flex;align-items:center}.filter{flex:1;min-width:0;text-align:left;border:0;background:transparent;color:#000;font-weight:bold;padding:7px 4px}.filter.active,.sort.active{background:#c96c0c}.sort{border:0;border-left:1px solid #c96c0c;background:transparent;color:#000;padding:7px 4px}.hint{cursor:help;padding:2px 4px;margin-right:2px;border:1px solid #000;border-radius:50%}small{font-size:10px}.up{color:#4af6c3}.down{color:#ff433d}
+#panel{position:absolute;z-index:4;width:280px;max-width:calc(100vw - 8px);background:#111;color:#fb8b1e;border:1px solid #fb8b1e;padding:10px;box-shadow:0 5px 15px #000}#panel[hidden]{display:none}#panel label{display:block;margin:8px 0 3px}input,select{width:100%;background:#444;color:#fff;border:1px solid #fb8b1e;padding:5px;caret-color:#fb8b1e}#panel h3{margin:0 0 8px;font-size:13px}#actions{display:flex;flex-wrap:wrap;gap:5px;margin-top:10px}#error{color:#ff433d;min-height:15px}#empty{padding:12px;border:1px solid #333}#empty[hidden]{display:none}
+</style></head><body>
+<div id="bar"><span id="count" role="status"></span><button id="reset" class="action">CLEAR ALL FILTERS / SORT</button></div>
+<div id="viewport"><table aria-label="SMA watchlist with column filters and sorting"><thead><tr id="headers"></tr></thead><tbody id="rows"></tbody></table></div><div id="empty" hidden>No tickers match the column filters.</div>
+<section id="panel" role="dialog" aria-label="Column filter and sort" hidden></section>
+<script>
+/* MODEL START */
+function cellValue(row,column,metric){return column.kind==='ma'?(row.averages[column.key]||{})[metric||'distance']:row[column.key];}
+function valid(value){return value!==null&&value!==undefined&&value!=='';}
+function filterRows(rows,columns,rules,sort){
+  const selected=rows.filter(row=>columns.every(column=>{
+    const rule=rules[column.key];if(!rule)return true;
+    const value=cellValue(row,column,rule.metric);
+    if(column.kind==='text')return String(value||'').toUpperCase().includes((rule.text||'').toUpperCase());
+    if(rule.min===null&&rule.max===null)return true;
+    return valid(value)&&(rule.min===null||value>=rule.min)&&(rule.max===null||value<=rule.max);
+  }));
+  if(!sort)return selected;
+  const column=columns.find(c=>c.key===sort.key);if(!column)return selected;
+  return selected.map((row,index)=>({row,index})).sort((a,b)=>{
+    const av=cellValue(a.row,column,sort.metric),bv=cellValue(b.row,column,sort.metric);
+    if(!valid(av)||!valid(bv))return valid(av)?-1:valid(bv)?1:a.index-b.index;
+    const order=typeof av==='number'?av-bv:String(av).localeCompare(String(bv));
+    return (sort.direction==='desc'?-order:order)||a.index-b.index;
+  }).map(item=>item.row);
+}
+/* MODEL END */
+const headers=document.getElementById('headers'),body=document.getElementById('rows'),panel=document.getElementById('panel');
+let model={rows:[],columns:[]},scope=null,rules={},sort=null,opener=null;
+function post(type,extra){parent.postMessage(Object.assign({isStreamlitMessage:true,type},extra),'*');}
+function size(){post('streamlit:setFrameHeight',{height:Math.ceil(Math.max(document.body.scrollHeight,panel.hidden?0:panel.offsetTop+panel.offsetHeight)+4)});}
+function el(tag,text){const n=document.createElement(tag);if(text!==undefined)n.textContent=text;return n;}
+function number(value){return valid(value)?Number(value).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}):'—';}
+function close(){panel.hidden=true;if(opener)opener.focus();size();}
+function draw(){
+  const rows=filterRows(model.rows,model.columns,rules,sort);body.replaceChildren();
+  document.getElementById('count').textContent=`Showing ${rows.length} of ${model.rows.length} tickers`;
+  document.getElementById('empty').hidden=rows.length!==0;
+  for(const row of rows){const tr=el('tr');for(const c of model.columns){const td=el('td');
+    if(c.kind==='ma'){const a=row.averages[c.key]||{};td.append(el('div',number(a.value)));const d=el('div',valid(a.distance)?`${a.distance>=0?'+':''}${a.distance.toFixed(2)}%`:'Insufficient history');d.className=a.distance>=0?'up':'down';td.append(d);}
+    else if(c.key==='price'){td.append(el('div',number(row.price)),el('small',row.source));}
+    else td.textContent=row[c.key]||'—';tr.append(td);
+  }body.append(tr);}
+  for(const th of headers.children){const key=th.dataset.key;th.querySelector('.filter').classList.toggle('active',!!rules[key]);const b=th.querySelector('.sort');b.classList.toggle('active',sort?.key===key);b.textContent=sort?.key===key?(sort.direction==='asc'?'↑':'↓'):'↕';th.setAttribute('aria-sort',sort?.key===key?(sort.direction==='asc'?'ascending':'descending'):'none');}
+  size();
+}
+function open(column,button){
+  opener=button;panel.replaceChildren(el('h3',column.label+' — FILTER / SORT'));const prior=rules[column.key]||{};
+  let metric=null,text=null,min=null,max=null;
+  function field(name,input){const l=el('label',name);input.setAttribute('aria-label',name);panel.append(l,input);return input;}
+  if(column.kind==='ma'){metric=el('select');for(const [value,label]of [['distance','Distance %'],['value','Average value']]){const o=el('option',label);o.value=value;metric.append(o);}metric.value=prior.metric||'distance';field('Filter / sort by',metric);}
+  if(column.kind==='text'){text=field('Contains',el('input'));text.value=prior.text||'';}
+  else{min=el('input');max=el('input');for(const n of [min,max]){n.type='number';n.step='any';}min.value=prior.min??'';max.value=prior.max??'';field('Minimum',min);field('Maximum',max);}
+  const error=el('div');error.id='error';error.setAttribute('role','alert');panel.append(error);
+  const actions=el('div');actions.id='actions';
+  function buttonAction(label,fn){const b=el('button',label);b.className='action';b.onclick=fn;actions.append(b);}
+  function apply(){const rule={metric:metric?.value||null};if(text){rule.text=text.value.trim();if(!rule.text)delete rules[column.key];else rules[column.key]=rule;}
+    else{rule.min=min.value===''?null:Number(min.value);rule.max=max.value===''?null:Number(max.value);if(!min.validity.valid||!max.validity.valid||rule.min!==null&&!Number.isFinite(rule.min)||rule.max!==null&&!Number.isFinite(rule.max)){error.textContent='Enter a valid number.';return false;}if(rule.min!==null&&rule.max!==null&&rule.min>rule.max){error.textContent='Minimum must not exceed maximum.';return false;}if(rule.min===null&&rule.max===null)delete rules[column.key];else rules[column.key]=rule;}return true;}
+  buttonAction('APPLY',()=>{if(apply()){close();draw();}});
+  buttonAction('CLEAR COLUMN',()=>{delete rules[column.key];if(sort?.key===column.key)sort=null;close();draw();});
+  for(const [direction,label]of [['asc','SORT ↑'],['desc','SORT ↓']])buttonAction(label,()=>{if(apply()){sort={key:column.key,metric:metric?.value||null,direction};close();draw();}});
+  panel.append(actions);panel.hidden=false;const rect=button.getBoundingClientRect();panel.style.left=Math.max(4,Math.min(rect.left,innerWidth-panel.offsetWidth-4))+'px';panel.style.top=(rect.bottom+scrollY+3)+'px';(text||min).focus();size();
+}
+function build(){headers.replaceChildren();for(const c of model.columns){const th=el('th');th.dataset.key=c.key;const row=el('div');row.className='heading';const filter=el('button',c.label+' ▾');filter.className='filter';filter.setAttribute('aria-label','Filter '+c.label);filter.setAttribute('aria-haspopup','dialog');filter.onclick=()=>open(c,filter);
+  const b=el('button','↕');b.className='sort';b.setAttribute('aria-label','Sort '+c.label);b.title='Sort '+c.label+(c.kind==='ma'?' by distance %':'');b.onclick=()=>{sort={key:c.key,metric:c.kind==='ma'?'distance':null,direction:sort?.key===c.key&&sort.direction==='asc'?'desc':'asc'};draw();};row.append(filter,b);if(c.help){const h=el('abbr','?');h.className='hint';h.title=c.help;h.tabIndex=0;row.append(h);}th.append(row);headers.append(th);}}
+document.getElementById('reset').onclick=()=>{rules={};sort=null;close();draw();};
+document.addEventListener('keydown',e=>{if(e.key==='Escape')close();if(e.key==='Enter'&&!panel.hidden&&e.target.tagName==='INPUT'){e.preventDefault();panel.querySelector('#actions button').click();}});
+document.addEventListener('click',e=>{if(!panel.hidden&&!panel.contains(e.target)&&!headers.contains(e.target))close();});
+addEventListener('message',event=>{if(event.source!==parent||event.data.type!=='streamlit:render')return;const args=event.data.args;if(scope!==args.scope){rules={};sort=null;panel.hidden=true;scope=args.scope;}model=args;build();draw();});
+new ResizeObserver(size).observe(document.body);post('streamlit:componentReady',{apiVersion:1});
+</script></body></html>
