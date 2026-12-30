@@ -1172,6 +1172,104 @@ class CheckpointStorageTests(unittest.TestCase):
         self.assertEqual(len(self.http.get_paths), reads)
         self.assertEqual(len(self.http.put_paths), puts)
 
+    def test_chunk_cache_retains_a_complete_snapshot_above_2048_objects(self):
+        path=Path(self.directory.name)/"many-chunks.sqlite"
+        path.write_bytes(os.urandom(2050*4096))
+        restored=Path(self.directory.name)/"many-chunks-restored.sqlite"
+        with patch("src.pop_lab_background._CHECKPOINT_CHUNK_BYTES",4096):
+            descriptor=self.store._publish_sqlite_checkpoint(path)
+            reader=BackgroundStore(self.store.config,self.http)
+            reader._restore_sqlite_checkpoint(descriptor,restored)
+            self.assertEqual(len(reader._verified_checkpoint_chunks),2050)
+            before=len(self.http.calls)
+            self.assertEqual(reader._publish_sqlite_checkpoint(restored),descriptor)
+            self.assertEqual(len(self.http.calls),before)
+            with restored.open("r+b") as stream:
+                stream.seek(1025*4096);value=stream.read(1)
+                stream.seek(1025*4096);stream.write(bytes([value[0]^1]))
+            with patch.object(reader,"_ensure_sqlite_chunk",wraps=reader._ensure_sqlite_chunk) as ensure:
+                changed=reader._publish_sqlite_checkpoint(restored)
+                self.assertEqual(ensure.call_count,1)
+            self.assertEqual(len(reader._verified_checkpoint_chunks),2050)
+            self.assertEqual(changed["sha256"],self.digest(restored))
+            previous=reader._verified_checkpoint_chunks
+            for index in (0,1900):
+                with restored.open("r+b") as stream:
+                    stream.seek(index*4096);value=stream.read(1)
+                    stream.seek(index*4096);stream.write(bytes([value[0]^1]))
+            ensure=reader._ensure_sqlite_chunk
+            calls=[]
+            def interrupted(path,raw,digest):
+                calls.append(digest)
+                if len(calls)==2: raise BackgroundError("middle publication interrupted")
+                return ensure(path,raw,digest)
+            with patch.object(reader,"_ensure_sqlite_chunk",side_effect=interrupted):
+                with self.assertRaisesRegex(BackgroundError,"middle publication"):
+                    reader._publish_sqlite_checkpoint(restored)
+            self.assertIs(reader._verified_checkpoint_chunks,previous)
+            with self.assertRaises(ValueError):
+                reader._restore_sqlite_checkpoint({**changed,"sha256":"0"*64},path)
+            self.assertIs(reader._verified_checkpoint_chunks,previous)
+
+    def test_bundle_cache_and_pointers_retain_only_the_complete_large_snapshot(self):
+        path=Path(self.directory.name)/"many-bundles.sqlite"
+        path.write_bytes(os.urandom(2050*2*4096))
+        restored=Path(self.directory.name)/"many-bundles-restored.sqlite"
+        with patch("src.pop_lab_background._CHECKPOINT_CHUNK_BYTES",4096):
+            descriptor=self.store._publish_sqlite_bundles(path)
+            reader=BackgroundStore(self.store.config,self.http)
+            reader._restore_sqlite_checkpoint(descriptor,restored)
+            self.assertEqual(len(reader._verified_checkpoint_bundles),2050)
+            self.assertEqual(len(reader._checkpoint_bundle_pointers),2050)
+            before=len(self.http.calls)
+            with patch("src.pop_lab_background.zlib.compress",side_effect=AssertionError("Unchanged blocks must not recompress")):
+                self.assertEqual(reader._publish_sqlite_bundles(restored),descriptor)
+            self.assertEqual(len(self.http.calls),before)
+            with restored.open("r+b") as stream:
+                stream.seek(2100*4096);value=stream.read(1)
+                stream.seek(2100*4096);stream.write(bytes([value[0]^1]))
+            with patch.object(reader,"_ensure_sqlite_bundle",wraps=reader._ensure_sqlite_bundle) as ensure:
+                changed=reader._publish_sqlite_bundles(restored)
+                self.assertEqual(ensure.call_count,1)
+            self.assertEqual(changed["sha256"],self.digest(restored))
+            self.assertEqual(len(reader._verified_checkpoint_bundles),2050)
+            self.assertEqual(len(reader._checkpoint_bundle_pointers),2050)
+            previous=(reader._verified_checkpoint_bundles,reader._checkpoint_bundle_pointers)
+            for index in (0,3000):
+                with restored.open("r+b") as stream:
+                    stream.seek(index*4096);value=stream.read(1)
+                    stream.seek(index*4096);stream.write(bytes([value[0]^1]))
+            ensure=reader._ensure_sqlite_bundle
+            calls=[]
+            def interrupted(path,data,digest):
+                calls.append(digest)
+                if len(calls)==2: raise BackgroundError("middle bundle publication interrupted")
+                return ensure(path,data,digest)
+            with patch.object(reader,"_ensure_sqlite_bundle",side_effect=interrupted):
+                with self.assertRaisesRegex(BackgroundError,"middle bundle"):
+                    reader._publish_sqlite_bundles(restored)
+            self.assertIs(reader._verified_checkpoint_bundles,previous[0])
+            self.assertIs(reader._checkpoint_bundle_pointers,previous[1])
+            with self.assertRaises(ValueError):
+                reader._restore_sqlite_checkpoint({**changed,"sha256":"0"*64},path)
+            self.assertIs(reader._verified_checkpoint_bundles,previous[0])
+            self.assertIs(reader._checkpoint_bundle_pointers,previous[1])
+
+    def test_failed_parent_cas_does_not_replace_complete_object_caches(self):
+        saved,job=self.saved()
+        names=("_verified_checkpoint_chunks","_verified_checkpoint_bundles","_checkpoint_bundle_pointers")
+        previous={name:getattr(self.store,name,None) for name in names}
+        with job._connect() as connection:
+            connection.execute("CREATE TABLE parent_failure_fixture(value BLOB)")
+            connection.execute("INSERT INTO parent_failure_fixture VALUES (?)",(os.urandom(4096),))
+        with patch.object(self.store,"_mutate_manifest",side_effect=BackgroundError("parent CAS interrupted")):
+            with self.assertRaisesRegex(BackgroundError,"parent CAS"):
+                self.store.checkpoint(saved,job,"must not replace verified parent")
+        latest=self.store.get_manifest(saved["job_id"])
+        self.assertEqual((latest["checkpoint"],latest["log"]),(saved["checkpoint"],saved["log"]))
+        for name in names:
+            self.assertIs(getattr(self.store,name,None),previous[name])
+
     def test_bundles_reduce_file_requests_and_reuse_verified_objects(self):
         path = Path(self.directory.name)/"source-bundled.sqlite"
         path.write_bytes(os.urandom(32*1024*1024))

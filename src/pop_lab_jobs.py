@@ -32,6 +32,8 @@ from src.pop_lab_filters import expiry_bounds, is_modern
 
 _TYPES = {cls.__name__: cls for cls in
           (ChainSnapshot, LoadedSymbol, OptionQuote, SpotQuote, Analysis, Leg, Candidate)}
+_ENCODE_FIELDS = {cls: dataclasses.fields(cls) for cls in _TYPES.values()}
+_ENCODE_SCALARS = (str, int, float, bool)
 _LOCKS: dict[str, threading.RLock] = {}
 _LOCKS_GUARD = threading.Lock()
 _NEAR_LIMIT = 100
@@ -40,20 +42,47 @@ _PRESENTATION_SETTINGS = frozenset({"auto_refresh", "refresh_seconds", "credit_t
                                     "debit_target", "max_contracts"})
 
 
-def _encode(value: Any) -> Any:
-    if dataclasses.is_dataclass(value):
+def _immutable_encode_atom(value: Any) -> bool:
+    kind = type(value)
+    return (value is None or kind in _ENCODE_SCALARS or kind is date
+            or kind is datetime and (value.tzinfo is None or type(value.tzinfo) is timezone))
+
+
+def _encode(value: Any, memo: dict | None = None) -> Any:
+    kind = type(value)
+    if value is None or kind in _ENCODE_SCALARS:
+        return value
+    if memo is not None and kind in (OptionQuote, date, datetime):
+        previous = memo.get(id(value))
+        if previous is not None and previous[0] is value:
+            return previous[1]
+        immutable = (_immutable_encode_atom(value) if kind is not OptionQuote else
+                     all(_immutable_encode_atom(part) or type(part) is tuple
+                         and all(_immutable_encode_atom(item) for item in part)
+                         for part in (getattr(value, field.name) for field in _ENCODE_FIELDS[OptionQuote])))
+        if immutable:
+            encoded = _encode(value)
+            memo[id(value)] = (value, encoded)
+            return encoded
+    try:
+        fields = _ENCODE_FIELDS.get(kind)
+    except TypeError:
+        fields = None
+    if fields is None and dataclasses.is_dataclass(value):
+        fields = dataclasses.fields(value)
+    if fields is not None:
         return {"type": type(value).__name__, "fields": {
-            field.name: _encode(getattr(value, field.name)) for field in dataclasses.fields(value)}}
+            field.name: _encode(getattr(value, field.name), memo) for field in fields}}
     if isinstance(value, datetime):
         return {"datetime": value.isoformat()}
     if isinstance(value, date):
         return {"date": value.isoformat()}
     if isinstance(value, tuple):
-        return {"tuple": [_encode(item) for item in value]}
+        return {"tuple": [_encode(item, memo) for item in value]}
     if isinstance(value, list):
-        return [_encode(item) for item in value]
+        return [_encode(item, memo) for item in value]
     if isinstance(value, dict):
-        return {str(key): _encode(item) for key, item in value.items()}
+        return {str(key): _encode(item, memo) for key, item in value.items()}
     return value
 
 
@@ -76,8 +105,8 @@ def _decode(value: Any) -> Any:
     return {key: _decode(item) for key, item in value.items()}
 
 
-def _pack(value: Any) -> bytes:
-    return zlib.compress(json.dumps(_encode(value), separators=(",", ":"),
+def _pack(value: Any, *, encode_memo: dict | None = None) -> bytes:
+    return zlib.compress(json.dumps(_encode(value, encode_memo), separators=(",", ":"),
                                     allow_nan=False).encode(), level=3)
 
 
@@ -93,6 +122,114 @@ def _key(value: Any) -> str:
 def _lock(path: str) -> threading.RLock:
     with _LOCKS_GUARD:
         return _LOCKS.setdefault(path, threading.RLock())
+
+
+_RESULT_AGGREGATE = """SELECT COALESCE(SUM(qualified),0) AS qualified,
+    COALESCE(SUM(qualified=0),0) AS near,MAX(pop) AS highest_pop,MAX(rr) AS best_rr,
+    COALESCE(MAX(unbounded),0) AS unbounded,COALESCE(MAX(research),0) AS research FROM results"""
+_RESULT_PEAKS = (("pop", "highest_pop"), ("rr", "best_rr"),
+                 ("unbounded", "unbounded"), ("research", "research"))
+_RESULT_TRIGGERS = tuple("result_totals_"+event for event in ("insert", "delete", "update"))
+
+
+def _read_result_totals(connection: sqlite3.Connection):
+    """Return a structurally valid cache, without migrating passive history."""
+    try:
+        row = connection.execute("SELECT * FROM result_totals WHERE singleton=1").fetchone()
+        if row is None or row["version"] != 1 or row["dirty"] not in (0, 1):
+            return None
+        if any(type(row[key]) is not int or row[key] < 0 for key in ("qualified", "near")):
+            return None
+        for column, name in _RESULT_PEAKS:
+            count = row[column+"_n"]
+            if type(count) is not int or (not row["dirty"] and count < 0):
+                return None
+            if row[name] is not None and type(row[name]) not in (int, float):
+                return None
+            if not row["dirty"] and (count == 0) != (row[name] is None):
+                return None
+        placeholders = ",".join("?" for _ in _RESULT_TRIGGERS)
+        installed = connection.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' "
+            "AND tbl_name='results' AND name IN ("+placeholders+")", _RESULT_TRIGGERS).fetchone()[0]
+        return row if installed == len(_RESULT_TRIGGERS) else None
+    except (sqlite3.OperationalError, IndexError, KeyError, TypeError):
+        return None
+
+
+def _result_counts(connection: sqlite3.Connection):
+    row = _read_result_totals(connection)
+    if row is None or row["dirty"]:
+        return connection.execute(_RESULT_AGGREGATE).fetchone()
+    return {"qualified": row["qualified"], "near": row["near"],
+            "highest_pop": row["highest_pop"], "best_rr": row["best_rr"],
+            "unbounded": row["unbounded"] if row["unbounded"] is not None else 0,
+            "research": row["research"] if row["research"] is not None else 0}
+
+
+def _repair_result_totals(connection: sqlite3.Connection) -> None:
+    # Keep NULL maxima internally; the public aggregate coalesces only flags.
+    if not connection.in_transaction:
+        connection.execute("BEGIN IMMEDIATE")
+    totals = connection.execute("""SELECT COALESCE(SUM(qualified),0),
+        COALESCE(SUM(qualified=0),0),MAX(pop),MAX(rr),MAX(unbounded),MAX(research)
+        FROM results""").fetchone()
+    counts = connection.execute("SELECT "+",".join(
+        "COALESCE(SUM("+column+"=?),0)" for column, _ in _RESULT_PEAKS)+" FROM results",
+        tuple(totals)[2:]).fetchone()
+    connection.execute("""INSERT OR REPLACE INTO result_totals VALUES
+        (1,1,?,?,?,?,?,?,?,?,?,?,0)""", (*totals, *counts))
+
+
+def _drop_result_totals(connection: sqlite3.Connection) -> None:
+    if not connection.in_transaction:
+        connection.execute("BEGIN IMMEDIATE")
+    for trigger in _RESULT_TRIGGERS:
+        connection.execute("DROP TRIGGER IF EXISTS "+trigger)
+    connection.execute("DROP TABLE IF EXISTS result_totals")
+
+
+def _ensure_result_totals(connection: sqlite3.Connection) -> None:
+    """Install/repair only on active work; triggers share each result transaction."""
+    existing = _read_result_totals(connection)
+    if existing is not None:
+        if existing["dirty"]:
+            _repair_result_totals(connection)
+        return
+    _drop_result_totals(connection)
+    connection.execute("""CREATE TABLE result_totals(
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1),version INTEGER NOT NULL,
+        qualified INTEGER NOT NULL,near INTEGER NOT NULL,highest_pop REAL,best_rr REAL,
+        unbounded INTEGER,research INTEGER,pop_n INTEGER NOT NULL,rr_n INTEGER NOT NULL,
+        unbounded_n INTEGER NOT NULL,research_n INTEGER NOT NULL,dirty INTEGER NOT NULL)""")
+    _repair_result_totals(connection)
+    insert = ["qualified=qualified+COALESCE(NEW.qualified,0)",
+              "near=near+COALESCE(NEW.qualified=0,0)"]
+    delete = ["qualified=qualified-COALESCE(OLD.qualified,0)",
+              "near=near-COALESCE(OLD.qualified=0,0)"]
+    dirty = []
+    for column, name in _RESULT_PEAKS:
+        count = column+"_n"
+        insert.extend((f"{count}=CASE WHEN NEW.{column} IS NULL THEN {count} "
+            f"WHEN {name} IS NULL OR NEW.{column}>{name} THEN 1 "
+            f"WHEN NEW.{column}={name} THEN {count}+1 ELSE {count} END",
+            f"{name}=CASE WHEN NEW.{column} IS NOT NULL AND "
+            f"({name} IS NULL OR NEW.{column}>{name}) THEN NEW.{column} ELSE {name} END"))
+        delete.append(f"{count}={count}-CASE WHEN OLD.{column}={name} THEN 1 ELSE 0 END")
+        dirty.append(f"COALESCE(OLD.{column}={name} AND {count}=1,0)")
+    delete.append("dirty=dirty OR "+" OR ".join(dirty))
+    for event, steps in (("insert", (insert,)), ("delete", (delete,)),
+                         ("update", (delete, insert))):
+        statements = ";".join("UPDATE result_totals SET "+",".join(step)+
+                              " WHERE singleton=1" for step in steps)
+        connection.execute("CREATE TRIGGER result_totals_"+event+" AFTER "+event.upper()+
+                           " ON results BEGIN "+statements+"; END")
+
+
+def _clear_results(connection: sqlite3.Connection) -> None:
+    # DELETE without row triggers retains SQLite's fast whole-table reset.
+    _drop_result_totals(connection)
+    connection.execute("DELETE FROM results")
+    _ensure_result_totals(connection)
 
 
 def _source_scope(symbols: list[str], settings: dict[str, Any]) -> str:
@@ -118,6 +255,7 @@ class ScanJob:
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path, timeout=2)
         connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA recursive_triggers=ON")
         return connection
 
     def valid(self) -> bool:
@@ -197,9 +335,7 @@ class ScanJob:
             result.update(finished_at=self._meta(connection, "finished_at"),
                           paused_at=self._meta(connection, "paused_at"),
                           paused_seconds=float(self._meta(connection, "paused_seconds") or 0))
-            counts = connection.execute("""SELECT COALESCE(SUM(qualified),0) AS qualified,
-                COALESCE(SUM(qualified=0),0) AS near,MAX(pop) AS highest_pop,MAX(rr) AS best_rr,
-                COALESCE(MAX(unbounded),0) AS unbounded,COALESCE(MAX(research),0) AS research FROM results""").fetchone()
+            counts = _result_counts(connection)
             result.update(dict(counts))
             result["source_frozen"] = bool(self._meta(connection, "source_frozen"))
             result["recorded_coverage"] = self._meta(connection, "recorded_coverage") or {}
@@ -302,6 +438,8 @@ class ScanJob:
 
     def _store_candidates(self, connection: sqlite3.Connection, candidates, settings) -> None:
         records = []
+        # Share only immutable encoded leaves, and only for this work quantum.
+        encode_memo = {}
         near = {row["id"]: (row["failure_count"], -row["score"], row["id"])
                 for row in connection.execute("SELECT id,failure_count,score FROM results WHERE qualified=0")}
         for candidate in candidates:
@@ -321,7 +459,7 @@ class ScanJob:
                 (identity, candidate.symbol, candidate.expiry.isoformat(), int(not reasons), candidate.score,
                  candidate.analysis.pop*100, rr if rr is not None and math.isfinite(rr) else None,
                  int(rr is not None and math.isinf(rr)), int(candidate.research_only), len(reasons),
-                 _pack(candidate), candidate.strategy, _pack(reasons)))
+                 _pack(candidate, encode_memo=encode_memo), candidate.strategy, _pack(reasons)))
         connection.execute("""DELETE FROM results WHERE id IN
             (SELECT id FROM results WHERE qualified=0 ORDER BY failure_count,score DESC,id LIMIT -1 OFFSET ?)""",
             (_NEAR_LIMIT,))
@@ -375,6 +513,7 @@ class ScanJob:
                         self._meta(connection, "paused")):
                     return self.summary()
                 connection.execute("CREATE INDEX IF NOT EXISTS result_summary_cover ON results(qualified,pop,rr,unbounded,research)")
+                _ensure_result_totals(connection)
                 settings = self._meta(connection, "settings")
                 if self._meta(connection, "source_frozen"):
                     max_reads = 0  # Frozen comparisons never consult a market client.
@@ -553,13 +692,15 @@ def start_job(symbols: list[str], settings: dict[str, Any], *, vault_key: str = 
             connection.execute("UPDATE units SET status=CASE WHEN status='LIMITED' THEN 'LOADED' WHEN status='DEFERRED' THEN 'PENDING' ELSE status END")
             connection.execute("UPDATE symbols SET status='READY' WHERE status='QUICK CHECKED'")
         elif reuse:
-            connection.execute("DELETE FROM results")
+            _clear_results(connection)
             connection.execute("DELETE FROM diagnostics")
             connection.execute("UPDATE units SET status=CASE WHEN source IS NULL THEN 'PENDING' ELSE 'LOADED' END,cursor=NULL,attempted=0,evaluated=0,prefiltered=0,turn=0")
             connection.execute("UPDATE symbols SET status=CASE WHEN status='FAILED' THEN 'FAILED' WHEN header IS NULL THEN 'PENDING' ELSE 'READY' END")
         else:
+            _drop_result_totals(connection)
             for table in ("symbols", "units", "results", "diagnostics", "meta"):
                 connection.execute(f"DELETE FROM {table}")
+            _ensure_result_totals(connection)
             connection.executemany("INSERT INTO symbols(symbol,rank,status) VALUES (?,?,'PENDING')", enumerate_symbols(symbols))
         if depth == "Quick":
             connection.execute("""UPDATE units SET status='DEFERRED' WHERE expiry !=
@@ -746,7 +887,7 @@ def replay_recorded_job(previous: ScanJob, symbols: list[str], settings: dict[st
             coverage.update(scope_metadata)
             recorded.update(scope_metadata)
         with job._connect() as connection:
-            connection.execute("DELETE FROM results")
+            _clear_results(connection)
             connection.execute("DELETE FROM diagnostics")
             for symbol, day in known:
                 connection.execute("INSERT OR IGNORE INTO units(symbol,expiry,status) VALUES (?,?,'FAILED')", (symbol, day))
