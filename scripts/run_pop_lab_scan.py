@@ -165,7 +165,13 @@ class CheckpointPipeline:
         if self.future is None or not wait and not self.future.done():
             return None
         future, self.future = self.future, None
-        return future.result()
+        result = future.result()
+        if hasattr(self.store, "_adopt_page_checkpoint_state"):
+            try:
+                self.store._adopt_page_checkpoint_state(self.publisher)
+            except Exception:
+                pass  # Optional local cache reuse cannot undo a verified publication.
+        return result
 
     def close(self):
         try:
@@ -465,7 +471,8 @@ def main():
         config = BackgroundConfig.from_runtime({})
         if config is None:
             raise BackgroundError("Configure the dedicated P.O.P Actions secrets first.")
-        manifest = run_continuous_job(BackgroundStore(config, rate_wait=True), args.job_id)
+        manifest = run_continuous_job(BackgroundStore(config, rate_wait=True, bulk_checkpoint_reads=True,
+            page_checkpoint_writes=True), args.job_id)
         print("P.O.P background scan: " + manifest["status"] + ". See sanitized scan.log.txt artifact.")
         return 1 if manifest["status"] == "failed" or manifest.get("publication_failed") else 0
     except Exception as exc:

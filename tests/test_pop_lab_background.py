@@ -1,5 +1,6 @@
 """Durable P.O.P encryption, owner isolation, CAS and SQLite round trips."""
 from copy import deepcopy
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -1678,6 +1679,1014 @@ class CheckpointStorageTests(unittest.TestCase):
         with patch("src.pop_lab_background._CHECKPOINT_SQLITE_LIMIT", 2*1024*1024):
             with self.assertRaises(ValueError):
                 self.store._restore_sqlite_checkpoint(base64.b64encode(packed).decode(), Path(self.directory.name)/"large.sqlite")
+
+
+class BulkCheckpointReadTests(unittest.TestCase):
+    GitHub = CheckpointStorageTests.GitHub
+    setUp = CheckpointStorageTests.setUp
+    track = CheckpointStorageTests.track
+    job = CheckpointStorageTests.job
+    saved = CheckpointStorageTests.saved
+    digest = staticmethod(CheckpointStorageTests.digest)
+
+    def bulk_fixture(self, bundles=False):
+        import base64
+        saved, job = self.saved(closing=True)
+        with job._connect() as connection:
+            connection.execute("CREATE TABLE bulk_fixture(payload BLOB)")
+            connection.execute("INSERT INTO bulk_fixture VALUES (?)", (os.urandom(96*1024),))
+        with self.store.capture_checkpoint(saved, job) as capture:
+            descriptor = (self.store._publish_sqlite_bundles(Path(capture.job.path)) if bundles else
+                          self.store._publish_sqlite_checkpoint(Path(capture.job.path)))
+        parent_path = self.store._job_path(saved["job_id"], saved["checkpoint"])
+        parent = self.store.load_document(parent_path)
+        self.store.save_document(parent_path, {**parent, "sqlite": descriptor})
+        objects = {}
+        for pointer in descriptor.get("chunks", descriptor.get("bundles", [])):
+            path = pointer["path"]
+            encrypted = base64.b64decode(self.http.files[path]["content"])
+            sha = hashlib.sha1(b"blob "+str(len(encrypted)).encode()+b"\0"+encrypted).hexdigest()
+            self.http.files[path]["sha"] = sha
+            objects[path] = {"sha": sha, "size": len(encrypted), "encrypted": encrypted}
+        return saved, job, descriptor, {"objects": objects, "commit": "c"*40, "tree": "d"*40}
+
+    @contextmanager
+    def transport(self, reader, metadata, *, object_error=None, git_denial=False, git_mismatch=None):
+        state = {"commands": [], "fetches": [], "processes": [], "folders": [], "askpass": []}
+        original_request = self.http.request
+        def request(method, url, **kwargs):
+            suffix = url.split("/Screeners", 1)[1]
+            if suffix.startswith(("/git/ref/", "/git/commits/", "/git/trees/")):
+                self.http.calls.append((method, suffix, {}))
+                if metadata.get("deny"):
+                    return Response(metadata["deny"], {"message": "Denied"})
+                if suffix.startswith("/git/ref/"):
+                    return Response(200, {"object": {"type": "commit", "sha": metadata["commit"]}})
+                if suffix.startswith("/git/commits/"):
+                    return Response(200, {"sha": metadata["commit"], "tree": {"sha": metadata["tree"]}})
+                entries = [{"path": path, "mode": "100644", "type": "blob", "sha": value["sha"], "size": value["size"]}
+                           for path, value in metadata["objects"].items()]
+                if metadata.get("missing"):
+                    entries.pop()
+                return Response(200, {"sha": metadata["tree"], "truncated": metadata.get("truncated", False), "tree": entries})
+            if suffix.startswith("/git/blobs/"):
+                value = next((item for item in self.http.files.values() if item["sha"] == suffix.rsplit("/", 1)[-1]), None)
+                self.http.calls.append((method, suffix, {}))
+                return Response(200, value) if value else Response(404)
+            return original_request(method, url, **kwargs)
+        prefix = reader._checkpoint_git_command("/synthetic/git")
+        def run(command, directory, environment, *, input=None):
+            args = command[len(prefix):]
+            state["commands"].append(args)
+            self.assertNotIn(reader.config.github_token, repr(command))
+            self.assertNotIn(reader.config.runner_key, repr(environment))
+            self.assertEqual(environment["GIT_CONFIG_GLOBAL"], os.devnull)
+            if args[0] == "init":
+                Path(args[-1]).mkdir(); state["folders"].append(Path(directory))
+            if args[0] == "fetch":
+                self.assertEqual(environment["POP_CHECKPOINT_GIT_TOKEN"], reader.config.github_token)
+                home = Path(environment["HOME"])
+                self.assertEqual(home.parent, Path(directory).parent)
+                self.assertEqual(home.stat().st_mode & 0o777, 0o700)
+                self.assertEqual(list(home.iterdir()), [])
+                askpass = Path(environment["GIT_ASKPASS"])
+                state["askpass"].append(askpass.read_text())
+                self.assertNotIn(reader.config.github_token, askpass.read_text())
+                self.assertEqual(askpass.stat().st_mode & 0o777, 0o700)
+                self.assertEqual(askpass.parent.stat().st_mode & 0o777, 0o700)
+                if git_denial:
+                    raise BackgroundError("Bulk encrypted checkpoint transfer failed; saved checkpoints are preserved. No alternate transport was attempted.")
+                if input is not None:
+                    state["fetches"].append(input.decode().splitlines())
+                else:
+                    self.assertEqual(args[-1], metadata["commit"])
+                    self.assertIn("--depth=1", args)
+                self.assertIn("--filter=blob:none", args)
+            else:
+                self.assertNotIn("POP_CHECKPOINT_GIT_TOKEN", environment)
+            if args[0] == "rev-parse":
+                tree = args[-1].endswith("^{tree}")
+                identity = "e"*40 if git_mismatch == ("tree" if tree else "commit") else metadata["tree"] if tree else metadata["commit"]
+                return (identity+"\n").encode()
+            if args[0] == "rev-list": return b"2\n" if git_mismatch == "depth" else b"1\n"
+            return b""
+        self_test = self
+        class Process:
+            def __init__(self, command, *, cwd, env, **kwargs):
+                self.buffer = b""; self.closed = False
+                self_test.assertNotIn("POP_CHECKPOINT_GIT_TOKEN", env)
+                self_test.assertEqual(env["GIT_NO_LAZY_FETCH"], "1")
+                self_test.assertIn("protocol.https.allow=never", command)
+                self_test.assertIs(kwargs["shell"], False)
+                self.stdin = self.Input(self); self.stdout = self.Output(self)
+                state["processes"].append(self)
+            class Input:
+                def __init__(self, owner): self.owner = owner
+                def write(self, line):
+                    sha = line.decode().strip()
+                    item = next(value for value in metadata["objects"].values() if value["sha"] == sha)
+                    raw = item["encrypted"]
+                    header = (sha+" blob "+str(len(raw))+"\n").encode()
+                    if object_error == "missing": header = (sha+" missing\n").encode(); raw = b""
+                    if object_error == "type": header = (sha+" tree "+str(len(raw))+"\n").encode()
+                    if object_error == "size": header = (sha+" blob "+str(len(raw)+1)+"\n").encode()
+                    if object_error == "hash": raw = bytes([raw[0]^1])+raw[1:]
+                    if object_error == "truncated": raw = raw[:-1]
+                    self.owner.buffer += header+raw+b"\n"
+                def flush(self): pass
+                def close(self): self.owner.closed = True
+            class Output:
+                def __init__(self, owner): self.owner = owner
+                def readline(self, limit):
+                    length = min(limit, self.owner.buffer.index(b"\n")+1)
+                    return self.read(length)
+                def read(self, length):
+                    value, self.owner.buffer = self.owner.buffer[:length], self.owner.buffer[length:]
+                    return value
+                def close(self): pass
+            def wait(self, timeout=None): return 0
+            def kill(self): self.closed = True
+        with patch.object(self.http, "request", side_effect=request), \
+             patch.object(reader, "_checkpoint_git", return_value="/synthetic/git"), \
+             patch.object(reader, "_run_checkpoint_git", side_effect=run), \
+             patch("src.pop_lab_background.subprocess.Popen", Process):
+            yield state
+
+    def test_chunk_and_bundle_full_job_restores_are_exact_and_bounded(self):
+        for bundles in (False, True):
+            with self.subTest(bundles=bundles), patch("src.pop_lab_background._CHECKPOINT_CHUNK_BYTES", 4096):
+                saved, job, descriptor, metadata = self.bulk_fixture(bundles)
+                reader = BackgroundStore(self.store.config, self.http, bulk_checkpoint_reads=True)
+                self.assertTrue(reader.fork_for_checkpoint(session=self.http).bulk_checkpoint_reads)
+                limit = max(item["size"] for item in metadata["objects"].values())*2+1
+                before = len(self.http.calls)
+                with patch("src.pop_lab_background._CHECKPOINT_READ_BATCH_OBJECTS", 3), \
+                     patch("src.pop_lab_background._CHECKPOINT_READ_BATCH_BYTES", limit), \
+                     self.transport(reader, metadata) as state:
+                    restored = self.track(reader.restore_job(saved))
+                self.assertEqual(self.digest(restored.path), descriptor["sha256"])
+                self.assertEqual(restored.summary(), job.summary())
+                self.assertGreater(len(state["fetches"]), 1)
+                sizes = {item["sha"]: item["size"] for item in metadata["objects"].values()}
+                self.assertTrue(all(len(batch) <= 3 and sum(sizes[sha] for sha in batch) <= limit for batch in state["fetches"]))
+                self.assertTrue(all(process.closed for process in state["processes"]))
+                self.assertTrue(all(not folder.exists() for folder in state["folders"]))
+                self.assertNotIn("_checkpoint_bulk_read", reader.__dict__)
+                reads = self.http.calls[before:]
+                self.assertFalse(any(suffix.startswith("/git/blobs/") or "/contents/pop-lab/v1/checkpoints/" in suffix for _, suffix, _ in reads))
+                self.assertFalse(any(args[0] == "checkout" for args in state["commands"]))
+
+    def test_missing_metadata_and_initial_disk_shortage_use_serial_before_git(self):
+        with patch("src.pop_lab_background._CHECKPOINT_CHUNK_BYTES", 4096):
+            saved, _, descriptor, metadata = self.bulk_fixture()
+            for reason in ("missing", "truncated", "space"):
+                reader = BackgroundStore(self.store.config, self.http, bulk_checkpoint_reads=True)
+                data = {**metadata, reason: True}
+                largest = sum(item["size"] for item in metadata["objects"].values())
+                free = descriptor["bytes"]+3*largest+128*1024*1024-1
+                disk = patch("src.pop_lab_background.shutil.disk_usage", return_value=SimpleNamespace(free=free)) if reason == "space" else patch.dict({}, {})
+                with self.subTest(reason=reason), disk, self.transport(reader, data) as state:
+                    restored = self.track(reader.restore_job(saved))
+                self.assertEqual(self.digest(restored.path), descriptor["sha256"])
+                self.assertEqual(state["fetches"], [])
+                self.assertEqual(state["commands"], [])
+
+    def test_git_denials_and_missing_corrupt_objects_stop_without_serial_fallback(self):
+        with patch("src.pop_lab_background._CHECKPOINT_CHUNK_BYTES", 4096):
+            saved, _, _, metadata = self.bulk_fixture()
+            for error in ("denied", "missing", "type", "size", "hash", "truncated"):
+                reader = BackgroundStore(self.store.config, self.http, bulk_checkpoint_reads=True)
+                previous = reader._verified_checkpoint_chunks = {"previous-complete-snapshot"}
+                before = len(self.http.calls)
+                with self.subTest(error=error), self.transport(reader, metadata, object_error=error, git_denial=error == "denied") as state:
+                    with self.assertRaises(BackgroundError): reader.restore_job(saved)
+                self.assertIs(reader._verified_checkpoint_chunks, previous)
+                self.assertTrue(all(not folder.exists() for folder in state["folders"]))
+                self.assertTrue(all(process.closed for process in state["processes"]))
+                self.assertNotIn("_checkpoint_bulk_read", reader.__dict__)
+                self.assertFalse(any(suffix.startswith("/git/blobs/") for _, suffix, _ in self.http.calls[before:]))
+
+    def test_metadata_authorization_and_rate_errors_never_switch_transport(self):
+        with patch("src.pop_lab_background._CHECKPOINT_CHUNK_BYTES", 4096):
+            saved, _, _, metadata = self.bulk_fixture()
+            for status in (401, 403, 429):
+                reader = BackgroundStore(self.store.config, self.http, bulk_checkpoint_reads=True)
+                with self.subTest(status=status), self.transport(reader, {**metadata, "deny": status}) as state:
+                    with self.assertRaises(BackgroundError): reader.restore_job(saved)
+                self.assertEqual(state["commands"], [])
+                self.assertNotIn("_checkpoint_bulk_read", reader.__dict__)
+
+    def test_subprocess_failures_redact_stderr_and_never_put_token_in_argv(self):
+        import subprocess
+        token = self.store.config.github_token
+        with patch("src.pop_lab_background.subprocess.run", return_value=subprocess.CompletedProcess(["git"], 128, stdout=b"", stderr=("HTTP403 "+token).encode())) as call:
+            with self.assertRaises(BackgroundError) as error:
+                self.store._run_checkpoint_git(["git", "fetch"], Path(self.directory.name), {"POP_CHECKPOINT_GIT_TOKEN": token})
+        self.assertNotIn(token, str(error.exception))
+        self.assertNotIn(token, repr(call.call_args.args))
+        self.assertIs(call.call_args.kwargs["shell"], False)
+
+    def test_exact_disk_boundary_and_large_plan_count_byte_limits(self):
+        reader = BackgroundStore(self.store.config, self.http, bulk_checkpoint_reads=True)
+        objects = {"pop-lab/v1/checkpoints/chunks/"+f"{index:064x}"+".enc":
+                   {"sha": f"{index:040x}", "size": 1, "encrypted": b"x"} for index in range(129)}
+        metadata = {"objects": objects, "commit": "c"*40, "tree": "d"*40}
+        value = {"format": "pop-lab-sqlite-chunks-v1", "bytes": 4096,
+                 "chunks": [{"path": name} for name in objects]}
+        path = Path(self.directory.name)/"plan.sqlite"
+        with self.transport(reader, metadata), patch("src.pop_lab_background.shutil.disk_usage", return_value=SimpleNamespace(free=100*1024**3)):
+            plan = reader._checkpoint_bulk_plan(value, path, "/synthetic/git")
+            self.assertEqual([len(batch) for batch in plan["batches"]], [128, 1])
+            for item in objects.values(): item["size"] = 45_000_000
+            plan = reader._checkpoint_bulk_plan(value, path, "/synthetic/git")
+            self.assertTrue(all(len(batch)*45_000_000 <= 512*1024*1024 for batch in plan["batches"]))
+            for invalid in (True, 45_000_001):
+                for item in objects.values(): item["size"] = invalid
+                self.assertIsNone(reader._checkpoint_bulk_plan(value, path, "/synthetic/git"))
+            for item in objects.values(): item["size"] = 1
+        boundary = value["bytes"]+3*128+128*1024*1024
+        for adjustment in (0, -1):
+            with self.transport(reader, metadata), patch("src.pop_lab_background.shutil.disk_usage", return_value=SimpleNamespace(free=boundary+adjustment)):
+                plan = reader._checkpoint_bulk_plan(value, path, "/synthetic/git")
+            self.assertEqual(plan is not None, adjustment == 0)
+
+    def test_default_and_unsupported_git_keep_serial_and_pinned_reads_ignore_bulk(self):
+        with patch("src.pop_lab_background._CHECKPOINT_CHUNK_BYTES", 4096):
+            saved, _, descriptor, metadata = self.bulk_fixture()
+            for enabled in (False, True):
+                reader = BackgroundStore(self.store.config, self.http, bulk_checkpoint_reads=enabled)
+                with patch.object(reader, "_checkpoint_git", return_value=None) as git:
+                    restored = self.track(reader.restore_job(saved))
+                self.assertEqual(self.digest(restored.path), descriptor["sha256"])
+                self.assertEqual(git.call_count, int(enabled))
+            name = descriptor["chunks"][-1]["path"]
+            self.store._checkpoint_bulk_read = ({name}, lambda _: self.fail("Pinned API verification must not use bulk"))
+            self.store._read(name, ref=next(reversed(self.http.commits)))
+            self.store._read(name, conditional=True)
+            del self.store._checkpoint_bulk_read
+
+    def test_environment_and_generated_askpass_are_isolated(self):
+        import subprocess
+        from src.pop_lab_background import BackgroundStore
+        inherited = {"GIT_TRACE": "/private/tmp/forbidden-trace", "GIT_SSL_NO_VERIFY": "1",
+                     "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_VALUE_0": "Authorization: inherited-token"}
+        with patch.dict(os.environ, inherited):
+            environment = BackgroundStore._checkpoint_git_environment()
+        self.assertFalse(set(inherited) & set(environment))
+        command = BackgroundStore._checkpoint_git_command("git")
+        for setting in ("http.sslVerify=true", "http.followRedirects=false", "credential.helper=", "http.extraHeader="):
+            self.assertIn(setting, command)
+        with patch("src.pop_lab_background._CHECKPOINT_CHUNK_BYTES", 4096):
+            saved, _, _, metadata = self.bulk_fixture()
+            reader = BackgroundStore(self.store.config, self.http, bulk_checkpoint_reads=True)
+            with patch.dict(os.environ, {"HOME": "/private/tmp/synthetic-parent-home-never-read"}), self.transport(reader, metadata) as state:
+                self.track(reader.restore_job(saved))
+                self.assertEqual(os.environ["HOME"], "/private/tmp/synthetic-parent-home-never-read")
+        script = Path(self.directory.name)/"verified-askpass.sh"
+        script.write_text(state["askpass"][0]); script.chmod(0o700)
+        for prompt, expected in (("Username for 'https://github.com':", b"x-access-token\n"),
+                                 ("Password for 'https://github.com':", self.store.config.github_token.encode()+b"\n"),
+                                 ("Unexpected prompt", b"")):
+            result = subprocess.run([str(script), prompt], env={"POP_CHECKPOINT_GIT_TOKEN": self.store.config.github_token},
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5, shell=False)
+            self.assertEqual(result.stdout, expected)
+            self.assertEqual(result.returncode, 1 if prompt == "Unexpected prompt" else 0)
+
+    def test_bulk_ciphertext_path_and_final_whole_hash_still_fail_closed(self):
+        with patch("src.pop_lab_background._CHECKPOINT_CHUNK_BYTES", 4096):
+            saved, _, descriptor, metadata = self.bulk_fixture()
+            reader = BackgroundStore(self.store.config, self.http, bulk_checkpoint_reads=True)
+            first, second = list(metadata["objects"])[:2]
+            swapped = deepcopy(metadata)
+            swapped["objects"][first] = swapped["objects"][second]
+            with self.transport(reader, swapped):
+                with self.assertRaisesRegex(BackgroundError, "authentication or format"):
+                    reader.restore_job(saved)
+            parent_path = self.store._job_path(saved["job_id"], saved["checkpoint"])
+            parent = self.store.load_document(parent_path)
+            parent["sqlite"]["sha256"] = "0"*64
+            self.store.save_document(parent_path, parent)
+            with self.transport(reader, metadata):
+                with self.assertRaisesRegex(BackgroundError, "SQLite checkpoint failed validation"):
+                    reader.restore_job(saved)
+
+    def test_pinned_commit_tree_and_depth_mismatches_stop_and_clean_up(self):
+        with patch("src.pop_lab_background._CHECKPOINT_CHUNK_BYTES", 4096):
+            saved, _, _, metadata = self.bulk_fixture()
+            for mismatch in ("commit", "tree", "depth"):
+                reader = BackgroundStore(self.store.config, self.http, bulk_checkpoint_reads=True)
+                with self.subTest(mismatch=mismatch), self.transport(reader, metadata, git_mismatch=mismatch) as state:
+                    with self.assertRaises(BackgroundError): reader.restore_job(saved)
+                self.assertEqual(state["fetches"], [])
+                self.assertTrue(all(not folder.exists() for folder in state["folders"]))
+                self.assertNotIn("_checkpoint_bulk_read", reader.__dict__)
+
+    def test_mid_restore_disk_shortage_stops_without_alternate_transport(self):
+        with patch("src.pop_lab_background._CHECKPOINT_CHUNK_BYTES", 4096):
+            saved, _, _, metadata = self.bulk_fixture()
+            reader = BackgroundStore(self.store.config, self.http, bulk_checkpoint_reads=True)
+            calls = []
+            def space(_):
+                calls.append(1)
+                return SimpleNamespace(free=10*1024**3 if len(calls) <= 3 else 0)
+            with self.transport(reader, metadata) as state, \
+                 patch("src.pop_lab_background._CHECKPOINT_READ_BATCH_OBJECTS", 2), \
+                 patch("src.pop_lab_background.shutil.disk_usage", side_effect=space):
+                with self.assertRaisesRegex(BackgroundError, "Insufficient temporary disk space"):
+                    reader.restore_job(saved)
+            self.assertEqual(len(state["fetches"]), 1)
+            self.assertTrue(all(not folder.exists() for folder in state["folders"]))
+            self.assertNotIn("_checkpoint_bulk_read", reader.__dict__)
+
+
+class PageCheckpointTests(unittest.TestCase):
+    """Independent SQLite-content oracles for the exact page checkpoint format."""
+    GitHub = CheckpointStorageTests.GitHub
+    setUp = CheckpointStorageTests.setUp
+    track = CheckpointStorageTests.track
+    digest = staticmethod(CheckpointStorageTests.digest)
+    PACK_PREFIX = "pop-lab/v1/checkpoints/pages/"
+    INDEX_PREFIX = "pop-lab/v1/checkpoints/page-indexes/"
+
+    def page_store(self):
+        return BackgroundStore(self.store.config, self.http, page_checkpoint_writes=True)
+
+    def keep_state(self, store):
+        state = getattr(store, "_page_checkpoint_state", None)
+        if state is not None:
+            self.addCleanup(state.close)
+        return state
+
+    def page_source(self, representation="chunks4"):
+        saved, original, legacy = self.legacy_source(representation)
+        store = self.page_store()
+        job = self.track(store.restore_job(saved))
+        self.keep_state(store)
+        return store, saved, job, legacy
+
+    @staticmethod
+    def page_descriptor(store, saved):
+        return store.load_document(store._job_path(saved["job_id"], saved["checkpoint"]))["sqlite"]
+
+    def page_save(self, store, saved, job, text="exact page save"):
+        saved = store.checkpoint(saved, job, text, status="partial")
+        self.keep_state(store)
+        descriptor = self.page_descriptor(store, saved)
+        self.assertEqual(descriptor["format"], "pop-lab-sqlite-pages-v1")
+        self.assertEqual(descriptor["page_bytes"], 4096)
+        return saved, descriptor
+
+    def index_records(self, store, descriptor):
+        import base64
+        import zlib
+        records = []
+        for pointer in descriptor["indexes"]:
+            document = store.load_document(pointer["path"])
+            raw = zlib.decompress(base64.b64decode(document["content"]))
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), pointer["sha256"])
+            self.assertEqual(len(raw), pointer["bytes"])
+            shard = json.loads(raw)
+            self.assertEqual(len(shard), pointer["items"])
+            records.extend(shard)
+        return records
+
+    def replace_index(self, store, descriptor, records):
+        import base64
+        import zlib
+        raw = _canonical(records)
+        digest = hashlib.sha256(raw).hexdigest()
+        path = self.INDEX_PREFIX+digest+".enc"
+        original = store.load_document(descriptor["indexes"][0]["path"])
+        document = {**original, "bytes": len(raw), "sha256": digest, "items": len(records),
+                    "content": base64.b64encode(zlib.compress(raw, 3)).decode()}
+        store.save_document(path, document)
+        return {**deepcopy(descriptor), "indexes": [{"path": path, "bytes": len(raw),
+                                                  "sha256": digest, "items": len(records)}]}
+
+    def install_descriptor(self, store, saved, descriptor):
+        path = store._job_path(saved["job_id"], saved["checkpoint"])
+        original = store.load_document(path)
+        store.save_document(path, {**original, "sqlite": descriptor})
+
+    def assert_bad_descriptor(self, store, saved, descriptor):
+        self.install_descriptor(store, saved, descriptor)
+        reader = self.page_store()
+        made = []
+        create = tempfile.mkdtemp
+        def capture(*args, **kwargs):
+            folder = Path(create(*args, **kwargs)); made.append(folder)
+            return str(folder)
+        with patch("src.pop_lab_background.tempfile.mkdtemp", side_effect=capture):
+            with self.assertRaises(BackgroundError): reader.restore_job(saved)
+        self.assertTrue(all(not folder.exists() for folder in made))
+        self.assertIsNone(getattr(reader, "_page_checkpoint_state", None))
+
+    def legacy_source(self, representation="chunks4"):
+        import base64
+        import zlib
+        from tests.test_pop_lab_jobs import BatchClosingClient
+        settings = {**SETTINGS, "filter_policy_version": 2, "strategy": "Automatic", "min_pop_enabled": True,
+                    "min_pop": 1, "min_rr_enabled": True, "min_rr": 2, "max_risk_enabled": False,
+                    "min_oi_enabled": False, "min_volume_enabled": False, "earnings_enabled": False,
+                    "assignment_free": False, "scan_depth": "Deep", "search_mode": "Deep"}
+        job = self.track(start_job(["XSP"], settings))
+        client = BatchClosingClient(dense=True)
+        for _ in range(16):
+            summary = job.advance(client, max_reads=8, max_models=1, seconds=1, now=NOW)
+            if summary["pending"] == 0 and summary["prepared"] == 1:
+                break
+        else:
+            self.fail("Synthetic source loading did not complete")
+        manifest = self.store.submit(["XSP"], settings, credentials(), "owner")
+        saved = self.store.checkpoint(manifest, job, "legacy source", status="partial")
+        with self.store.capture_checkpoint(saved, job) as capture:
+            source = Path(capture.job.path)
+            if representation == "legacy_zlib":
+                descriptor = base64.b64encode(zlib.compress(source.read_bytes(), 6)).decode()
+            elif representation.startswith("bundles"):
+                with patch("src.pop_lab_background._CHECKPOINT_BUNDLE_CHUNKS", int(representation[-1])):
+                    descriptor = self.store._publish_sqlite_bundles(source)
+            else:
+                with patch("src.pop_lab_background._CHECKPOINT_CHUNK_BYTES", int(representation[-1])*1024*1024):
+                    descriptor = self.store._publish_sqlite_checkpoint(source)
+        parent = self.store._job_path(saved["job_id"], saved["checkpoint"])
+        document = self.store.load_document(parent)
+        self.store.save_document(parent, {**document, "sqlite": descriptor})
+        return saved, job, descriptor
+
+    def oracle(self, job):
+        import sqlite3
+        with job._connect() as connection:
+            logical = tuple(connection.iterdump())
+            self.assertEqual(connection.execute("PRAGMA integrity_check").fetchall()[0][0], "ok")
+        return {"logical": logical, "summary": json.loads(_canonical(job.summary())),
+                "candidates": job.query(), "near": job.query(qualified=False)}
+
+    def assert_restored_exact(self, store, manifest, expected, descriptor):
+        restored = self.track(store.restore_job(manifest))
+        self.assertEqual(self.digest(restored.path), descriptor["sha256"])
+        self.assertEqual(self.oracle(restored), expected)
+        return restored
+
+    @staticmethod
+    def advance_captured(job, models=100):
+        class Forbidden:
+            def __getattr__(self, name):
+                raise AssertionError("Page persistence tests cannot read a broker")
+        return job.advance(Forbidden(), max_reads=0, max_models=models, seconds=1, now=NOW)
+
+    def test_default_writer_preserves_all_existing_checkpoint_representations(self):
+        import base64
+        import zlib
+        for representation in ("chunks1", "chunks4", "bundles2", "bundles4", "legacy_zlib"):
+            with self.subTest(representation=representation):
+                saved, job, descriptor = self.legacy_source(representation)
+                expected = self.oracle(job)
+                reader = BackgroundStore(self.store.config, self.http)
+                reference = descriptor if isinstance(descriptor, dict) else {
+                    "sha256": hashlib.sha256(zlib.decompress(base64.b64decode(descriptor))).hexdigest()}
+                restored = self.assert_restored_exact(reader, saved, expected, reference)
+                updated = reader.checkpoint(saved, restored, "default remains compatible", status="partial")
+                parent = reader.load_document(reader._job_path(updated["job_id"], updated["checkpoint"]))
+                self.assertIn(parent["sqlite"]["format"], {"pop-lab-sqlite-chunks-v1", "pop-lab-sqlite-bundles-v1"})
+
+    def test_multiple_page_saves_preserve_complete_results_cursors_and_flat_base(self):
+        store, saved, job, _ = self.page_source()
+        base_path = store._job_path(saved["job_id"], saved["checkpoint"])
+        base_pin = None
+        old_page_parents = []
+        for _ in range(3):
+            self.advance_captured(job)
+            expected = self.oracle(job)
+            saved, descriptor = self.page_save(store, saved, job)
+            if base_pin is None: base_pin = descriptor["base"]
+            self.assertEqual(descriptor["base"], base_pin)
+            self.assertEqual(base_pin["path"], base_path)
+            self.assertEqual(descriptor["job_id"], saved["job_id"])
+            self.assertEqual(descriptor["scope"], saved["scope"])
+            self.assertEqual(descriptor["generation"], job.generation)
+            self.assertGreater(descriptor["pages"], 0)
+            cold = BackgroundStore(store.config, self.http)
+            self.assert_restored_exact(cold, saved, expected, descriptor)
+            self.keep_state(cold)
+            old_page_parents.append(store._job_path(saved["job_id"], saved["checkpoint"]))
+        for path in old_page_parents[:-1]: self.http.files.pop(path)
+        cold = self.page_store()
+        self.assert_restored_exact(cold, saved, expected, descriptor)
+        self.keep_state(cold)
+        recorded = self.track(cold.restore_recorded_source(saved, saved["scope"]))
+        self.assertEqual(self.oracle(recorded), expected)
+        self.keep_state(cold)
+
+    def test_unchanged_page_publication_reuses_verified_objects_without_network(self):
+        store, saved, job, _ = self.page_source()
+        self.advance_captured(job)
+        saved, descriptor = self.page_save(store, saved, job)
+        state = self.keep_state(store)
+        self.assertEqual(len(state.hashes), descriptor["bytes"]//4096*32)
+        self.assertEqual(json.loads(state.descriptor), descriptor)
+        self.assertEqual(json.loads(state.base), descriptor["base"])
+        with store.capture_checkpoint(saved, job) as capture:
+            before = len(self.http.calls)
+            repeated, pending = store._publish_sqlite_pages(Path(capture.job.path), state, "checkpoint-"+"f"*32)
+            self.addCleanup(pending.close)
+        self.assertEqual(repeated, descriptor)
+        self.assertEqual(len(self.http.calls), before)
+
+    def test_fork_clones_page_map_and_failed_parent_cas_preserves_verified_state(self):
+        store, saved, job, _ = self.page_source()
+        self.advance_captured(job)
+        expected = self.oracle(job)
+        saved, descriptor = self.page_save(store, saved, job)
+        original = self.keep_state(store)
+        original_map = self.digest(original.path)
+        publisher = store.fork_for_checkpoint(session=self.http)
+        cloned = self.keep_state(publisher)
+        self.assertIsNot(original, cloned)
+        self.assertNotEqual(original.path, cloned.path)
+        self.assertEqual((original.identity, original.base, original.hashes),
+                         (cloned.identity, cloned.base, cloned.hashes))
+        self.advance_captured(job)
+        for wrong in ({**saved, "signature": "0"*64}, saved):
+            guard = patch.object(publisher, "_mutate_manifest", side_effect=BackgroundError("page parent CAS interrupted")) if wrong is saved else patch.dict({}, {})
+            with guard, self.assertRaises(BackgroundError):
+                publisher.checkpoint(wrong, job, "must not replace verified state")
+            self.assertIs(publisher._page_checkpoint_state, cloned)
+            self.assertTrue(cloned.path.is_file())
+            self.assertEqual(self.digest(original.path), original_map)
+        self.assertEqual(store.get_manifest(saved["job_id"])["checkpoint"], saved["checkpoint"])
+        cold = BackgroundStore(store.config, self.http)
+        self.assert_restored_exact(cold, saved, expected, descriptor)
+        self.keep_state(cold)
+
+    def test_appended_pages_and_valid_vacuum_shrink_round_trip_exactly(self):
+        store, saved, job, legacy = self.page_source()
+        with job._connect() as connection:
+            connection.execute("CREATE TABLE page_capacity(id INTEGER PRIMARY KEY,payload BLOB)")
+            connection.execute("INSERT INTO page_capacity VALUES (1,?)", (os.urandom(300_000),))
+        grown_expected = self.oracle(job)
+        saved, grown = self.page_save(store, saved, job)
+        self.assertGreater(grown["bytes"], legacy["bytes"])
+        cold = self.page_store()
+        self.assert_restored_exact(cold, saved, grown_expected, grown)
+        self.keep_state(cold)
+        with job._connect() as connection:
+            connection.execute("DROP TABLE page_capacity"); connection.commit()
+            connection.execute("VACUUM")
+        shrunk_expected = self.oracle(job)
+        saved, shrunk = self.page_save(store, saved, job)
+        self.assertLess(shrunk["bytes"], grown["bytes"])
+        cold = self.page_store()
+        restored = self.assert_restored_exact(cold, saved, shrunk_expected, shrunk)
+        self.keep_state(cold)
+        self.assertEqual(Path(restored.path).stat().st_size, shrunk["bytes"])
+
+    def test_descriptor_owner_base_hash_size_and_count_corruption_fail_closed(self):
+        store, saved, job, _ = self.page_source()
+        self.advance_captured(job)
+        saved, descriptor = self.page_save(store, saved, job)
+        changes = [("page_bytes", True), ("page_bytes", 8192), ("bytes", descriptor["bytes"]-1),
+                   ("sha256", "0"*64), ("pages", descriptor["pages"]+1), ("pages", True),
+                   ("packs", descriptor["packs"]+1), ("packs", True), ("indexes", []),
+                   ("job_id", "f"*32), ("scope", "f"*64), ("signature", "f"*64),
+                   ("scan_signature", "f"*64), ("generation", "f"*32)]
+        for key, value in changes:
+            with self.subTest(field=key, value=value):
+                bad = deepcopy(descriptor); bad[key] = value
+                self.assert_bad_descriptor(store, saved, bad)
+        for key, value in (("bytes", descriptor["base"]["bytes"]+4096), ("sha256", "0"*64),
+                           ("scope", "0"*64), ("job_id", "0"*32), ("signature", "0"*64),
+                           ("scan_signature", "0"*64), ("generation", "0"*32),
+                           ("path", store._job_path("0"*32, "checkpoint-"+"0"*32))):
+            with self.subTest(base_field=key):
+                bad = deepcopy(descriptor); bad["base"][key] = value
+                self.assert_bad_descriptor(store, saved, bad)
+        self.install_descriptor(store, saved, descriptor)
+
+    def test_index_duplicates_order_bounds_ordinals_and_missing_appends_are_rejected(self):
+        store, saved, job, _ = self.page_source()
+        self.advance_captured(job)
+        saved, descriptor = self.page_save(store, saved, job)
+        records = self.index_records(store, descriptor)
+        page_positions = [index for index, row in enumerate(records) if row[0] == 1]
+        self.assertGreaterEqual(len(page_positions), 2)
+        first, second = page_positions[:2]
+        variants = []
+        bad = deepcopy(records); bad[second][1] = bad[first][1]; variants.append((bad, {}))
+        bad = deepcopy(records); bad[first], bad[second] = bad[second], bad[first]; variants.append((bad, {}))
+        for field, value in ((1, -1), (1, descriptor["bytes"]//4096), (1, True), (2, 10_000_000), (3, -1), (3, 10_000_000)):
+            bad = deepcopy(records); bad[first][field] = value; variants.append((bad, {}))
+        bad = deepcopy(records)
+        for row in bad:
+            row[1 if row[0] == 0 else 2] += 1
+        variants.append((bad, {}))
+        appended = next(index for index in page_positions if records[index][1] >= descriptor["base"]["bytes"]//4096)
+        bad = deepcopy(records); bad.pop(appended); variants.append((bad, {"pages": descriptor["pages"]-1}))
+        for number, (bad, updates) in enumerate(variants):
+            with self.subTest(variant=number):
+                altered = {**self.replace_index(store, descriptor, bad), **updates}
+                self.assert_bad_descriptor(store, saved, altered)
+        self.install_descriptor(store, saved, descriptor)
+
+    def test_authenticated_pack_record_hash_order_bounds_and_shape_are_checked(self):
+        import base64
+        import struct
+        import zlib
+        store, saved, job, _ = self.page_source()
+        self.advance_captured(job)
+        saved, descriptor = self.page_save(store, saved, job)
+        records = self.index_records(store, descriptor)
+        table_position = next(index for index, row in enumerate(records) if row[0] == 0)
+        table = records[table_position]
+        original = store.load_document(self.PACK_PREFIX+table[2]+".enc")
+        raw = zlib.decompress(base64.b64decode(original["content"]))
+        self.assertGreaterEqual(struct.unpack_from(">I", raw, 12)[0], 2)
+        changed = bytearray(raw); changed[32] ^= 1
+        variants = [bytes(changed), b"BADMAGIC"+raw[8:], raw[:-1], raw+b"x"]
+        changed = bytearray(raw)
+        struct.pack_into(">Q", changed, 24+40+4096, struct.unpack_from(">Q", raw, 24)[0])
+        variants.append(bytes(changed))
+        changed = bytearray(raw); struct.pack_into(">Q", changed, 24, original["file_pages"])
+        variants.append(bytes(changed))
+        changed = bytearray(raw); struct.pack_into(">I", changed, 8, 8192)
+        variants.append(bytes(changed))
+        for number, altered in enumerate(variants):
+            with self.subTest(variant=number):
+                digest = hashlib.sha256(altered).hexdigest()
+                document = {**original, "bytes": len(altered), "sha256": digest,
+                            "content": base64.b64encode(zlib.compress(altered, 3)).decode()}
+                store.save_document(self.PACK_PREFIX+digest+".enc", document)
+                changed_records = deepcopy(records)
+                changed_records[table_position][2:4] = [digest, len(altered)]
+                bad = self.replace_index(store, descriptor, changed_records)
+                self.assert_bad_descriptor(store, saved, bad)
+        self.install_descriptor(store, saved, descriptor)
+
+    def test_compact_index_shards_cover_every_page_with_actual_object_counts(self):
+        store, saved, job, _ = self.page_source()
+        with job._connect() as connection:
+            connection.execute("CREATE TABLE shard_capacity(payload BLOB)")
+            connection.execute("INSERT INTO shard_capacity VALUES (?)", (os.urandom(1_100_000),))
+        expected = self.oracle(job)
+        with patch("src.pop_lab_background._CHECKPOINT_PAGE_RAW_BYTES", 4200):
+            saved, descriptor = self.page_save(store, saved, job)
+            self.assertGreater(len(descriptor["indexes"]), 1)
+            records = self.index_records(store, descriptor)
+            tables = [row for row in records if row[0] == 0]
+            pages = [row for row in records if row[0] == 1]
+            self.assertEqual([row[1] for row in tables], list(range(descriptor["packs"])))
+            self.assertEqual(len(pages), descriptor["pages"])
+            self.assertEqual([row[1] for row in pages], sorted({row[1] for row in pages}))
+            self.assertEqual(descriptor["packs"], descriptor["pages"])
+            self.assertEqual(sum(item["items"] for item in descriptor["indexes"]), len(records))
+            self.assertTrue(all(item["bytes"] <= 4200 for item in descriptor["indexes"]))
+            self.assertEqual(sum(path.startswith(self.PACK_PREFIX) for path in self.http.files), descriptor["packs"])
+            self.assertEqual(sum(path.startswith(self.INDEX_PREFIX) for path in self.http.files), len(descriptor["indexes"]))
+            cold = self.page_store()
+            self.assert_restored_exact(cold, saved, expected, descriptor)
+            self.keep_state(cold)
+
+    def test_page_upload_denials_preserve_parent_cache_and_never_rewrite_legacy(self):
+        for prefix in (self.PACK_PREFIX, self.INDEX_PREFIX):
+            for status in (401, 403, 429):
+                with self.subTest(prefix=prefix, status=status):
+                    store, saved, job, _ = self.page_source()
+                    previous = self.keep_state(store)
+                    self.advance_captured(job)
+                    request = self.http.request
+                    def denied(method, url, **kwargs):
+                        if method == "PUT" and "/contents/"+prefix in url:
+                            return Response(status, {"message": "Denied"})
+                        return request(method, url, **kwargs)
+                    before = len(self.http.put_paths)
+                    with patch.object(self.http, "request", side_effect=denied):
+                        with self.assertRaises(BackgroundError): store.checkpoint(saved, job, "denied page publication")
+                    self.assertEqual(store.get_manifest(saved["job_id"])["checkpoint"], saved["checkpoint"])
+                    self.assertIs(store._page_checkpoint_state, previous)
+                    self.assertTrue(previous.path.is_file())
+                    self.assertFalse(any("/checkpoints/chunks/" in path or "/checkpoints/bundles/" in path for path in self.http.put_paths[before:]))
+
+    def test_reverted_page_with_file_growth_has_a_distinct_immutable_pack(self):
+        import struct
+        import base64
+        import zlib
+        store, saved, job, _ = self.page_source()
+        payload = os.urandom(48_000)
+        with job._connect() as connection:
+            connection.execute("CREATE TABLE reversion_fixture(id INTEGER PRIMARY KEY,payload BLOB)")
+            connection.execute("INSERT INTO reversion_fixture VALUES (1,?)", (payload,))
+        with patch("src.pop_lab_background._CHECKPOINT_PAGE_RAW_BYTES", 4200):
+            saved, first = self.page_save(store, saved, job)
+            first_hashes = self.keep_state(store).hashes
+            first_records = self.index_records(store, first)
+            with job._connect() as connection:
+                with connection.blobopen("reversion_fixture", "payload", 1) as blob:
+                    blob.seek(8192); blob.write(bytes([payload[8192]^1]))
+            saved, _ = self.page_save(store, saved, job)
+            changed_hashes = self.keep_state(store).hashes
+            with job._connect() as connection:
+                connection.execute("INSERT INTO reversion_fixture VALUES (2,?)", (os.urandom(80_000),))
+                with connection.blobopen("reversion_fixture", "payload", 1) as blob:
+                    blob.seek(8192); blob.write(payload[8192:8193])
+            expected = self.oracle(job)
+            saved, grown = self.page_save(store, saved, job)
+            grown_hashes = self.keep_state(store).hashes
+            self.assertGreater(grown["bytes"], first["bytes"])
+            reverted = [index//32 for index in range(0, len(first_hashes), 32)
+                        if first_hashes[index:index+32] != changed_hashes[index:index+32]
+                        and first_hashes[index:index+32] == grown_hashes[index:index+32]]
+            self.assertTrue(reverted)
+            grown_records = self.index_records(store, grown)
+            def pack_for(records, page):
+                ordinal = next(row[2] for row in records if row[0] == 1 and row[1] == page)
+                return next(row[2] for row in records if row[0] == 0 and row[1] == ordinal)
+            page = reverted[0]
+            self.assertNotEqual(pack_for(first_records, page), pack_for(grown_records, page))
+            pack = store.load_document(self.PACK_PREFIX+pack_for(grown_records, page)+".enc")
+            raw = zlib.decompress(base64.b64decode(pack["content"]))
+            self.assertEqual(struct.unpack_from(">Q", raw, 16)[0], grown["bytes"]//4096)
+            cold = self.page_store()
+            self.assert_restored_exact(cold, saved, expected, grown)
+            self.keep_state(cold)
+
+    def test_existing_page_object_reuses_alternate_zlib_encoding(self):
+        import base64
+        import zlib
+        store, saved, job, _ = self.page_source()
+        self.advance_captured(job)
+        saved, descriptor = self.page_save(store, saved, job)
+        table = next(row for row in self.index_records(store, descriptor) if row[0] == 0)
+        path = self.PACK_PREFIX+table[2]+".enc"
+        original = store.load_document(path)
+        raw = zlib.decompress(base64.b64decode(original["content"]))
+        alternate = {**original, "content": base64.b64encode(zlib.compress(raw, 1)).decode()}
+        self.assertNotEqual(alternate["content"], original["content"])
+        store.save_document(path, alternate)
+        before = len(self.http.put_paths)
+        digest = store._ensure_page_object(raw, self.PACK_PREFIX, "pop-lab-sqlite-page-pack-v1",
+            page_bytes=4096, pages=original["pages"], file_pages=original["file_pages"])
+        self.assertEqual(digest, table[2])
+        self.assertEqual(len(self.http.put_paths), before)
+        with self.assertRaises(ValueError):
+            store._ensure_page_object(raw, self.PACK_PREFIX, "pop-lab-sqlite-page-pack-v1",
+                page_bytes=4096, pages=original["pages"], file_pages=original["file_pages"]+1)
+        cold = self.page_store()
+        self.assert_restored_exact(cold, saved, self.oracle(job), descriptor)
+        self.keep_state(cold)
+
+    def test_page_object_compression_authentication_and_read_denials_fail_closed(self):
+        import base64
+        import zlib
+        store, saved, job, _ = self.page_source()
+        self.advance_captured(job)
+        saved, descriptor = self.page_save(store, saved, job)
+        pack = next(row[2] for row in self.index_records(store, descriptor) if row[0] == 0)
+        for path in (descriptor["indexes"][0]["path"], self.PACK_PREFIX+pack+".enc"):
+            original = store.load_document(path)
+            packed = base64.b64decode(original["content"])
+            invalid = [packed[:-1], packed+b"trailing", zlib.compress(b"x"*(original["bytes"]+1))]
+            for number, bad in enumerate(invalid):
+                with self.subTest(path_kind=path.split("/")[-2], codec=number):
+                    store.save_document(path, {**original, "content": base64.b64encode(bad).decode()})
+                    self.assert_bad_descriptor(store, saved, descriptor)
+            store.save_document(path, original)
+            record = deepcopy(self.http.files[path])
+            encrypted = base64.b64decode(record["content"])
+            self.http.files[path] = {**record, "content": base64.b64encode(bytes([encrypted[0]^1])+encrypted[1:]).decode()}
+            try:
+                self.assert_bad_descriptor(store, saved, descriptor)
+            finally:
+                self.http.files[path] = record
+            for status in (401, 403, 429):
+                request = self.http.request
+                def denied(method, url, **kwargs):
+                    if method == "GET" and url.endswith("/contents/"+path):
+                        return Response(status, {"message": "Denied"})
+                    return request(method, url, **kwargs)
+                with self.subTest(status=status), patch.object(self.http, "request", side_effect=denied):
+                    self.assert_bad_descriptor(store, saved, descriptor)
+        self.install_descriptor(store, saved, descriptor)
+
+    def test_disk_guards_preserve_verified_parent_and_cleanup_restore_work(self):
+        store, saved, job, _ = self.page_source()
+        self.advance_captured(job)
+        saved, descriptor = self.page_save(store, saved, job)
+        previous = self.keep_state(store)
+        self.advance_captured(job)
+        with patch("src.pop_lab_background.shutil.disk_usage", return_value=SimpleNamespace(free=0)):
+            with self.assertRaises(BackgroundError): store.checkpoint(saved, job, "no space")
+            self.assert_bad_descriptor(store, saved, descriptor)
+        self.assertIs(store._page_checkpoint_state, previous)
+        self.assertTrue(previous.path.is_file())
+        self.assertEqual(store.get_manifest(saved["job_id"])["checkpoint"], saved["checkpoint"])
+
+    def test_same_owner_fork_publication_does_not_mutate_original_page_map(self):
+        store, saved, job, _ = self.page_source()
+        self.advance_captured(job)
+        saved, _ = self.page_save(store, saved, job)
+        original = self.keep_state(store)
+        before = self.digest(original.path)
+        publisher = store.fork_for_checkpoint(session=self.http)
+        self.keep_state(publisher)
+        self.advance_captured(job)
+        published, descriptor = self.page_save(publisher, saved, job)
+        self.assertIs(store._page_checkpoint_state, original)
+        self.assertEqual(self.digest(original.path), before)
+        self.assertNotEqual(store._page_checkpoint_state.path, publisher._page_checkpoint_state.path)
+        self.assertEqual(publisher._page_checkpoint_state.checkpoint, published["checkpoint"])
+        cold = self.page_store()
+        self.assert_restored_exact(cold, published, self.oracle(job), descriptor)
+        self.keep_state(cold)
+
+    def test_optional_bulk_page_indexes_and_packs_restore_exactly_once(self):
+        import base64
+        from collections import Counter
+        store, saved, job, _ = self.page_source()
+        with job._connect() as connection:
+            connection.execute("CREATE TABLE bulk_page_capacity(payload BLOB)")
+            connection.execute("INSERT INTO bulk_page_capacity VALUES (?)", (os.urandom(1_600_000),))
+        expected = self.oracle(job)
+        with patch("src.pop_lab_background._CHECKPOINT_PAGE_RAW_BYTES", 4200):
+            saved, descriptor = self.page_save(store, saved, job)
+            records = self.index_records(store, descriptor)
+            indexes = [item["path"] for item in descriptor["indexes"]]
+            packs = [self.PACK_PREFIX+row[2]+".enc" for row in records if row[0] == 0]
+            self.assertGreaterEqual(len(indexes), 8)
+            self.assertGreaterEqual(len(packs), 8)
+            objects = {}
+            for path in indexes+packs:
+                encrypted = base64.b64decode(self.http.files[path]["content"])
+                sha = hashlib.sha1(b"blob "+str(len(encrypted)).encode()+b"\0"+encrypted).hexdigest()
+                objects[path] = {"sha": sha, "size": len(encrypted), "encrypted": encrypted}
+                self.http.files[path]["sha"] = sha
+            metadata = {"objects": objects, "commit": "c"*40, "tree": "d"*40}
+            reader = BackgroundStore(store.config, self.http, bulk_checkpoint_reads=True, page_checkpoint_writes=True)
+            before = len(self.http.calls)
+            with BulkCheckpointReadTests.transport(self, reader, metadata) as transport:
+                self.assert_restored_exact(reader, saved, expected, descriptor)
+            self.keep_state(reader)
+            counts = Counter(sha for batch in transport["fetches"] for sha in batch)
+            self.assertEqual(counts, Counter(item["sha"] for item in objects.values()))
+            self.assertTrue(all(not folder.exists() for folder in transport["folders"]))
+            selected = set(indexes+packs)
+            selected_blobs = {item["sha"] for item in objects.values()}
+            self.assertFalse(any(suffix.removeprefix("/contents/") in selected
+                                 or suffix.removeprefix("/git/blobs/") in selected_blobs
+                                 for method, suffix, _ in self.http.calls[before:] if method == "GET"))
+
+    def test_metadata_map_copy_reserve_boundary_preserves_original_and_cleans_pending(self):
+        from src import pop_lab_background as background
+        store, saved, job, _ = self.page_source()
+        self.advance_captured(job)
+        saved, _ = self.page_save(store, saved, job)
+        original = self.keep_state(store)
+        before = self.digest(original.path)
+        required = 2*original.path.stat().st_size
+        boundary = required+2*background._CHECKPOINT_PAGE_RAW_BYTES+64*1024*1024
+        with patch("src.pop_lab_background.shutil.disk_usage", return_value=SimpleNamespace(free=boundary)):
+            store._require_page_map_space(original.path, required)
+        made = []
+        create = tempfile.mkdtemp
+        def capture(*args, **kwargs):
+            folder = Path(create(*args, **kwargs)); made.append(folder)
+            return str(folder)
+        with patch("src.pop_lab_background.tempfile.mkdtemp", side_effect=capture), \
+             patch("src.pop_lab_background.shutil.disk_usage", return_value=SimpleNamespace(free=boundary-1)):
+            with self.assertRaises(BackgroundError): store.fork_for_checkpoint(session=self.http)
+        self.assertTrue(made)
+        self.assertTrue(all(not folder.exists() for folder in made))
+        self.assertIs(store._page_checkpoint_state, original)
+        self.assertEqual(self.digest(original.path), before)
+        self.assertEqual(store.get_manifest(saved["job_id"])["checkpoint"], saved["checkpoint"])
+
+    def test_metadata_restore_reserve_fails_after_raw_sqlite_would_fit(self):
+        from src import pop_lab_background as background
+        store, saved, job, _ = self.page_source()
+        self.advance_captured(job)
+        saved, descriptor = self.page_save(store, saved, job)
+        original = self.keep_state(store)
+        free = 2*background._CHECKPOINT_PAGE_RAW_BYTES+64*1024*1024-1
+        self.assertGreater(free, max(descriptor["bytes"], descriptor["base"]["bytes"])+64*1024*1024)
+        with patch("src.pop_lab_background.shutil.disk_usage", return_value=SimpleNamespace(free=free)):
+            self.assert_bad_descriptor(store, saved, descriptor)
+        self.assertIs(store._page_checkpoint_state, original)
+        self.assertTrue(original.path.is_file())
+        self.assertEqual(store.get_manifest(saved["job_id"])["checkpoint"], saved["checkpoint"])
+
+    def test_metadata_growth_reserve_preserves_verified_state_after_copy_can_fit(self):
+        from src import pop_lab_background as background
+        store, saved, job, _ = self.page_source()
+        self.advance_captured(job)
+        saved, _ = self.page_save(store, saved, job)
+        original = self.keep_state(store)
+        before = self.digest(original.path)
+        self.advance_captured(job)
+        reserve = 2*background._CHECKPOINT_PAGE_RAW_BYTES+64*1024*1024
+        free = reserve+2*original.path.stat().st_size
+        with job._connect() as connection:
+            raw_bytes = connection.execute("PRAGMA page_count").fetchone()[0]*connection.execute("PRAGMA page_size").fetchone()[0]
+        self.assertGreater(free, raw_bytes+64*1024*1024)
+        made = []
+        create = tempfile.mkdtemp
+        def capture(*args, **kwargs):
+            folder = Path(create(*args, **kwargs)); made.append(folder)
+            return str(folder)
+        with patch("src.pop_lab_background.tempfile.mkdtemp", side_effect=capture), \
+             patch("src.pop_lab_background.shutil.disk_usage", return_value=SimpleNamespace(free=free)):
+            with self.assertRaises(BackgroundError): store.checkpoint(saved, job, "metadata growth cannot fit")
+        self.assertTrue(any(folder.name.startswith("pop-page-map-") for folder in made))
+        self.assertTrue(all(not folder.exists() for folder in made))
+        self.assertIs(store._page_checkpoint_state, original)
+        self.assertEqual(self.digest(original.path), before)
+        self.assertEqual(store.get_manifest(saved["job_id"])["checkpoint"], saved["checkpoint"])
+
+    def assert_changed_capture_rejected(self, mutation):
+        store, saved, job, _ = self.page_source()
+        previous = self.keep_state(store)
+        before_map = self.digest(previous.path)
+        self.advance_captured(job)
+        expected = self.oracle(job)
+        with store.capture_checkpoint(saved, job) as capture:
+            frozen = Path(capture.job.path)
+            self.assertGreater(frozen.stat().st_size, len(previous.hashes)//32*4096)
+            fingerprint = store._page_fingerprint
+            changed = []
+            def alter(path, **kwargs):
+                result = fingerprint(path, **kwargs)
+                if Path(path) == frozen and not changed:
+                    changed.append(True)
+                    with frozen.open("r+b") as stream:
+                        if mutation == "growth":
+                            stream.seek(0, 2); stream.write(b"x"*4096)
+                        elif mutation == "truncation":
+                            stream.truncate(result[0]-4096)
+                        else:
+                            position = result[0]-4096+64
+                            stream.seek(position); value = stream.read(1)
+                            stream.seek(position); stream.write(bytes([value[0]^1]))
+                return result
+            made = []
+            create = tempfile.mkdtemp
+            def temporary(*args, **kwargs):
+                folder = Path(create(*args, **kwargs)); made.append(folder)
+                return str(folder)
+            with patch.object(store, "_page_fingerprint", side_effect=alter), \
+                 patch.object(store, "_mutate_manifest", wraps=store._mutate_manifest) as parent, \
+                 patch("src.pop_lab_background.tempfile.mkdtemp", side_effect=temporary):
+                with self.assertRaises((BackgroundError, ValueError)):
+                    store.publish_checkpoint(saved, capture, "mutated capture must not publish", status="partial")
+            parent.assert_not_called()
+            self.assertTrue(changed)
+            self.assertTrue(all(not folder.exists() for folder in made))
+        self.assertFalse(frozen.exists())
+        self.assertIs(store._page_checkpoint_state, previous)
+        self.assertEqual(self.digest(previous.path), before_map)
+        self.assertEqual(store.get_manifest(saved["job_id"])["checkpoint"], saved["checkpoint"])
+        self.assertEqual(self.oracle(job), expected)
+
+    def test_captured_growth_and_truncation_cannot_publish_a_mismatched_snapshot(self):
+        for mutation in ("growth", "truncation"):
+            with self.subTest(mutation=mutation):
+                self.assert_changed_capture_rejected(mutation)
+
+    def test_changed_page_bytes_must_match_fingerprints_before_parent_cas(self):
+        self.assert_changed_capture_rejected("same_size_changed_page")
+
+    def test_restore_reserves_target_append_and_metadata_growth_together(self):
+        from src import pop_lab_background as background
+        store, saved, job, _ = self.page_source()
+        empty_map_bytes = self.keep_state(store).path.stat().st_size
+        with job._connect() as connection:
+            connection.execute("CREATE TABLE combined_space_fixture(payload BLOB)")
+            connection.execute("INSERT INTO combined_space_fixture VALUES (?)", (os.urandom(1_100_000),))
+        saved, descriptor = self.page_save(store, saved, job)
+        previous = self.keep_state(store)
+        previous_map = self.digest(previous.path)
+        append_bytes = descriptor["bytes"]-descriptor["base"]["bytes"]
+        metadata_bytes = max(0, 3*(descriptor["pages"]*512+descriptor["packs"]*256)-empty_map_bytes)
+        reserve = 2*background._CHECKPOINT_PAGE_RAW_BYTES+64*1024*1024
+        free = reserve+max(append_bytes, metadata_bytes)+min(append_bytes, metadata_bytes)//2
+        self.assertGreater(free, descriptor["bytes"]+64*1024*1024)
+        self.assertGreaterEqual(free, reserve+append_bytes)
+        self.assertGreaterEqual(free, reserve+metadata_bytes)
+        self.assertLess(free, reserve+append_bytes+metadata_bytes)
+        reader = self.page_store()
+        made = []
+        create = tempfile.mkdtemp
+        def capture(*args, **kwargs):
+            folder = Path(create(*args, **kwargs)); made.append(folder)
+            return str(folder)
+        with patch("src.pop_lab_background.shutil.disk_usage", return_value=SimpleNamespace(free=free)), \
+             patch("src.pop_lab_background.tempfile.mkdtemp", side_effect=capture), \
+             patch.object(reader, "_apply_page_packs", wraps=reader._apply_page_packs) as apply:
+            with self.assertRaisesRegex(BackgroundError, "page metadata"):
+                reader.restore_job(saved)
+        apply.assert_not_called()
+        self.assertTrue(all(not folder.exists() for folder in made))
+        self.assertIsNone(getattr(reader, "_page_checkpoint_state", None))
+        self.assertIs(store._page_checkpoint_state, previous)
+        self.assertEqual(self.digest(previous.path), previous_map)
+        self.assertEqual(store.get_manifest(saved["job_id"])["checkpoint"], saved["checkpoint"])
 
 
 if __name__ == "__main__":

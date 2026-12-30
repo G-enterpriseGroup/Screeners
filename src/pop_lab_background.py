@@ -6,7 +6,8 @@ This module does not import Streamlit until configuration is requested.
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass, field
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
@@ -17,6 +18,8 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import struct
+import subprocess
 import tempfile
 import threading
 import time
@@ -42,6 +45,16 @@ _CHECKPOINT_SQLITE_LIMIT = 512 * 1024 * 1024  # Legacy single-payload decompress
 _CHECKPOINT_CHUNK_PREFIX = _PREFIX + "checkpoints/chunks/"
 _CHECKPOINT_BUNDLE_PREFIX = _PREFIX + "checkpoints/bundles/"
 _CHECKPOINT_BUNDLE_CHUNKS = 2
+_CHECKPOINT_READ_BATCH_OBJECTS = 128
+_CHECKPOINT_READ_BATCH_BYTES = 512 * 1024 * 1024
+_CHECKPOINT_READ_RESERVE = 128 * 1024 * 1024
+_CHECKPOINT_PAGE_BYTES = 4096
+_CHECKPOINT_PAGE_RAW_BYTES = 4 * 1024 * 1024
+_CHECKPOINT_PAGE_PACK_PREFIX = _PREFIX + "checkpoints/pages/"
+_CHECKPOINT_PAGE_INDEX_PREFIX = _PREFIX + "checkpoints/page-indexes/"
+_CHECKPOINT_PAGE_MAGIC = b"POPPGv1\0"
+_CHECKPOINT_PAGE_HEADER = struct.Struct(">IIQ")
+_CHECKPOINT_PAGE_RECORD = struct.Struct(">Q32s")
 ENGINE_SCHEMA = 2
 MODEL_VERSION = "atm-lognormal-act365-zero-carry-v1"
 
@@ -71,6 +84,20 @@ class CheckpointCapture:
 
     def __exit__(self, *_):
         self.close()
+
+
+@dataclass(frozen=True)
+class _PageCheckpointState:
+    identity: tuple
+    checkpoint: str
+    base: bytes
+    descriptor: bytes
+    hashes: bytes = field(repr=False)
+    path: Path
+    _directory: Any = field(repr=False)
+
+    def close(self):
+        self._directory.cleanup()
 
 
 def _now() -> datetime:
@@ -159,10 +186,13 @@ class BackgroundConfig:
 
 
 class BackgroundStore:
-    def __init__(self, config: BackgroundConfig, session=None, *, rate_wait=False):
+    def __init__(self, config: BackgroundConfig, session=None, *, rate_wait=False, bulk_checkpoint_reads=False,
+                 page_checkpoint_writes=False):
         self.config = config
         self.http = session or requests.Session()
         self.rate_wait = bool(rate_wait)
+        self.bulk_checkpoint_reads = bool(bulk_checkpoint_reads)
+        self.page_checkpoint_writes = bool(page_checkpoint_writes)
         self.cipher = Fernet(config.runner_key.encode("ascii"))
         self._cache: dict[str, tuple[float, dict]] = {}
         self._conditional_reads = {}
@@ -170,12 +200,17 @@ class BackgroundStore:
 
     def fork_for_checkpoint(self, *, session=None):
         """Give the publisher its own HTTP session and verified-object caches."""
-        other = BackgroundStore(self.config, session, rate_wait=self.rate_wait)
+        other = BackgroundStore(self.config, session, rate_wait=self.rate_wait,
+                                bulk_checkpoint_reads=self.bulk_checkpoint_reads,
+                                page_checkpoint_writes=self.page_checkpoint_writes)
         other._verified_checkpoint_chunks = set(getattr(self, "_verified_checkpoint_chunks", ()))
         other._verified_checkpoint_bundles = set(getattr(self, "_verified_checkpoint_bundles", ()))
         other._checkpoint_bundle_pointers = dict(getattr(self, "_checkpoint_bundle_pointers", {}))
         other._checkpoint_use_chunks = getattr(self, "_checkpoint_use_chunks", False)
         other._legacy_checkpoint_jobs = set(getattr(self, "_legacy_checkpoint_jobs", ()))
+        state = getattr(self, "_page_checkpoint_state", None)
+        if state is not None:
+            other._page_checkpoint_state = self._copy_page_checkpoint_state(state)
         other._http_gate = self._http_gate
         return other
 
@@ -333,6 +368,10 @@ class BackgroundStore:
 
     def _read(self, path, ref=None, *, conditional=False, blob=None):
         path = self._path(path)
+        bulk = getattr(self, "_checkpoint_bulk_read", None)
+        if bulk is not None and ref is None and not conditional and path in bulk[0]:
+            encrypted, identity = bulk[1](path)
+            return self._decrypt_document(path, encrypted), identity
         cached = self._conditional_reads.get(path) if conditional and ref is None else None
         blob = blob if ref is None and not conditional else None
         result = (self._api("GET", "/git/blobs/"+blob) if blob else
@@ -353,18 +392,255 @@ class BackgroundStore:
             record = self._json(self._api("GET", "/git/blobs/" + str(record.get("sha", ""))))
         try:
             encrypted = base64.b64decode(record["content"])
-            if len(encrypted) > _MAX_DOCUMENT:
-                raise ValueError
-            envelope = json.loads(self.cipher.decrypt(encrypted))
-            if envelope.get("format") != "pop-lab-fernet-v1" or envelope.get("path") != path:
-                raise ValueError
-            data, sha = envelope["data"], record.get("sha")
+            data, sha = self._decrypt_document(path, encrypted), record.get("sha")
             etag = getattr(result, "headers", {}).get("ETag")
             if conditional and ref is None and etag:
                 self._conditional_reads[path] = (etag, json.loads(_canonical(data)), sha)
             return data, sha
         except (ValueError, KeyError, InvalidToken, TypeError):
             raise BackgroundError("Durable scan document failed authentication or format validation.") from None
+
+    def _decrypt_document(self, path, encrypted):
+        try:
+            if len(encrypted) > _MAX_DOCUMENT:
+                raise ValueError
+            envelope = json.loads(self.cipher.decrypt(encrypted))
+            if (not isinstance(envelope, dict) or envelope.get("format") != "pop-lab-fernet-v1"
+                    or envelope.get("path") != path):
+                raise ValueError
+            return envelope["data"]
+        except (ValueError, KeyError, InvalidToken, TypeError):
+            raise BackgroundError("Durable scan document failed authentication or format validation.") from None
+
+    @staticmethod
+    def _checkpoint_git_environment():
+        # Never inherit extra headers, credentials, tracing, proxy overrides or Git configuration.
+        return {"PATH": os.defpath, "LANG": "C", "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1",
+                "GIT_ASKPASS": "/bin/false", "SSH_ASKPASS": "/bin/false", "GCM_INTERACTIVE": "never"}
+
+    @staticmethod
+    def _checkpoint_git_command(git):
+        return [git, "-c", "credential.helper=", "-c", "http.extraHeader=", "-c", "http.sslVerify=true",
+                "-c", "http.followRedirects=false", "-c", "core.hooksPath="+os.devnull,
+                "-c", "core.attributesFile="+os.devnull, "-c", "protocol.allow=never",
+                "-c", "protocol.https.allow=always", "-c", "protocol.version=2",
+                "-c", "fetch.fsckObjects=true", "-c", "submodule.recurse=false"]
+
+    def _checkpoint_git(self):
+        git = shutil.which("git", path=os.defpath) if os.name == "posix" else None
+        if git:
+            try:
+                result = subprocess.run([git, "--version"], env=self._checkpoint_git_environment(),
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5, shell=False)
+                version = re.match(rb"git version (\d+)\.(\d+)", result.stdout)
+                if result.returncode == 0 and version and tuple(map(int, version.groups())) >= (2, 39):
+                    return git
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return None
+
+    def _checkpoint_bulk_plan(self, value, path, git, *, paths=None):
+        if not isinstance(value, dict) or type(value.get("bytes")) is not int or value["bytes"] <= 0:
+            return None
+        explicit_paths = paths is not None
+        if paths is None:
+            pointers = value.get("chunks") if value.get("format") == "pop-lab-sqlite-chunks-v1" else value.get("bundles") if value.get("format") == "pop-lab-sqlite-bundles-v1" else None
+            if not isinstance(pointers, list):
+                return None
+            paths = [item.get("path") if isinstance(item, dict) else None for item in pointers]
+        if not isinstance(paths, list) or len(paths) < 8:
+            return None
+        kinds = "chunks|bundles|pages|page-indexes" if explicit_paths else "chunks|bundles"
+        allowed = re.compile(re.escape(_PREFIX)+r"checkpoints/(?:"+kinds+r")/[a-f0-9]{64}\.enc\Z")
+        if any(not isinstance(item, str) or not allowed.fullmatch(item) for item in paths):
+            return None
+        ref = self._api("GET", "/git/ref/heads/"+quote(self.config.branch, safe="/"))
+        if ref.status_code == 404:
+            return None
+        commit = (self._json(ref).get("object") or {})
+        identity = commit.get("sha") if isinstance(commit, dict) and commit.get("type") == "commit" else None
+        if not isinstance(identity, str) or not re.fullmatch(r"[a-f0-9]{40}", identity):
+            return None
+        response = self._api("GET", "/git/commits/"+identity)
+        if response.status_code == 404:
+            return None
+        commit_data = self._json(response)
+        if commit_data.get("sha") != identity:
+            return None
+        tree = commit_data.get("tree")
+        tree = tree.get("sha") if isinstance(tree, dict) else None
+        if not isinstance(tree, str) or not re.fullmatch(r"[a-f0-9]{40}", tree):
+            return None
+        response = self._api("GET", "/git/trees/"+tree, params={"recursive": "1"})
+        if response.status_code == 404:
+            return None
+        data = self._json(response)
+        if data.get("sha") != tree or data.get("truncated") is not False or not isinstance(data.get("tree"), list):
+            return None
+        wanted, objects = set(paths), {}
+        for item in data["tree"]:
+            if not isinstance(item, dict) or item.get("path") not in wanted:
+                continue
+            name, sha, size = item["path"], item.get("sha"), item.get("size")
+            if (name in objects or item.get("type") != "blob" or item.get("mode") != "100644"
+                    or not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{40}", sha)
+                    or type(size) is not int or not 0 < size <= _MAX_DOCUMENT):
+                return None
+            objects[name] = (sha, size)
+        if set(objects) != wanted:
+            return None
+        batches, batch, unique, size = [], [], set(), 0
+        for name in paths:
+            extra = 0 if name in unique else objects[name][1]
+            if batch and (len(batch) >= _CHECKPOINT_READ_BATCH_OBJECTS or size+extra > _CHECKPOINT_READ_BATCH_BYTES):
+                batches.append(batch); batch, unique, size = [], set(), 0
+                extra = objects[name][1]
+            batch.append(name); unique.add(name); size += extra
+        if batch:
+            batches.append(batch)
+        largest = max(sum(objects[name][1] for name in set(batch)) for batch in batches)
+        allocation = max(0, value["bytes"]-(path.stat().st_size if path.exists() else 0)) if explicit_paths else value["bytes"]
+        if allocation+3*largest+_CHECKPOINT_READ_RESERVE > shutil.disk_usage(path.parent).free:
+            return None
+        return {"git": git, "commit": identity, "tree": tree, "objects": objects, "paths": paths,
+                "batches": batches, "bytes": value["bytes"]}
+
+    @staticmethod
+    def _run_checkpoint_git(command, directory, environment, *, input=None):
+        try:
+            result = subprocess.run(command, cwd=directory, env=environment, input=input,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=180, shell=False)
+            if result.returncode == 0 and len(result.stdout) <= 1024:
+                return result.stdout
+        except (OSError, subprocess.SubprocessError):
+            pass
+        raise BackgroundError("Bulk encrypted checkpoint transfer failed; saved checkpoints are preserved. No alternate transport was attempted.") from None
+
+    @contextmanager
+    def _checkpoint_bulk_batch(self, plan, batch, path):
+        objects = plan["objects"]
+        total = sum(objects[name][1] for name in set(batch))
+        remaining = max(0, plan["bytes"]-(path.stat().st_size if path.exists() else 0))
+        if remaining+3*total+_CHECKPOINT_READ_RESERVE > shutil.disk_usage(path.parent).free:
+            raise BackgroundError("Insufficient temporary disk space for bulk checkpoint restoration; saved checkpoints are preserved.")
+        with tempfile.TemporaryDirectory(prefix="pop-checkpoint-read-", dir=path.parent) as folder:
+            directory = Path(folder); directory.chmod(0o700)
+            askpass = directory/"askpass.sh"
+            askpass.write_text('#!/bin/sh\ncase "$1" in\n*"Username"*) printf "%s\\n" "x-access-token";;\n*"Password"*) printf "%s\\n" "$POP_CHECKPOINT_GIT_TOKEN";;\n*) exit 1;;\nesac\n')
+            askpass.chmod(0o700)
+            child_home = directory/"home"
+            child_home.mkdir(mode=0o700)
+            environment = self._checkpoint_git_environment()
+            network = {**environment, "HOME": str(child_home), "GIT_ASKPASS": str(askpass),
+                       "POP_CHECKPOINT_GIT_TOKEN": self.config.github_token}
+            command = self._checkpoint_git_command(plan["git"])
+            repository = directory/"objects"
+            run = lambda args, remote=False, input=None: self._run_checkpoint_git(command+args,
+                directory if args[0] == "init" else repository, network if remote else environment, input=input)
+            run(["init", "--bare", "--quiet", str(repository)])
+            run(["remote", "add", "origin", "https://github.com/"+self.config.repository+".git"])
+            run(["config", "remote.origin.promisor", "true"])
+            run(["config", "remote.origin.partialclonefilter", "blob:none"])
+            run(["fetch", "--no-tags", "--depth=1", "--filter=blob:none", "origin", plan["commit"]], True)
+            if run(["rev-parse", "FETCH_HEAD"]).strip().decode() != plan["commit"]:
+                raise BackgroundError("Bulk checkpoint commit identity failed validation.")
+            if run(["rev-parse", "FETCH_HEAD^{tree}"]).strip().decode() != plan["tree"]:
+                raise BackgroundError("Bulk checkpoint tree identity failed validation.")
+            if run(["rev-list", "--count", "FETCH_HEAD"]).strip() != b"1":
+                raise BackgroundError("Bulk checkpoint history depth failed validation.")
+            identities = list(dict.fromkeys(objects[name][0] for name in batch))
+            run(["fetch", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no",
+                 "--filter=blob:none", "origin", "--stdin"], True,
+                input="".join(sha+"\n" for sha in identities).encode())
+            process, completed = None, False
+            try:
+                # Protocol denial also prevents lazy network access on older Git releases.
+                process = subprocess.Popen(command+["-c", "protocol.https.allow=never", "cat-file", "--batch"],
+                    cwd=repository, env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, shell=False)
+                def read(name):
+                    sha, size = objects[name]
+                    try:
+                        process.stdin.write((sha+"\n").encode()); process.stdin.flush()
+                        header = process.stdout.readline(128).split()
+                        if header != [sha.encode(), b"blob", str(size).encode()]:
+                            raise ValueError
+                        encrypted = process.stdout.read(size)
+                        if (len(encrypted) != size or process.stdout.read(1) != b"\n"
+                                or hashlib.sha1(b"blob "+str(size).encode()+b"\0"+encrypted).hexdigest() != sha):
+                            raise ValueError
+                        return encrypted, sha
+                    except (OSError, ValueError):
+                        raise BackgroundError("Bulk checkpoint object identity, type or size failed validation.") from None
+                yield read
+                completed = True
+            except OSError:
+                raise BackgroundError("Bulk encrypted checkpoint reader failed; saved checkpoints are preserved.") from None
+            finally:
+                if process is not None:
+                    try:
+                        process.stdin.close(); process.stdout.close()
+                    except OSError:
+                        pass
+                    try:
+                        status = process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill(); status = process.wait(timeout=5)
+                    if completed and status:
+                        raise BackgroundError("Bulk encrypted checkpoint reader failed; saved checkpoints are preserved.")
+
+    @contextmanager
+    def _checkpoint_bulk_source(self, value, path, *, paths=None):
+        git = self._checkpoint_git() if self.bulk_checkpoint_reads else None
+        plan = (self._checkpoint_bulk_plan(value, path, git) if paths is None else
+                self._checkpoint_bulk_plan(value, path, git, paths=paths)) if git else None
+        previous = getattr(self, "_checkpoint_bulk_read", None)
+        active = None
+        if plan is not None:
+            batch_number, batch_end, offset, batch_reader = -1, 0, 0, None
+            batch_started = batch_bytes = batch_objects = 0
+            def close_batch(report):
+                nonlocal active
+                if active is not None:
+                    pending, active = active, None
+                    pending.__exit__(None, None, None)
+                    if report:
+                        print(f"P.O.P bulk checkpoint batch {batch_number+1}/{len(plan['batches'])} complete // "
+                              f"{batch_objects} objects // {batch_bytes} encrypted bytes // "
+                              f"{time.monotonic()-batch_started:.2f}s", flush=True)
+            def read(name):
+                nonlocal active, batch_number, batch_end, offset, batch_reader, batch_started, batch_bytes, batch_objects
+                if offset >= len(plan["paths"]) or plan["paths"][offset] != name:
+                    raise BackgroundError("Bulk checkpoint object order failed validation.")
+                if offset >= batch_end:
+                    close_batch(True)
+                    batch_number += 1
+                    batch = plan["batches"][batch_number]
+                    batch_objects = len({plan["objects"][item][0] for item in batch})
+                    batch_bytes = sum(plan["objects"][item][1] for item in set(batch))
+                    batch_started = time.monotonic()
+                    print(f"P.O.P bulk checkpoint batch {batch_number+1}/{len(plan['batches'])} start // "
+                          f"{batch_objects} objects // {batch_bytes} encrypted bytes", flush=True)
+                    active = self._checkpoint_bulk_batch(plan, batch, path)
+                    batch_reader = active.__enter__()
+                    batch_end += len(batch)
+                offset += 1
+                return batch_reader(name)
+            self._checkpoint_bulk_read = (set(plan["paths"]), read)
+        completed = False
+        try:
+            yield
+            completed = True
+        finally:
+            try:
+                if active is not None:
+                    close_batch(completed)
+            finally:
+                if previous is None:
+                    self.__dict__.pop("_checkpoint_bulk_read", None)
+                else:
+                    self._checkpoint_bulk_read = previous
 
     def _prefetch_checkpoint_blobs(self, paths):
         """Resolve immutable restore objects once; their ciphertext still authenticates each path."""
@@ -794,7 +1070,12 @@ class BackgroundStore:
                 raise ValueError
             directory = Path(tempfile.mkdtemp(prefix="pop-recorded-source-")); directory.chmod(0o700)
             path = directory/"scan.sqlite"
-            self._restore_sqlite_checkpoint(data["sqlite"], path)
+            if (isinstance(data["sqlite"], dict) and data["sqlite"].get("format") == "pop-lab-sqlite-pages-v1"
+                    and self._page_identity(data["sqlite"]) != (job_id, scope, expected_signature, expected_scan, data["generation"])):
+                raise ValueError
+            page_state = self._restore_sqlite_checkpoint(data["sqlite"], path)
+            if page_state is not None:
+                page_state.close()
             with sqlite3.connect(path) as connection:
                 if connection.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                     raise ValueError
@@ -999,6 +1280,344 @@ class BackgroundStore:
         return updated
 
     @staticmethod
+    def _page_identity(value):
+        identity = tuple(value.get(key) for key in ("job_id", "scope", "signature", "scan_signature", "generation"))
+        _job_id(identity[0])
+        if any(not isinstance(item, str) or not item for item in identity[1:]):
+            raise ValueError
+        return identity
+
+    @staticmethod
+    def _page_snapshot_stat(path):
+        try:
+            value = path.stat()
+            return value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns
+        except OSError:
+            raise BackgroundError("SQLite checkpoint changed during publication; saved checkpoints are preserved.") from None
+
+    @staticmethod
+    def _page_fingerprint(path, *, collect=True):
+        size = path.stat().st_size
+        whole, hashes, total = hashlib.sha256(), bytearray(), 0
+        with path.open("rb") as source:
+            header = source.read(100)
+            if (size <= 0 or size % _CHECKPOINT_PAGE_BYTES or header[:16] != b"SQLite format 3\0"
+                    or int.from_bytes(header[16:18], "big") != _CHECKPOINT_PAGE_BYTES
+                    or int.from_bytes(header[28:32], "big") != size // _CHECKPOINT_PAGE_BYTES):
+                raise ValueError
+            source.seek(0)
+            while raw := source.read(_CHECKPOINT_CHUNK_BYTES):
+                total += len(raw)
+                whole.update(raw)
+                if collect:
+                    for offset in range(0, len(raw), _CHECKPOINT_PAGE_BYTES):
+                        hashes.extend(hashlib.sha256(raw[offset:offset+_CHECKPOINT_PAGE_BYTES]).digest())
+        if total != size or path.stat().st_size != size:
+            raise BackgroundError("SQLite checkpoint changed during publication; saved checkpoints are preserved.")
+        return size, whole.hexdigest(), bytes(hashes)
+
+    @staticmethod
+    @contextmanager
+    def _page_map(path, *, readonly=False):
+        connection = sqlite3.connect(path.resolve().as_uri()+"?mode=ro", uri=True) if readonly else sqlite3.connect(path)
+        try:
+            with connection:
+                yield connection
+        finally:
+            connection.close()
+
+    @staticmethod
+    def _require_page_map_space(path, required_bytes):
+        if required_bytes+2*_CHECKPOINT_PAGE_RAW_BYTES+64*1024*1024 > shutil.disk_usage(path.parent).free:
+            raise BackgroundError("Insufficient temporary disk space for checkpoint page metadata; saved checkpoints are preserved.")
+
+    @staticmethod
+    def _empty_page_map():
+        directory = tempfile.TemporaryDirectory(prefix="pop-page-map-")
+        folder = Path(directory.name); folder.chmod(0o700)
+        path = folder / "pages.sqlite"; path.touch(mode=0o600)
+        try:
+            BackgroundStore._require_page_map_space(path, 0)
+            with BackgroundStore._page_map(path) as connection:
+                connection.executescript("""CREATE TABLE overlay(page INTEGER PRIMARY KEY,pack TEXT NOT NULL,slot INTEGER NOT NULL,
+                    UNIQUE(pack,slot));CREATE INDEX overlay_pack ON overlay(pack,page);
+                    CREATE TABLE packs(digest TEXT PRIMARY KEY,bytes INTEGER NOT NULL,pages INTEGER NOT NULL,file_pages INTEGER NOT NULL);""")
+            return directory, path
+        except BaseException:
+            directory.cleanup()
+            raise
+
+    def _copy_page_checkpoint_state(self, state):
+        directory, path = self._empty_page_map()
+        try:
+            self._require_page_map_space(path, 2*state.path.stat().st_size)
+            with self._page_map(state.path, readonly=True) as source, self._page_map(path) as target:
+                source.backup(target)
+            return replace(state, path=path, _directory=directory)
+        except BaseException:
+            directory.cleanup()
+            raise
+
+    def _adopt_page_checkpoint_state(self, other):
+        state = getattr(other, "_page_checkpoint_state", None)
+        if state is not None:
+            # Verified maps never mutate; each future write/fork clones first.
+            self._page_checkpoint_state = state
+
+    def _initial_page_checkpoint_state(self, path, identity, checkpoint, descriptor):
+        size, digest, hashes = self._page_fingerprint(path)
+        base = dict(zip(("job_id", "scope", "signature", "scan_signature", "generation"), identity))
+        base.update(path=self._job_path(identity[0], checkpoint), bytes=size, sha256=digest)
+        directory, mapping = self._empty_page_map()
+        return _PageCheckpointState(identity, checkpoint, _canonical(base), _canonical(descriptor), hashes, mapping, directory)
+
+    @staticmethod
+    def _decode_page_object(data, digest, size, format):
+        if (not isinstance(data, dict) or data.get("format") != format or data.get("encoding") != "base64+zlib"
+                or data.get("sha256") != digest or type(size) is not int or not 0 < size <= _CHECKPOINT_PAGE_RAW_BYTES
+                or type(data.get("bytes")) is not int or data["bytes"] != size
+                or not isinstance(data.get("content"), str)
+                or len(data["content"]) > 4*((_CHECKPOINT_PAGE_RAW_BYTES+65536+2)//3)):
+            raise ValueError
+        packed = base64.b64decode(data["content"], validate=True)
+        decoder = zlib.decompressobj(); raw = decoder.decompress(packed, size+1)
+        if (len(raw) != size or not decoder.eof or decoder.unused_data or decoder.unconsumed_tail
+                or hashlib.sha256(raw).hexdigest() != digest):
+            raise ValueError
+        return raw
+
+    def _ensure_page_object(self, raw, prefix, format, **fields):
+        if not 0 < len(raw) <= _CHECKPOINT_PAGE_RAW_BYTES:
+            raise ValueError
+        digest = hashlib.sha256(raw).hexdigest()
+        data = dict(format=format, encoding="base64+zlib", bytes=len(raw), sha256=digest,
+                    content=base64.b64encode(zlib.compress(raw, 3)).decode(), **fields)
+        path = prefix+digest+".enc"
+        for _ in range(4):
+            existing, identity = self._read(path)
+            if existing is not None:
+                if (self._decode_page_object(existing, digest, len(raw), format) != raw
+                        or any(type(existing.get(key)) is not type(value) or existing.get(key) != value for key, value in fields.items())):
+                    raise ValueError
+                return digest
+            if self._write(path, data, identity):
+                return digest
+        raise BackgroundError("SQLite page publication conflicted; retain the last verified checkpoint.")
+
+    def _publish_sqlite_pages(self, path, state, checkpoint):
+        pending = self._copy_page_checkpoint_state(state)
+        try:
+            captured_stat = self._page_snapshot_stat(path)
+            size, digest, hashes = self._page_fingerprint(path)
+            if self._page_snapshot_stat(path) != captured_stat:
+                raise BackgroundError("SQLite checkpoint changed during publication; saved checkpoints are preserved.")
+            previous = json.loads(state.descriptor)
+            previous_hash = previous.get("sha256") if isinstance(previous, dict) else json.loads(state.base)["sha256"]
+            if digest == previous_hash and size == len(state.hashes)//32*_CHECKPOINT_PAGE_BYTES:
+                return previous, replace(pending, checkpoint=checkpoint)
+            pages = size // _CHECKPOINT_PAGE_BYTES
+            capacity = (_CHECKPOINT_PAGE_RAW_BYTES-24)//(_CHECKPOINT_PAGE_RECORD.size+_CHECKPOINT_PAGE_BYTES)
+            with self._page_map(pending.path) as connection, path.open("rb") as source:
+                batch = []
+                metadata_bytes = pending.path.stat().st_size
+                def flush():
+                    nonlocal metadata_bytes
+                    if not batch:
+                        return
+                    metadata_bytes += len(batch)*512+256
+                    self._require_page_map_space(pending.path, 3*metadata_bytes)
+                    raw = _CHECKPOINT_PAGE_MAGIC+_CHECKPOINT_PAGE_HEADER.pack(_CHECKPOINT_PAGE_BYTES, len(batch), pages)+b"".join(
+                        _CHECKPOINT_PAGE_RECORD.pack(number, page_hash)+data for number, page_hash, data in batch)
+                    pack = hashlib.sha256(raw).hexdigest()
+                    if not connection.execute("SELECT 1 FROM packs WHERE digest=?", (pack,)).fetchone():
+                        self._ensure_page_object(raw, _CHECKPOINT_PAGE_PACK_PREFIX, "pop-lab-sqlite-page-pack-v1",
+                                                 page_bytes=_CHECKPOINT_PAGE_BYTES, pages=len(batch), file_pages=pages)
+                    connection.execute("INSERT OR IGNORE INTO packs VALUES (?,?,?,?)", (pack, len(raw), len(batch), pages))
+                    connection.executemany("INSERT OR REPLACE INTO overlay VALUES (?,?,?)",
+                                           ((number, pack, slot) for slot, (number, _, _) in enumerate(batch)))
+                    batch.clear()
+                number = total = 0
+                while raw := source.read(_CHECKPOINT_PAGE_BYTES):
+                    offset = number*32; page_hash = hashes[offset:offset+32]
+                    total += len(raw)
+                    if (len(raw) != _CHECKPOINT_PAGE_BYTES or len(page_hash) != 32
+                            or hashlib.sha256(raw).digest() != page_hash):
+                        raise BackgroundError("SQLite checkpoint changed during publication; saved checkpoints are preserved.")
+                    if offset >= len(state.hashes) or page_hash != state.hashes[offset:offset+32]:
+                        batch.append((number, page_hash, raw))
+                        if len(batch) == capacity:
+                            flush()
+                    number += 1
+                flush()
+                if total != size or self._page_snapshot_stat(path) != captured_stat:
+                    raise BackgroundError("SQLite checkpoint changed during publication; saved checkpoints are preserved.")
+                connection.execute("DELETE FROM overlay WHERE page>=?", (pages,))
+                connection.execute("DELETE FROM packs WHERE digest NOT IN (SELECT pack FROM overlay)")
+                connection.execute("CREATE TEMP TABLE ordinals(number INTEGER PRIMARY KEY,digest TEXT UNIQUE)")
+                connection.execute("INSERT INTO ordinals(digest) SELECT digest FROM packs ORDER BY digest")
+                old_indexes = {item["sha256"] for item in previous.get("indexes", [])} if isinstance(previous, dict) else set()
+                indexes, items, length = [], [], 2
+                def index_flush():
+                    nonlocal length
+                    if not items:
+                        return
+                    raw = b"["+b",".join(items)+b"]"; index = hashlib.sha256(raw).hexdigest()
+                    if index not in old_indexes:
+                        self._ensure_page_object(raw, _CHECKPOINT_PAGE_INDEX_PREFIX, "pop-lab-sqlite-page-index-v1", items=len(items))
+                    indexes.append(dict(path=_CHECKPOINT_PAGE_INDEX_PREFIX+index+".enc", bytes=len(raw), sha256=index, items=len(items)))
+                    items.clear(); length = 2
+                def index_item(item):
+                    nonlocal length
+                    raw = _canonical(item)
+                    if items and length+len(raw)+1 > _CHECKPOINT_PAGE_RAW_BYTES:
+                        index_flush()
+                    items.append(raw); length += len(raw)+(1 if len(items)>1 else 0)
+                for row in connection.execute("SELECT o.number-1,p.digest,p.bytes,p.pages,p.file_pages FROM ordinals o JOIN packs p ON p.digest=o.digest ORDER BY o.number"):
+                    index_item([0, *row])
+                for row in connection.execute("SELECT p.page,o.number-1,p.slot FROM overlay p JOIN ordinals o ON o.digest=p.pack ORDER BY p.page"):
+                    index_item([1, *row])
+                index_flush()
+                count = connection.execute("SELECT COUNT(*) FROM overlay").fetchone()[0]
+                packs = connection.execute("SELECT COUNT(*) FROM packs").fetchone()[0]
+            value = dict(zip(("job_id", "scope", "signature", "scan_signature", "generation"), state.identity))
+            value.update(format="pop-lab-sqlite-pages-v1", page_bytes=_CHECKPOINT_PAGE_BYTES, bytes=size, sha256=digest,
+                         base=json.loads(state.base), pages=count, packs=packs, indexes=indexes)
+            if self._page_snapshot_stat(path) != captured_stat:
+                raise BackgroundError("SQLite checkpoint changed during publication; saved checkpoints are preserved.")
+            return value, replace(pending, checkpoint=checkpoint, descriptor=_canonical(value), hashes=hashes)
+        except BaseException:
+            pending.close()
+            raise
+
+    def _restore_sqlite_pages(self, value, path):
+        identity = self._page_identity(value)
+        size, digest = value.get("bytes"), value.get("sha256")
+        base, indexes = value.get("base"), value.get("indexes")
+        if (type(value.get("page_bytes")) is not int or value["page_bytes"] != _CHECKPOINT_PAGE_BYTES
+                or type(size) is not int or size <= 0 or size % _CHECKPOINT_PAGE_BYTES
+                or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
+                or not isinstance(base, dict) or self._page_identity(base) != identity
+                or not isinstance(base.get("path"), str)
+                or not re.fullmatch(re.escape(self._job_path(identity[0], "checkpoint-")[:-4])+r"[a-f0-9]{32}\.enc", base["path"])
+                or type(base.get("bytes")) is not int or base["bytes"] <= 0 or base["bytes"] % _CHECKPOINT_PAGE_BYTES
+                or not isinstance(base.get("sha256"), str) or not re.fullmatch(r"[a-f0-9]{64}", base["sha256"])
+                or type(value.get("pages")) is not int or not 0 <= value["pages"] <= size//_CHECKPOINT_PAGE_BYTES
+                or type(value.get("packs")) is not int or not 0 <= value["packs"] <= value["pages"]
+                or not isinstance(indexes, list) or bool(indexes) != bool(value["pages"])):
+            raise ValueError
+        self._require_checkpoint_space(path, max(size, base["bytes"]))
+        original = self.load_document(base["path"])
+        _check_version(original or {})
+        if (not original or tuple(original.get(key) for key in ("signature", "scan_signature", "generation")) != identity[2:]
+                or not isinstance(original.get("sqlite"), (dict, str))
+                or isinstance(original["sqlite"], dict) and original["sqlite"].get("format") == "pop-lab-sqlite-pages-v1"):
+            raise ValueError
+        self._restore_sqlite_checkpoint(original["sqlite"], path)
+        actual_size, actual_hash, _ = self._page_fingerprint(path, collect=False)
+        if (actual_size, actual_hash) != (base["bytes"], base["sha256"]):
+            raise ValueError
+        directory, mapping = self._empty_page_map()
+        try:
+            with self._page_map(mapping) as connection:
+                index_paths = [item.get("path") if isinstance(item, dict) else None for item in indexes] if self.bulk_checkpoint_reads else None
+                with self._checkpoint_bulk_source(value, path, paths=index_paths):
+                    self._read_page_indexes(value, connection)
+                pack_paths = [_CHECKPOINT_PAGE_PACK_PREFIX+row[0]+".enc" for row in
+                    connection.execute("SELECT digest FROM packs ORDER BY digest")] if self.bulk_checkpoint_reads else None
+                with self._checkpoint_bulk_source(value, path, paths=pack_paths):
+                    self._apply_page_packs(value, connection, path)
+            actual_size, actual_hash, hashes = self._page_fingerprint(path, collect=self.page_checkpoint_writes)
+            if (actual_size, actual_hash) != (size, digest):
+                raise ValueError
+            state = _PageCheckpointState(identity, "", _canonical(base), _canonical(value), hashes, mapping, directory)
+            if self.page_checkpoint_writes:
+                return state
+            state.close()
+            return None
+        except BaseException:
+            directory.cleanup()
+            raise
+
+    def _read_page_indexes(self, value, connection):
+        mapping = Path(connection.execute("PRAGMA database_list").fetchone()[2])
+        expected_metadata = value["pages"]*512+value["packs"]*256
+        remaining_target = max(0, value["bytes"]-value["base"]["bytes"])
+        self._require_page_map_space(mapping, remaining_target+max(0, 3*expected_metadata-mapping.stat().st_size))
+        connection.execute("CREATE TEMP TABLE ordinals(number INTEGER PRIMARY KEY,digest TEXT UNIQUE)")
+        pack_count = page_count = 0; last_page = -1; in_pages = False
+        for index in value["indexes"]:
+            self._require_page_map_space(mapping, remaining_target+max(0, 3*expected_metadata-mapping.stat().st_size))
+            if (not isinstance(index, dict) or type(index.get("bytes")) is not int
+                    or not 0 < index["bytes"] <= _CHECKPOINT_PAGE_RAW_BYTES
+                    or type(index.get("items")) is not int or index["items"] <= 0
+                    or not isinstance(index.get("sha256"), str) or not re.fullmatch(r"[a-f0-9]{64}", index["sha256"])
+                    or index.get("path") != _CHECKPOINT_PAGE_INDEX_PREFIX+index["sha256"]+".enc"):
+                raise ValueError
+            data = self.load_document(index["path"])
+            raw = self._decode_page_object(data, index["sha256"], index["bytes"], "pop-lab-sqlite-page-index-v1")
+            items = json.loads(raw)
+            if (not isinstance(items, list) or len(items) != index["items"]
+                    or type(data.get("items")) is not int or data["items"] != len(items)):
+                raise ValueError
+            for item in items:
+                if not isinstance(item, list) or not item or type(item[0]) is not int:
+                    raise ValueError
+                if item[0] == 0:
+                    if (in_pages or len(item) != 6 or type(item[1]) is not int or item[1] != pack_count
+                            or not isinstance(item[2], str) or not re.fullmatch(r"[a-f0-9]{64}", item[2])
+                            or any(type(number) is not int for number in item[3:])
+                            or not 0 < item[3] <= _CHECKPOINT_PAGE_RAW_BYTES or item[4] <= 0 or not 0 < item[5] <= 0xFFFFFFFF
+                            or item[3] != 24+item[4]*(_CHECKPOINT_PAGE_RECORD.size+_CHECKPOINT_PAGE_BYTES)):
+                        raise ValueError
+                    connection.execute("INSERT INTO packs VALUES (?,?,?,?)", tuple(item[2:]))
+                    connection.execute("INSERT INTO ordinals VALUES (?,?)", (pack_count, item[2])); pack_count += 1
+                elif item[0] == 1:
+                    in_pages = True
+                    if (len(item) != 4 or any(type(number) is not int for number in item[1:])
+                            or not last_page < item[1] < value["bytes"]//_CHECKPOINT_PAGE_BYTES or not 0 <= item[2] < pack_count
+                            or item[3] < 0):
+                        raise ValueError
+                    row = connection.execute("SELECT p.digest,p.pages FROM packs p JOIN ordinals o ON o.digest=p.digest WHERE o.number=?", (item[2],)).fetchone()
+                    if row is None or item[3] >= row[1]:
+                        raise ValueError
+                    connection.execute("INSERT INTO overlay VALUES (?,?,?)", (item[1], row[0], item[3]))
+                    last_page = item[1]; page_count += 1
+                else:
+                    raise ValueError
+        if (pack_count != value["packs"] or page_count != value["pages"]
+                or connection.execute("SELECT COUNT(*) FROM packs WHERE digest NOT IN (SELECT pack FROM overlay)").fetchone()[0]
+                or connection.execute("SELECT COUNT(*) FROM overlay WHERE page>=?", (value["base"]["bytes"]//_CHECKPOINT_PAGE_BYTES,)).fetchone()[0]
+                   != max(0, (value["bytes"]-value["base"]["bytes"])//_CHECKPOINT_PAGE_BYTES)):
+            raise ValueError
+
+    def _apply_page_packs(self, value, connection, path):
+        with path.open("r+b") as target:
+            for pack, length, count, file_pages in connection.execute("SELECT digest,bytes,pages,file_pages FROM packs ORDER BY digest"):
+                data = self.load_document(_CHECKPOINT_PAGE_PACK_PREFIX+pack+".enc")
+                raw = self._decode_page_object(data, pack, length, "pop-lab-sqlite-page-pack-v1")
+                if (any(type(data.get(key)) is not int for key in ("page_bytes", "pages", "file_pages"))
+                        or data.get("page_bytes") != _CHECKPOINT_PAGE_BYTES or data.get("pages") != count
+                        or data.get("file_pages") != file_pages or raw[:8] != _CHECKPOINT_PAGE_MAGIC
+                        or _CHECKPOINT_PAGE_HEADER.unpack_from(raw, 8) != (_CHECKPOINT_PAGE_BYTES, count, file_pages)):
+                    raise ValueError
+                selected = {slot: page for page, slot in connection.execute("SELECT page,slot FROM overlay WHERE pack=?", (pack,))}
+                previous = -1
+                for slot in range(count):
+                    offset = 24+slot*(_CHECKPOINT_PAGE_RECORD.size+_CHECKPOINT_PAGE_BYTES)
+                    page, page_hash = _CHECKPOINT_PAGE_RECORD.unpack_from(raw, offset)
+                    content = raw[offset+_CHECKPOINT_PAGE_RECORD.size:offset+_CHECKPOINT_PAGE_RECORD.size+_CHECKPOINT_PAGE_BYTES]
+                    if not previous < page < file_pages or hashlib.sha256(content).digest() != page_hash:
+                        raise ValueError
+                    previous = page
+                    if slot in selected:
+                        if selected.pop(slot) != page:
+                            raise ValueError
+                        target.seek(page*_CHECKPOINT_PAGE_BYTES); target.write(content)
+                if selected:
+                    raise ValueError
+            target.truncate(value["bytes"])
+
+    @staticmethod
     def _decode_sqlite_chunk(data, digest, size):
         if (not isinstance(data, dict) or data.get("format") != "pop-lab-sqlite-chunk-v1"
                 or data.get("encoding") != "base64+zlib" or data.get("sha256") != digest
@@ -1139,7 +1758,7 @@ class BackgroundStore:
                 or not isinstance(bundles, list) or len(bundles) != (size+bundle_size-1)//bundle_size):
             raise ValueError
         self._require_checkpoint_space(path, size)
-        blobs = self._prefetch_checkpoint_blobs([item.get("path") if isinstance(item, dict) else None for item in bundles])
+        blobs = {} if getattr(self, "_checkpoint_bulk_read", None) else self._prefetch_checkpoint_blobs([item.get("path") if isinstance(item, dict) else None for item in bundles])
         whole, total = hashlib.sha256(), 0
         current, current_pointers = set(), {}
         for index, bundle in enumerate(bundles):
@@ -1176,7 +1795,13 @@ class BackgroundStore:
         self._checkpoint_bundle_pointers = current_pointers
 
     def _restore_sqlite_checkpoint(self, value, path):
+        with self._checkpoint_bulk_source(value, path):
+            return self._restore_sqlite_checkpoint_contents(value, path)
+
+    def _restore_sqlite_checkpoint_contents(self, value, path):
         """Reconstruct new chunks or legacy zlib without a full raw copy in memory."""
+        if isinstance(value, dict) and value.get("format") == "pop-lab-sqlite-pages-v1":
+            return self._restore_sqlite_pages(value, path)
         whole, total = hashlib.sha256(), 0
         with path.open("wb") as target:
             path.chmod(0o600)
@@ -1211,7 +1836,7 @@ class BackgroundStore:
                     or not isinstance(chunks, list) or len(chunks) != (size+chunk_bytes-1)//chunk_bytes):
                 raise ValueError
             self._require_checkpoint_space(path, size)
-            blobs = self._prefetch_checkpoint_blobs([item.get("path") if isinstance(item, dict) else None for item in chunks])
+            blobs = {} if getattr(self, "_checkpoint_bulk_read", None) else self._prefetch_checkpoint_blobs([item.get("path") if isinstance(item, dict) else None for item in chunks])
             current = set()
             for index, chunk in enumerate(chunks):
                 expected_size = min(chunk_bytes, size-index*chunk_bytes)
@@ -1255,11 +1880,16 @@ class BackgroundStore:
         if not data or data.get("signature") != expected_signature:
             raise BackgroundError("Checkpoint criteria do not match this scan.")
         directory = None
+        page_state = None
         try:
             directory = Path(tempfile.mkdtemp(prefix="pop-background-"))
             directory.chmod(0o700)
             path = directory / "scan.sqlite"
-            self._restore_sqlite_checkpoint(data["sqlite"], path)
+            identity = (manifest["job_id"], manifest["scope"], expected_signature, expected_scan, data["generation"])
+            if (isinstance(data["sqlite"], dict) and data["sqlite"].get("format") == "pop-lab-sqlite-pages-v1"
+                    and self._page_identity(data["sqlite"]) != identity):
+                raise ValueError
+            page_state = self._restore_sqlite_checkpoint(data["sqlite"], path)
             with sqlite3.connect(path) as connection:
                 if connection.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                     raise ValueError
@@ -1279,12 +1909,24 @@ class BackgroundStore:
                 if len(jobs) >= 128:
                     jobs.clear()
                 jobs.add((manifest["job_id"], manifest["scope"]))
+            if self.page_checkpoint_writes:
+                if page_state is None:
+                    try:
+                        page_state = self._initial_page_checkpoint_state(path, identity, manifest["checkpoint"], data["sqlite"])
+                    except ValueError:
+                        pass  # Other valid SQLite page sizes retain the original writer.
+                if page_state is not None:
+                    self._page_checkpoint_state = replace(page_state, checkpoint=manifest["checkpoint"])
             return job
         except (ValueError, KeyError, TypeError, sqlite3.Error, zlib.error):
+            if page_state is not None:
+                page_state.close()
             if directory is not None:
                 shutil.rmtree(directory)
             raise BackgroundError("Durable SQLite checkpoint failed validation.") from None
         except BaseException:
+            if page_state is not None:
+                page_state.close()
             if directory is not None:
                 shutil.rmtree(directory)
             raise
@@ -1324,7 +1966,8 @@ class BackgroundStore:
         return self._checkpoint_cache_operation(self._publish_checkpoint, manifest, capture, log_text, **updates)
 
     def _checkpoint_cache_operation(self, operation, *args, **kwargs):
-        cache_names = ("_verified_checkpoint_chunks", "_verified_checkpoint_bundles", "_checkpoint_bundle_pointers")
+        cache_names = ("_verified_checkpoint_chunks", "_verified_checkpoint_bundles", "_checkpoint_bundle_pointers",
+                       "_page_checkpoint_state")
         previous = {name: getattr(self, name, None) for name in cache_names}
         try:
             return operation(*args, **kwargs)
@@ -1336,12 +1979,54 @@ class BackgroundStore:
                     setattr(self, name, value)
             raise
 
+    def _publish_page_checkpoint(self, manifest, capture, log_text, **updates):
+        captured_stat = self._page_snapshot_stat(Path(capture.job.path))
+        name = "checkpoint-" + uuid.uuid4().hex
+        log_name = "log-" + uuid.uuid4().hex
+        identity = (manifest["job_id"], manifest["scope"], capture.signature, capture.scan_signature, capture.job.generation)
+        state = getattr(self, "_page_checkpoint_state", None)
+        pending = None
+        try:
+            if state is not None and state.identity == identity and state.checkpoint == manifest.get("checkpoint"):
+                sqlite, pending = self._publish_sqlite_pages(Path(capture.job.path), state, name)
+            else:
+                preserve = (manifest["job_id"], manifest["scope"]) in getattr(self, "_legacy_checkpoint_jobs", ())
+                publish = self._publish_sqlite_checkpoint if preserve else self._publish_sqlite_bundles
+                sqlite = publish(Path(capture.job.path))
+                try:
+                    pending = self._initial_page_checkpoint_state(Path(capture.job.path), identity, name, sqlite)
+                except ValueError:
+                    pass
+            data = {"signature": capture.signature, "generation": capture.job.generation,
+                    "scan_signature": capture.scan_signature, "engine_schema": ENGINE_SCHEMA,
+                    "model_version": MODEL_VERSION, "sqlite": sqlite}
+            self.save_document(self._job_path(manifest["job_id"], name), data)
+            self.save_document(self._job_path(manifest["job_id"], log_name), {"text": log_text})
+            def progress(m):
+                if self._page_snapshot_stat(Path(capture.job.path)) != captured_stat:
+                    raise BackgroundError("SQLite checkpoint changed during publication; saved checkpoints are preserved.")
+                self._same_job(m, manifest)
+                if m.get("lease") != manifest.get("lease"):
+                    raise BackgroundError("Background scan generation was replaced.")
+                return {**m, **updates, "checkpoint": name, "log": log_name, "promotion": None,
+                        "scan_signature": capture.scan_signature, "summary": capture.summary}
+            updated = self._mutate_manifest(manifest["job_id"], progress)
+            if pending is not None:
+                self._page_checkpoint_state = pending
+            return updated
+        except BaseException:
+            if pending is not None:
+                pending.close()
+            raise
+
     def _publish_checkpoint(self, manifest, capture, log_text, **updates):
         _check_version(manifest)
         if (capture.owner != tuple(manifest.get(key) for key in ("job_id", "scope", "generation", "lease"))
                 or capture.signature != manifest["signature"]
                 or capture.scan_signature != capture.job.signature()):
             raise BackgroundError("SQLite checkpoint belongs to different scan criteria.")
+        if self.page_checkpoint_writes:
+            return self._publish_page_checkpoint(manifest, capture, log_text, **updates)
         preserve_chunks = (manifest["job_id"],manifest["scope"]) in getattr(self, "_legacy_checkpoint_jobs", ())
         publish = self._publish_sqlite_checkpoint if preserve_chunks else self._publish_sqlite_bundles
         data = {"signature": capture.signature, "generation": capture.job.generation,
