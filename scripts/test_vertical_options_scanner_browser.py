@@ -2606,7 +2606,11 @@ def test() -> None:
             """)
             assert ink == {"color": "rgb(251, 139, 30)", "background": "rgb(5, 5, 5)",
                            "count": 3}, ink
-            driver.find_element(By.XPATH, '//button[contains(., "SCAN ALL LOADED TICKERS")]').click()
+            # The list can appear before LOAD TICKERS' fragment rerun finishes.
+            wait.until(ready_scanner_form)
+            batch_button = driver.find_element(By.XPATH, '//button[contains(., "SCAN ALL LOADED TICKERS")]')
+            assert batch_button.is_enabled(), "Loaded ticker batch control is disabled"
+            batch_button.click()
             wait.until(lambda _: "BATCH COMPLETE // 3 SCANNED // 0 FAILED" in
                        driver.find_element(By.TAG_NAME, "body").text)
             assert {item["symbol"] for item in events(event_path)
