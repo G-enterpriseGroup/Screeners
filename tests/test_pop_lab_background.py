@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -1232,18 +1233,21 @@ class CheckpointStorageTests(unittest.TestCase):
             self.store._restore_sqlite_checkpoint(descriptor, Path(self.directory.name)/"missing.sqlite")
         self.http.files[pointer] = record
 
-    def test_oversize_aggregate_is_rejected_before_chunk_reads_or_writes(self):
+    def test_chunked_checkpoint_crosses_legacy_cap_and_checks_real_disk_space(self):
         from src import pop_lab_background as background
-        self.assertEqual(background._CHECKPOINT_SQLITE_LIMIT, 512*1024*1024)
-        path = Path(self.directory.name)/"oversize.sqlite"
-        with path.open("wb") as target: target.truncate(background._CHECKPOINT_SQLITE_LIMIT+1)
-        calls = len(self.http.calls)
-        with self.assertRaisesRegex(BackgroundError, "aggregate size"):
-            self.store._publish_sqlite_checkpoint(path)
-        with self.assertRaises(ValueError):
-            self.store._restore_sqlite_checkpoint({"format": "pop-lab-sqlite-chunks-v1", "bytes": background._CHECKPOINT_SQLITE_LIMIT+1},
-                                                  Path(self.directory.name)/"bad.sqlite")
-        self.assertEqual(len(self.http.calls), calls)
+        path = Path(self.directory.name)/"larger.sqlite"
+        with path.open("wb") as target:
+            target.truncate(3*1024*1024)
+        with patch.object(background,"_CHECKPOINT_SQLITE_LIMIT",2*1024*1024):
+            descriptor = self.store._publish_sqlite_checkpoint(path)
+            restored = Path(self.directory.name)/"larger-restored.sqlite"
+            self.store._restore_sqlite_checkpoint(descriptor,restored)
+            self.assertEqual(self.digest(path),self.digest(restored))
+        calls=len(self.http.calls)
+        with patch.object(background.shutil,"disk_usage",return_value=SimpleNamespace(free=1024)):
+            with self.assertRaisesRegex(BackgroundError,"temporary disk space"):
+                self.store._restore_sqlite_checkpoint(descriptor,Path(self.directory.name)/"no-space.sqlite")
+        self.assertEqual(len(self.http.calls),calls)
 
     def test_real_sqlite_above_previous_aggregate_cap_roundtrips_without_whole_file_reads(self):
         saved, job = self.saved(closing=True)
@@ -1308,7 +1312,8 @@ class CheckpointStorageTests(unittest.TestCase):
                 connection.execute("CREATE TABLE over_capacity_fixture(payload BLOB)")
                 connection.execute("INSERT INTO over_capacity_fixture VALUES (zeroblob(?))", (size+1,))
             before = len(self.http.calls)
-            with self.assertRaisesRegex(BackgroundError, "aggregate size"):
+            with patch("src.pop_lab_background.shutil.disk_usage",return_value=SimpleNamespace(free=1024)), \
+                 self.assertRaisesRegex(BackgroundError, "temporary disk space"):
                 self.store.checkpoint(saved, job, "must not publish")
             self.assertEqual(len(self.http.calls), before)
         latest = self.store.get_manifest(saved["job_id"])

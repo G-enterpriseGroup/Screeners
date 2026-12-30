@@ -248,6 +248,17 @@ class ScanJob:
                 parameters.append(value)
         return " AND ".join(clauses), parameters
 
+    def iter_candidate_json(self):
+        """Stream stored qualifier JSON once, preserving query()'s exact order."""
+        with _lock(self.path), self._connect() as connection:
+            if self._meta(connection, "generation") != self.generation:
+                return
+            connection.execute("CREATE INDEX IF NOT EXISTS result_export_order ON results(qualified,score DESC,id)")
+            cursor = connection.execute("SELECT payload FROM results WHERE qualified=1 ORDER BY score DESC,id")
+            while rows := cursor.fetchmany(100):
+                for row in rows:
+                    yield zlib.decompress(row[0]).decode("utf-8")
+
     def result_count(self, *, grouped: bool = False, symbol: str = "", strategy: str = "") -> int:
         with self._connect() as connection:
             if self._meta(connection, "generation") != self.generation:

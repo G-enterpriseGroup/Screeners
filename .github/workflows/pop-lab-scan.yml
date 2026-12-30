@@ -39,6 +39,6 @@ jobs:
           path: |
             pop-output/scan.log.txt
             pop-output/summary.json
-            pop-output/results.jsonl
+            pop-output/results.jsonl.gz
           if-no-files-found: warn
           retention-days: 14

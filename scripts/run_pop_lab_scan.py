@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -16,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.etrade_client import ETradeClient, ETradeError
 from src.pop_lab_background import (BackgroundConfig, BackgroundError, BackgroundStore,
                                     RawMarketRecorder, _check_version, _now, criteria_signature, comparison_signature)
-from src.pop_lab_jobs import _encode, start_job
+from src.pop_lab_jobs import start_job
 from src.pop_lab_universe import resolve_scan_universe
 
 
@@ -245,6 +246,7 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=None,
         if recorded:
             from src.pop_lab_jobs import replay_recorded_job
             client = FrozenMarketClient()
+            print("P.O.P worker: restoring verified recorded sources", flush=True)
             previous = store.restore_recorded_source(request["recorded_source"], manifest["scope"])
             try:
                 job = store.restore_job(manifest)
@@ -262,6 +264,7 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=None,
                                  credentials["oauth_token"], credentials["oauth_token_secret"], request["environment"])
             client = MarketOnlyClient(raw, interval=float(os.environ.get("POP_LAB_MIN_REQUEST_INTERVAL_SECONDS", ".4")),
                                       guard=guard, source_sink=record_source)
+            print("P.O.P worker: restoring verified checkpoint", flush=True)
             job = store.restore_job(manifest)
             if job is None:
                 phase = "universe discovery"
@@ -301,6 +304,7 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=None,
                 except BackgroundError as exc:
                     raise WorkerStop("partial", "Raw source cache publication failed: " + str(exc)) from None
                 phase = "checkpoint publication"
+                print("P.O.P worker: saving verified checkpoint", flush=True)
                 manifest = store.checkpoint(manifest, job, log.text(), status="running", lease=owner)
                 saved = clock()
                 if adaptive_checkpoints:
@@ -341,15 +345,10 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=None,
                     store._mutate_manifest(job_id, lambda m: owned(m, status="partial", error=manifest["error"], lease=""))
                 except BackgroundError:
                     pass
-            with (directory / "results.jsonl").open("w", encoding="utf-8") as stream:
-                offset = 0
-                while True:
-                    rows = job.query(offset=offset)
-                    if not rows:
-                        break
-                    for candidate in rows:
-                        stream.write(log.clean(json.dumps(_encode(candidate), allow_nan=False)) + "\n")
-                    offset += len(rows)
+            print("P.O.P worker: streaming compressed results", flush=True)
+            with gzip.open(directory / "results.jsonl.gz", "wt", encoding="utf-8", compresslevel=1) as stream:
+                for candidate_json in job.iter_candidate_json():
+                    stream.write(log.clean(candidate_json) + "\n")
         else:
             import uuid
             name = "log-" + uuid.uuid4().hex

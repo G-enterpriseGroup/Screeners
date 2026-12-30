@@ -7,6 +7,7 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 import math
 import hashlib
+import json
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -527,6 +528,17 @@ class PopLabJobTests(unittest.TestCase):
         self.assertEqual(sum(row.symbol == "XSP" and row.strategy == "Long straddle"
                              and row.expiry == EXPIRIES[0] for row in retained), 150)
         self.assertEqual(len(job.query(limit=10000)), 100)
+
+    def test_streaming_export_keeps_every_qualifier_in_exact_paged_order(self):
+        job, _ = self.ranked_query_fixture()
+        expected = [row for offset in range(0,job.result_count(),100) for row in job.query(offset=offset)]
+        with patch.object(ScanJob,"query",side_effect=AssertionError("Export must not repeatedly page with OFFSET")):
+            from src.pop_lab_jobs import _encode
+            self.assertEqual([json.loads(row) for row in job.iter_candidate_json()],[_encode(row) for row in expected])
+        self.assertEqual(len(expected),153)
+        replaced = start_job(["XSP"],SETTINGS,previous=job,refresh=True)
+        self.assertFalse(job.valid())
+        self.assertEqual(list(job.iter_candidate_json()),[])
 
     def test_global_result_filters_counts_and_options_are_sql_safe(self):
         job, _ = self.ranked_query_fixture()
