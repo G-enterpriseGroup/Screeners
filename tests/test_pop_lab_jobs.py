@@ -34,6 +34,28 @@ SETTINGS = {
 }
 
 
+def legacy_pack(value):
+    """The original v2 wire encoder, independent of optimized codec helpers."""
+    import dataclasses
+    import zlib
+    def encode(item):
+        if dataclasses.is_dataclass(item):
+            return {"type":type(item).__name__,"fields":{
+                field.name:encode(getattr(item,field.name)) for field in dataclasses.fields(item)}}
+        if isinstance(item,datetime):
+            return {"datetime":item.isoformat()}
+        if isinstance(item,date):
+            return {"date":item.isoformat()}
+        if isinstance(item,tuple):
+            return {"tuple":[encode(part) for part in item]}
+        if isinstance(item,list):
+            return [encode(part) for part in item]
+        if isinstance(item,dict):
+            return {str(key):encode(part) for key,part in item.items()}
+        return item
+    return zlib.compress(json.dumps(encode(value),separators=(",",":"),allow_nan=False).encode(),level=3)
+
+
 class RecordedClosingClient:
     """Stable historical inputs, with explicit original closing timestamps."""
     is_offline = False
@@ -1271,6 +1293,91 @@ class PopLabJobTests(unittest.TestCase):
                  for q, leg in zip(c.quotes, c.legs)]))))[:100]
         self.assertEqual([identity(c) for c in target.query(qualified=False)], [identity(c) for c in expected_near])
         self.assertEqual({identity(c) for c in target.query()}, {identity(c) for c in candidates[:10]})
+
+    def test_quantum_encoder_retains_exact_legacy_bytes_and_scalar_semantics(self):
+        from dataclasses import dataclass
+        @dataclass(frozen=True)
+        class IntRecord(int):
+            label: str = "tagged integer"
+        @dataclass(frozen=True)
+        class ListRecord(list):
+            label: str = "tagged list"
+        source,_=self.ranked_query_fixture()
+        candidate=source.query()[0]
+        odd_quote=replace(candidate.quotes[0],symbol='Ω\\"\n',bid=-0.0,
+                          quote_time=datetime(2026,12,1,12,tzinfo=timezone(timedelta(hours=-5))))
+        odd=replace(candidate,symbol='Ω\\"\n',score=float.fromhex('0x1.fffffffffffffp+1023'),
+                    quotes=(odd_quote,*candidate.quotes[1:]),net_greeks={"δ":-0.0,"unknown":None})
+        payloads=(candidate,odd,{1:"integer",False:"boolean",None:"null",date(2026,12,1):"date-key",
+                  "nested":(None,True,-0.0,2**100,float.fromhex('0x0.0000000000001p-1022'),
+                            datetime(2026,12,1,17,tzinfo=timezone.utc),["é",{}])},
+                  IntRecord(7),ListRecord("metadata"))
+        memo={}
+        for payload in payloads:
+            self.assertEqual(pop_lab_jobs._pack(payload,encode_memo=memo),legacy_pack(payload))
+            self.assertEqual(pop_lab_jobs._pack(payload),legacy_pack(payload))
+        self.assertEqual(pop_lab_jobs._unpack(pop_lab_jobs._pack(odd,encode_memo=memo)),odd)
+        self.assertIs(memo[id(odd_quote)][0],odd_quote)
+        self.assertNotIn(id(candidate.analysis),memo)
+        self.assertNotIn(id(candidate.net_greeks),memo)
+        for invalid in (float('nan'),float('inf'),-float('inf')):
+            for payload in ({"value":invalid},replace(candidate,score=invalid)):
+                with self.assertRaises(ValueError):
+                    legacy_pack(payload)
+                with self.assertRaises(ValueError):
+                    pop_lab_jobs._pack(payload,encode_memo=memo)
+
+    def test_quantum_encoder_rejects_mutable_leaf_caches_and_stale_identity(self):
+        from datetime import tzinfo
+        class MutableZone(tzinfo):
+            hours=0
+            def utcoffset(self,stamp):return timedelta(hours=self.hours)
+            def dst(self,stamp):return timedelta(0)
+        source,_=self.ranked_query_fixture()
+        candidate=source.query()[0]
+        notes=["before"]
+        mutable_quote=replace(candidate.quotes[0],quality_notes=notes)
+        memo={}
+        first=pop_lab_jobs._pack(mutable_quote,encode_memo=memo)
+        self.assertNotIn(id(mutable_quote),memo)
+        notes.append("after")
+        self.assertEqual(pop_lab_jobs._pack(mutable_quote,encode_memo=memo),legacy_pack(mutable_quote))
+        self.assertNotEqual(first,pop_lab_jobs._pack(mutable_quote,encode_memo=memo))
+        zone=MutableZone()
+        stamp=datetime(2026,12,1,12,tzinfo=zone)
+        pop_lab_jobs._pack(stamp,encode_memo=memo)
+        self.assertNotIn(id(stamp),memo)
+        zone.hours=1
+        self.assertEqual(pop_lab_jobs._pack(stamp,encode_memo=memo),legacy_pack(stamp))
+        before=pop_lab_jobs._pack(candidate,encode_memo=memo)
+        candidate.net_greeks["delta"]=.123
+        self.assertEqual(pop_lab_jobs._pack(candidate,encode_memo=memo),legacy_pack(candidate))
+        self.assertNotEqual(before,pop_lab_jobs._pack(candidate,encode_memo=memo))
+        quote=candidate.quotes[0]
+        memo[id(quote)]=(replace(quote,strike=quote.strike+1),{"stale":True})
+        self.assertEqual(pop_lab_jobs._pack(quote,encode_memo=memo),legacy_pack(quote))
+        self.assertIs(memo[id(quote)][0],quote)
+
+    def test_candidate_encoding_memo_is_private_to_each_job_quantum(self):
+        source,_=self.ranked_query_fixture()
+        candidate=source.query()[0]
+        first=start_job([],dict(SETTINGS))
+        second=start_job([],dict(SETTINGS))
+        pack=pop_lab_jobs._pack
+        with patch.object(pop_lab_jobs,"_pack",wraps=pack) as observed:
+            for job in (first,second,first):
+                with job._connect() as connection:
+                    job._store_candidates(connection,(candidate,),SETTINGS)
+        memos=[call.kwargs["encode_memo"] for call in observed.call_args_list
+               if isinstance(call.args[0],pop_lab_jobs.Candidate)]
+        self.assertEqual(len(memos),3)
+        self.assertEqual(len({id(memo) for memo in memos}),3)
+        for memo in memos:
+            self.assertIs(memo[id(candidate.quotes[0])][0],candidate.quotes[0])
+            self.assertNotIn(id(candidate.analysis),memo)
+        for job in (first,second):
+            with job._connect() as connection:
+                self.assertEqual(connection.execute("SELECT payload FROM results").fetchone()[0],legacy_pack(candidate))
 
     def test_actual_read_completion_clock_reaches_sources_and_model_valuation(self):
         class CompletingLiveClient(BatchClosingClient):
