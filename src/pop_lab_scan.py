@@ -27,6 +27,7 @@ from typing import Any, Callable, Sequence
 from zoneinfo import ZoneInfo
 
 from src.pop_lab_math import Leg, analyze
+from src.pop_lab_data import OptionQuote
 from src.pop_lab_filters import (expiry_allowed, expiry_bounds, filter_enabled, is_modern,
                                  numeric_limit, score_budget, selected_strategy)
 from src.vertical_options import validate_vertical
@@ -746,6 +747,226 @@ def _priority_at(ordinal: int, prefix: tuple[int, ...], excluded: tuple[int, ...
     return result
 
 
+def _condor_down(value: float) -> float:
+    return math.nextafter(value, -math.inf)
+
+
+def _condor_up(value: float) -> float:
+    return math.nextafter(value, math.inf)
+
+
+def _condor_add(left, right):
+    return _condor_down(left[0] + right[0]), _condor_up(left[1] + right[1])
+
+
+def _condor_subtract(left, right):
+    return _condor_down(left[0] - right[1]), _condor_up(left[1] - right[0])
+
+
+def _condor_scale(bounds, factor):
+    return _condor_down(bounds[0] * factor), _condor_up(bounds[1] * factor)
+
+
+@dataclass(frozen=True, slots=True)
+class _CondorRange:
+    premium_low: float
+    premium_high: float
+    width_low: float
+    width_high: float
+    quote_max: float
+    short_min: float
+    strike_max: float
+    strict: bool
+
+
+def _condor_merge(left, right):
+    return _CondorRange(min(left.premium_low, right.premium_low),
+        max(left.premium_high, right.premium_high), min(left.width_low, right.width_low),
+        max(left.width_high, right.width_high), max(left.quote_max, right.quote_max),
+        min(left.short_min, right.short_min), max(left.strike_max, right.strike_max),
+        left.strict and right.strict)
+
+
+class _CondorBounds:
+    """O(contracts) metadata proving only existing exact prefilter failures.
+
+    Trees group short calls and suffix long calls; no Cartesian pair table is
+    allocated. Plans are read-only after construction. Wing/cursor state is
+    local to each take(), including concurrent users of a cached source plan.
+    """
+
+    def __init__(self, unit, settings):
+        self.enabled = False
+        self.minimum = numeric_limit(settings, "min_rr", 2)
+        if (not is_modern(settings) or str(settings.get("pricing", "Natural")).lower() != "natural"
+                or filter_enabled(settings, "max_risk") or not filter_enabled(settings, "min_rr")
+                or self.minimum is None or self.minimum < 0):
+            return
+        try:
+            self.fees = 8 * float(settings.get("fee_per_contract", .65) or 0)
+            self.slippage = 4 * float(settings.get("slippage_per_contract", 0) or 0)
+        except (ValueError, TypeError, OverflowError):
+            return
+        if any(not math.isfinite(value) or value < 0 for value in (self.fees, self.slippage)):
+            return
+        self.puts, self.calls = tuple(unit["otm_puts"]), tuple(unit["otm_calls"])
+        rows = (*self.puts, *self.calls)
+        if (len(self.puts) < 2 or len(self.calls) < 2 or not all(
+                type(q) is OptionQuote and type(q.kind) is str
+                and type(q.strike) is float and 0 < q.strike < 1e100
+                and type(q.bid) is float and type(q.ask) is float and 0 <= q.bid <= q.ask < 1e100
+                for q in rows)):
+            return
+        if settings.get("assignment_free", True) and any(
+                q.exercise_style != "EUROPEAN" for q in (*self.puts[1:], *self.calls[:-1])):
+            return
+        size = len(self.calls)
+        self.starts = tuple(i * (2 * size - i - 1) // 2 for i in range(size))
+        self.call_count = self.starts[-1]
+        self.quote_nodes, self.group_nodes = {}, {}
+        suffix_low, suffix_high = [math.inf] * size, [-math.inf] * size
+        for i in range(size - 1, -1, -1):
+            suffix_low[i] = min(self.calls[i].ask, suffix_low[i + 1] if i + 1 < size else math.inf)
+            suffix_high[i] = max(self.calls[i].ask, suffix_high[i + 1] if i + 1 < size else -math.inf)
+
+        def quote_tree(low, high):
+            if high - low == 1:
+                q = self.calls[low]
+                node = (q.ask, q.ask, q.strike, q.strike)
+            else:
+                middle = (low + high) // 2
+                left, right = quote_tree(low, middle), quote_tree(middle, high)
+                node = (min(left[0], right[0]), max(left[1], right[1]),
+                        min(left[2], right[2]), max(left[3], right[3]))
+            self.quote_nodes[(low, high)] = node
+            return node
+
+        def group_tree(low, high):
+            if high - low == 1:
+                q = self.calls[low]
+                node = _CondorRange(
+                    _condor_subtract((suffix_low[low + 1],) * 2, (q.bid,) * 2)[0],
+                    _condor_subtract((suffix_high[low + 1],) * 2, (q.bid,) * 2)[1],
+                    _condor_subtract((self.calls[low + 1].strike,) * 2, (q.strike,) * 2)[0],
+                    _condor_subtract((self.calls[-1].strike,) * 2, (q.strike,) * 2)[1],
+                    max(q.bid, suffix_high[low + 1]), q.strike, self.calls[-1].strike,
+                    q.strike < self.calls[low + 1].strike)
+            else:
+                middle = (low + high) // 2
+                node = _condor_merge(group_tree(low, middle), group_tree(middle, high))
+            self.group_nodes[(low, high)] = node
+            return node
+
+        quote_tree(0, size)
+        group_tree(0, size - 1)
+        self.enabled = True
+
+    def _call_range(self, short, low, high):
+        ask_low, ask_high, strike_low, strike_high = self.quote_nodes[(low, high)]
+        q = self.calls[short]
+        return _CondorRange(_condor_subtract((ask_low,) * 2, (q.bid,) * 2)[0],
+            _condor_subtract((ask_high,) * 2, (q.bid,) * 2)[1],
+            _condor_subtract((strike_low,) * 2, (q.strike,) * 2)[0],
+            _condor_subtract((strike_high,) * 2, (q.strike,) * 2)[1],
+            max(q.bid, ask_high), q.strike, strike_high, q.strike < strike_low)
+
+    def _reason(self, put, node):
+        long, short, put_width = put
+        if not node.strict or not long.strike < short.strike < node.short_min:
+            return None
+        # Enclose the exact four-term real sum, not a rounded reassociation.
+        # Python 3.12 sum() compensates rounding: its three high/low updates
+        # and final compensation use at most 13 rounded operations below 8*S.
+        # 32 full ulps also cover older sequential sums and subnormal inputs.
+        magnitude = max(1., long.ask, short.bid, node.quote_max)
+        rounding = _condor_up(32 * math.ulp(8 * magnitude))
+        put_premium = _condor_subtract((long.ask,) * 2, (short.bid,) * 2)
+        premium = _condor_add(put_premium, (node.premium_low, node.premium_high))
+        premium = (_condor_down(premium[0] - rounding), _condor_up(premium[1] + rounding))
+        if premium[0] >= 0:
+            return "Selected premium does not match the strategy debit/credit structure"
+        if premium[1] >= 0:
+            return None
+        base = _condor_subtract(_condor_subtract(
+            _condor_scale((-premium[1], -premium[0]), 100), (self.fees,) * 2), (self.slippage,) * 2)
+        # Bound all old payoff operations, including cancellation at price 0:
+        # four strike subtractions propagated through *100, four products,
+        # and four running additions. Their magnitudes are below 2*S, 256*S
+        # and 2048*S respectively; full ulps conservatively enclose roundoff.
+        magnitude = max(1., long.strike, short.strike, node.strike_max, abs(base[0]), abs(base[1]))
+        error = _condor_up(4 * _condor_up(_condor_up(100 * math.ulp(2 * magnitude))
+            + _condor_up(math.ulp(256 * magnitude) + math.ulp(2048 * magnitude))))
+        width = (max(put_width[0], node.width_low), max(put_width[1], node.width_high))
+        risk = _condor_subtract(_condor_scale(width, 100), base)
+        risk = (_condor_down(risk[0] - error), _condor_up(risk[1] + error))
+        if not 0 < risk[0] <= risk[1] or not all(map(math.isfinite, (*base, *risk, error))):
+            return None
+        # The middle payoff equals base exactly; every computed maximum is
+        # at most base_high+error. Bound both ratio signs for abs(ratio)'s
+        # original tolerance, leaving every uncertain boundary to old math.
+        profit = (base[0], _condor_up(base[1] + error))
+        ratio_low = _condor_down(profit[0] / (risk[0] if profit[0] < 0 else risk[1]))
+        ratio_high = _condor_up(profit[1] / (risk[0] if profit[1] >= 0 else risk[1]))
+        if not all(map(math.isfinite, (ratio_low, ratio_high))):
+            return None
+        tolerance = max(1e-9, _condor_up(max(abs(ratio_low), abs(ratio_high)) * 1e-10))
+        if _condor_up(ratio_high + tolerance) < self.minimum:
+            return "Reward/risk below selected minimum"
+        return None
+
+    def _prefix(self, low, high, start, limit, put, short=None):
+        if low >= limit or high <= start:
+            return (0, 0, 0)
+        extent = self.starts if short is None else range(len(self.calls) + 1)
+        if start <= low and high <= limit:
+            node = self.group_nodes[(low, high)] if short is None else self._call_range(short, low, high)
+            reason = self._reason(put, node)
+            if reason:
+                count = extent[high] - extent[low]
+                return (count, count if reason == "Reward/risk below selected minimum" else 0,
+                        count if reason == "Selected premium does not match the strategy debit/credit structure" else 0)
+        if high - low == 1:
+            return (0, 0, 0)
+        middle = (low + high) // 2
+        if start < middle:
+            left = self._prefix(low, middle, start, limit, put, short)
+            if left[0] != extent[min(middle, limit)] - extent[start]:
+                return left
+            right = self._prefix(middle, high, middle, limit, put, short)
+            return tuple(a + b for a, b in zip(left, right))
+        return self._prefix(middle, high, start, limit, put, short)
+
+    def take(self, unit, ordinal, budget, prioritized):
+        prefix, excluded = unit["priority"], unit["priority_excluded"]
+        if prioritized and ordinal < len(prefix):
+            return (0, 0, 0)
+        rank = _priority_at(ordinal, prefix, excluded) if prioritized else ordinal
+        put_rank, call_rank = divmod(rank, self.call_count)
+        i, j = _pair_at(len(self.puts), put_rank)
+        long, short = self.puts[i], self.puts[j]
+        put = (long, short, _condor_subtract((short.strike,) * 2, (long.strike,) * 2))
+        limit = min(self.call_count, call_rank + budget)
+        if prioritized:
+            index = bisect_right(excluded, rank)
+            if index < len(excluded):
+                limit = min(limit, call_rank + excluded[index] - rank)
+        size, position, rr, premium = len(self.calls), call_rank, 0, 0
+        while position < limit:
+            short, long = _pair_at(size, position)
+            if position == self.starts[short]:
+                end = bisect_right(self.starts, limit) - 1
+                count, rr_count, premium_count = self._prefix(0, size - 1, short, end, put)
+                if count:
+                    position, rr, premium = position + count, rr + rr_count, premium + premium_count
+                    continue
+            count, rr_count, premium_count = self._prefix(0, size, long,
+                min(size, long + limit - position), put, short)
+            if not count:
+                break
+            position, rr, premium = position + count, rr + rr_count, premium + premium_count
+        return position - call_rank, rr, premium
+
+
 def _deep_leg_rejection(q: Any, settings: dict[str, Any]) -> str | None:
     oi, volume = _finite(q.open_interest), _finite(q.volume)
     if filter_enabled(settings, "min_oi") and (oi is None or oi < float(settings.get("min_oi", 100))):
@@ -1190,6 +1411,26 @@ def scan_page(symbol: str, spot: float, rows: Sequence[Any], valuation_time: dat
     while active and attempted < max_attempts:
         index = active.popleft()
         unit = units[index]
+        # Batch only the sole remaining family: other active units retain every
+        # original round-robin turn, candidate order and page/cursor boundary.
+        if not active and not ranked and unit["family"] == "condor":
+            bounds = unit.get("condor_bounds")
+            if bounds is None:
+                bounds = unit["condor_bounds"] = _CondorBounds(unit, settings)
+            if bounds.enabled:
+                count, rr_count, premium_count = bounds.take(
+                    unit, positions[index], max_attempts - attempted, cursor_version == 2)
+                if count:
+                    positions[index] += count
+                    attempted += count
+                    prefiltered += count
+                    if rr_count:
+                        rejected["Reward/risk below selected minimum"] += rr_count
+                    if premium_count:
+                        rejected["Selected premium does not match the strategy debit/credit structure"] += premium_count
+                    if positions[index] < unit["count"]:
+                        active.append(index)
+                    continue
         spec = unit["ranked_specs"][positions[index]] if ranked else _deep_spec(unit, positions[index], prioritized=cursor_version == 2)
         positions[index] += 1
         attempted += 1

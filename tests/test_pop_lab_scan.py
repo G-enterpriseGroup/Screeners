@@ -939,5 +939,199 @@ class RankedSearchTests(unittest.TestCase):
         self.assertEqual(len(reached), 503)
 
 
+class PopLabCondorBoundsTests(unittest.TestCase):
+    def settings(self, **changes):
+        return {"filter_policy_version": 2, "strategy": "Iron condor", "strategy_enabled": True,
+                "min_pop_enabled": True, "min_pop": 1, "min_rr_enabled": True, "min_rr": 2,
+                "max_risk_enabled": False, "assignment_free": False, "cash_only": False,
+                "fee_per_contract": .65, "pricing": "Natural", "search_mode": "Deep", **changes}
+
+    def rows(self, count=21, shape="curved"):
+        rows = []
+        for strike in range(100 - count // 2, 101 + count // 2):
+            for kind in ("PUT", "CALL"):
+                intrinsic = max(100 - strike if kind == "CALL" else strike - 100, 0)
+                distance = abs(strike - 100)
+                bid = (1. if shape == "flat" else intrinsic + 5 * math.exp(-distance / 10)
+                       if shape == "curved" else max(.1, intrinsic + 5 - .1 * distance))
+                rows.append(quote(kind, float(strike), float(bid), float(bid + .03)))
+        return tuple(rows)
+
+    def pages(self, rows, settings, *, enabled, version=2, quantum=97):
+        from contextlib import nullcontext
+        pop_lab_scan._cached_page.cache_clear()
+        context = nullcontext() if enabled else patch.object(pop_lab_scan, "_CondorBounds",
+            return_value=SimpleNamespace(enabled=False))
+        with context:
+            cursor, pages = None, []
+            if version == 1:
+                first = scan_page("XSP", 100., rows, VALUATION, settings, max_attempts=1)
+                cursor = {**first.next_cursor, "version": 1,
+                          "positions": [0] * len(first.next_cursor["positions"]), "next": 0}
+            while True:
+                page = scan_page("XSP", 100., rows, VALUATION, settings,
+                                 cursor=cursor, max_attempts=quantum)
+                pages.append(page)
+                if page.complete:
+                    return pages
+                cursor = page.next_cursor
+
+    def test_complete_mixed_pages_keep_candidates_bytes_reasons_and_both_cursor_orders(self):
+        from src.pop_lab_jobs import _pack
+        for count, shape in ((11, "curved"), (21, "linear"), (21, "flat")):
+            for strategy in ("Iron condor", "Automatic"):
+                for version in (1, 2):
+                    with self.subTest(count=count, shape=shape, strategy=strategy, version=version):
+                        rows, settings = self.rows(count, shape), self.settings(strategy=strategy)
+                        expected = self.pages(rows, settings, enabled=False, version=version)
+                        actual = self.pages(rows, settings, enabled=True, version=version)
+                        self.assertEqual(actual, expected)
+                        self.assertEqual([_pack(c) for page in actual for c in page.candidates],
+                                         [_pack(c) for page in expected for c in page.candidates])
+                        if shape == "curved":
+                            self.assertGreater(sum(len(page.candidates) for page in actual), 0)
+        # A structural assertion proves range batching executes, without a
+        # timing threshold that could pass after the optimization disappears.
+        for shape in ("linear", "flat"):
+            pop_lab_scan._cached_page.cache_clear()
+            with patch.object(pop_lab_scan, "_deep_spec", wraps=pop_lab_scan._deep_spec) as spec:
+                page = scan_page("XSP", 100., self.rows(21, shape), VALUATION,
+                                 self.settings(), max_attempts=10000)
+            self.assertTrue(page.complete)
+            self.assertLess(spec.call_count, page.attempted // 3)
+
+    def test_proven_node_failures_match_original_prefilter_across_scales(self):
+        import random
+        rng = random.Random(2031)
+        observed = set()
+        for case in range(48):
+            count, magnitude = rng.randrange(3, 7), 10 ** rng.uniform(-9, 90)
+            puts, calls = [], []
+            settings = self.settings(min_rr=rng.choice([.1, .5, 2., 10.]),
+                                     fee_per_contract=rng.choice([0., .65, magnitude * .0001]))
+            for kind, rows in (("PUT", puts), ("CALL", calls)):
+                for i in range(count):
+                    strike = magnitude * ((.6 + i * .3 / count) if kind == "PUT" else (1.1 + i * .3 / count))
+                    bid = magnitude * rng.uniform(.00001, .02)
+                    rows.append(quote(kind, float(strike), float(bid), float(bid + magnitude * .0001)))
+            unit = {"otm_puts": puts, "otm_calls": calls}
+            bounds = pop_lab_scan._CondorBounds(unit, settings)
+            self.assertTrue(bounds.enabled)
+            nodes = [(node, bounds.starts[low], bounds.starts[high])
+                     for (low, high), node in bounds.group_nodes.items()]
+            nodes.extend((bounds._call_range(short, low, high),
+                          pop_lab_scan._pair_rank(count, short, low),
+                          pop_lab_scan._pair_rank(count, short, high - 1) + 1)
+                         for short in range(count - 1) for low, high in bounds.quote_nodes if low > short)
+            for put_rank in range(count * (count - 1) // 2):
+                i, j = pop_lab_scan._pair_at(count, put_rank)
+                put = (puts[i], puts[j],
+                       pop_lab_scan._condor_subtract((puts[j].strike,) * 2, (puts[i].strike,) * 2))
+                for node, start, end in nodes:
+                    reason = bounds._reason(put, node)
+                    if reason is None:
+                        continue
+                    observed.add(reason)
+                    for call_rank in range(start, end):
+                        low, high = pop_lab_scan._pair_at(count, call_rank)
+                        self.assertEqual(reason, pop_lab_scan._deep_prefilter("Iron condor",
+                            (puts[i], puts[j], calls[low], calls[high]), ("BUY", "SELL", "SELL", "BUY"),
+                            (1, 1, 1, 1), settings, validated_legs=True))
+        self.assertEqual(observed, {"Reward/risk below selected minimum",
+            "Selected premium does not match the strategy debit/credit structure"})
+
+    def test_near_boundary_and_earlier_invalid_risk_fall_back_to_original_math(self):
+        for minimum in (.001, .1, .5, 1., 2., 10., 1e8):
+            for direction in (-math.inf, math.inf):
+                credit = minimum / (1 + minimum)
+                for _ in range(4):
+                    credit = math.nextafter(credit, direction)
+                    rows = (quote("PUT", 100., 0., .001),
+                            quote("PUT", 101., .001 + credit / 2, .011 + credit / 2),
+                            quote("CALL", 102., .001 + credit / 2, .011 + credit / 2),
+                            quote("CALL", 103., 0., .001))
+                    bounds = pop_lab_scan._CondorBounds({"otm_puts": rows[:2], "otm_calls": rows[2:]},
+                        self.settings(min_rr=minimum, fee_per_contract=0))
+                    put = (rows[0], rows[1],
+                           pop_lab_scan._condor_subtract((101., 101.), (100., 100.)))
+                    self.assertIsNone(bounds._reason(put, bounds.group_nodes[(0, 1)]))
+        rows = (quote("PUT", 100., 0., .001), quote("PUT", 101., .7, .71),
+                quote("CALL", 102., .7, .71), quote("CALL", 103., 0., .001))
+        settings = self.settings(fee_per_contract=0)
+        bounds = pop_lab_scan._CondorBounds({"otm_puts": rows[:2], "otm_calls": rows[2:]}, settings)
+        put = (rows[0], rows[1], (1., 1.))
+        self.assertIsNone(bounds._reason(put, bounds.group_nodes[(0, 1)]))
+        self.assertEqual(pop_lab_scan._deep_prefilter("Iron condor", rows,
+            ("BUY", "SELL", "SELL", "BUY"), (1, 1, 1, 1), settings, validated_legs=True),
+            "Maximum expiration loss is invalid or unbounded")
+
+    def test_compensated_sum_cancellation_never_proves_the_wrong_premium_sign(self):
+        import sys
+        # Python 3.12 sum recovers the lost -1; rounded pair reassociation
+        # instead gives 0. The interval must retain both possibilities.
+        terms = (1e16, -1., -1e16, 0.)
+        self.assertNotEqual(math.fsum(terms), (terms[0] + terms[1]) + (terms[2] + terms[3]))
+        if sys.implementation.name == "cpython" and sys.version_info >= (3, 12):
+            self.assertEqual(sum(terms), -1.)
+        for last_ask in (0., .0001):
+            rows = (quote("PUT", 100., .0001, 1e16), quote("PUT", 101., 1., 1.01),
+                    quote("CALL", 102., 1e16, 1e16), quote("CALL", 103., 0., last_ask))
+            bounds = pop_lab_scan._CondorBounds({"otm_puts": rows[:2], "otm_calls": rows[2:]},
+                self.settings(fee_per_contract=0))
+            self.assertTrue(bounds.enabled)
+            self.assertIsNone(bounds._reason((rows[0], rows[1], (1., 1.)), bounds.group_nodes[(0, 1)]))
+
+    def test_unsupported_policy_and_assignment_inputs_retain_full_original_scan(self):
+        rows = self.rows(21, "linear")
+        for changed in ({"max_risk_enabled": True}, {"filter_policy_version": 1},
+                        {"pricing": "Midpoint"}, {"min_rr_enabled": False}, {"min_rr": None},
+                        {"fee_per_contract": -1}, {"slippage_per_contract": math.nan}):
+            settings = self.settings(**changed)
+            units, *_ = pop_lab_scan._deep_units(rows, 100., VALUATION, settings)
+            if units:
+                self.assertFalse(pop_lab_scan._CondorBounds(units[0], settings).enabled)
+            if not any(isinstance(value, float) and math.isnan(value) for value in changed.values()):
+                self.assertEqual(self.pages(rows, settings, enabled=True),
+                                 self.pages(rows, settings, enabled=False))
+        american = tuple(replace(q, exercise_style="AMERICAN") for q in rows)
+        settings = self.settings(assignment_free=True)
+        units, *_ = pop_lab_scan._deep_units(american, 100., VALUATION, settings)
+        self.assertFalse(pop_lab_scan._CondorBounds(units[0], settings).enabled)
+        self.assertEqual(self.pages(american, settings, enabled=True),
+                         self.pages(american, settings, enabled=False))
+        units, *_ = pop_lab_scan._deep_units(rows, 100., VALUATION, self.settings())
+        mutable = {**units[0], "otm_calls": [SimpleNamespace(**vars(q)) for q in units[0]["otm_calls"]]}
+        self.assertFalse(pop_lab_scan._CondorBounds(mutable, self.settings()).enabled)
+
+    def test_metadata_is_linear_in_contracts(self):
+        calls = tuple(quote("CALL", float(100 + i), 1., 1.03) for i in range(1001))
+        puts = (quote("PUT", 98., 1., 1.03), quote("PUT", 99., 1., 1.03))
+        bounds = pop_lab_scan._CondorBounds({"otm_puts": puts, "otm_calls": calls}, self.settings())
+        self.assertTrue(bounds.enabled)
+        self.assertEqual(bounds.call_count, 500500)
+        self.assertEqual(len(bounds.quote_nodes) + len(bounds.group_nodes), 4 * len(calls) - 4)
+        self.assertNotIn("put_cache", vars(bounds))
+
+    def test_independent_concurrent_cursors_share_only_read_only_bounds(self):
+        from concurrent.futures import ThreadPoolExecutor
+        rows, settings = self.rows(61, "linear"), self.settings()
+        pop_lab_scan._cached_page.cache_clear()
+        first = scan_page("XSP", 100., rows, VALUATION, settings, max_attempts=100)
+        cursors = [{**first.next_cursor, "positions": [position]}
+                   for position in (1043, 5107)]
+        with patch.object(pop_lab_scan, "_CondorBounds", return_value=SimpleNamespace(enabled=False)):
+            pop_lab_scan._cached_page.cache_clear()
+            expected = [scan_page("XSP", 100., rows, VALUATION, settings,
+                        cursor=cursor, max_attempts=2000) for cursor in cursors]
+        pop_lab_scan._cached_page.cache_clear()
+        scan_page("XSP", 100., rows, VALUATION, settings, max_attempts=100)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            for _ in range(4):
+                futures = [executor.submit(scan_page, "XSP", 100., rows, VALUATION, settings,
+                           cursor=cursor, max_attempts=2000) for cursor in reversed(cursors)]
+                actual = [future.result() for future in futures]
+                self.assertEqual(actual, list(reversed(expected)))
+
+
 if __name__ == "__main__":
     unittest.main()
