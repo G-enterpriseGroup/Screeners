@@ -41,7 +41,7 @@ _CHECKPOINT_CHUNK_BYTES = 4 * 1024 * 1024
 _CHECKPOINT_SQLITE_LIMIT = 512 * 1024 * 1024  # Legacy single-payload decompression guard only.
 _CHECKPOINT_CHUNK_PREFIX = _PREFIX + "checkpoints/chunks/"
 _CHECKPOINT_BUNDLE_PREFIX = _PREFIX + "checkpoints/bundles/"
-_CHECKPOINT_BUNDLE_CHUNKS = 4
+_CHECKPOINT_BUNDLE_CHUNKS = 2
 ENGINE_SCHEMA = 2
 MODEL_VERSION = "atm-lognormal-act365-zero-carry-v1"
 
@@ -174,6 +174,8 @@ class BackgroundStore:
         other._verified_checkpoint_chunks = set(getattr(self, "_verified_checkpoint_chunks", ()))
         other._verified_checkpoint_bundles = set(getattr(self, "_verified_checkpoint_bundles", ()))
         other._checkpoint_bundle_pointers = dict(getattr(self, "_checkpoint_bundle_pointers", {}))
+        other._checkpoint_use_chunks = getattr(self, "_checkpoint_use_chunks", False)
+        other._legacy_checkpoint_jobs = set(getattr(self, "_legacy_checkpoint_jobs", ()))
         other._http_gate = self._http_gate
         return other
 
@@ -1070,7 +1072,10 @@ class BackgroundStore:
         raise BackgroundError("SQLite checkpoint bundle publication conflicted; retain the last verified checkpoint.")
 
     def _publish_sqlite_bundles(self, path):
-        """Batch four independently verified 4 MiB blocks into each document."""
+        """Batch verified blocks, reducing payload size only for a known rule-service timeout."""
+        if getattr(self, "_checkpoint_use_chunks", False):
+            return self._publish_sqlite_checkpoint(path)
+        bundle_chunks = _CHECKPOINT_BUNDLE_CHUNKS
         size = path.stat().st_size
         if size <= 0:
             raise BackgroundError("Durable SQLite checkpoint is empty; retain the last verified checkpoint.")
@@ -1084,7 +1089,7 @@ class BackgroundStore:
         with path.open("rb") as source:
             while True:
                 blocks, bundle_bytes = [], 0
-                for _ in range(_CHECKPOINT_BUNDLE_CHUNKS):
+                for _ in range(bundle_chunks):
                     raw = source.read(_CHECKPOINT_CHUNK_BYTES)
                     if not raw:
                         break
@@ -1107,7 +1112,16 @@ class BackgroundStore:
                 digest = hashlib.sha256(_canonical(data)).hexdigest()
                 bundle_path = _CHECKPOINT_BUNDLE_PREFIX + digest + ".enc"
                 if digest not in verified:
-                    self._ensure_sqlite_bundle(bundle_path, data, digest)
+                    try:
+                        self._ensure_sqlite_bundle(bundle_path, data, digest)
+                    except BackgroundError as exc:
+                        diagnostic = exc.diagnostic
+                        if (bundle_chunks == 2 and diagnostic.get("category") == "unknown_denied"
+                                and diagnostic.get("method") == "PUT"
+                                and diagnostic.get("provider_message") == "The rule did not run because of a timeout."):
+                            self._checkpoint_use_chunks = True
+                            return self._publish_sqlite_checkpoint(path)
+                        raise
                     if len(verified) >= 2048:
                         verified.clear()
                     verified.add(digest)
@@ -1118,15 +1132,17 @@ class BackgroundStore:
         if total != size:
             raise BackgroundError("SQLite checkpoint changed during publication; retain the last verified checkpoint.")
         return {"format": "pop-lab-sqlite-bundles-v1", "chunk_bytes": _CHECKPOINT_CHUNK_BYTES,
-                "bundle_chunks": _CHECKPOINT_BUNDLE_CHUNKS, "bytes": total,
+                "bundle_chunks": bundle_chunks, "bytes": total,
                 "sha256": whole.hexdigest(), "bundles": bundles}
 
     def _restore_sqlite_bundles(self, value, path, target):
         size, digest, bundles = value.get("bytes"), value.get("sha256"), value.get("bundles")
-        bundle_size = _CHECKPOINT_CHUNK_BYTES*_CHECKPOINT_BUNDLE_CHUNKS
+        bundle_chunks = value.get("bundle_chunks")
+        if type(bundle_chunks) is not int or bundle_chunks not in {2, 4}:
+            raise ValueError
+        bundle_size = _CHECKPOINT_CHUNK_BYTES*bundle_chunks
         if (type(size) is not int or size <= 0 or value.get("chunk_bytes") != _CHECKPOINT_CHUNK_BYTES
-                or type(value.get("chunk_bytes")) is not int or value.get("bundle_chunks") != _CHECKPOINT_BUNDLE_CHUNKS
-                or type(value.get("bundle_chunks")) is not int
+                or type(value.get("chunk_bytes")) is not int
                 or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
                 or not isinstance(bundles, list) or len(bundles) != (size+bundle_size-1)//bundle_size):
             raise ValueError
@@ -1264,6 +1280,15 @@ class BackgroundStore:
                 previous = dict(promotion["settings"])
                 if previous.get("scan_depth") != "Quick" or {**previous, "scan_depth": "Deep"} != manifest["settings"]:
                     raise ValueError
+            sqlite = data["sqlite"]
+            if (isinstance(sqlite, dict) and sqlite.get("format") == "pop-lab-sqlite-chunks-v1"
+                    and sqlite.get("chunk_bytes") == _CHECKPOINT_CHUNK_BYTES):
+                jobs = getattr(self, "_legacy_checkpoint_jobs", None)
+                if jobs is None:
+                    jobs = self._legacy_checkpoint_jobs = set()
+                if len(jobs) >= 128:
+                    jobs.clear()
+                jobs.add((manifest["job_id"], manifest["scope"]))
             return job
         except (ValueError, KeyError, TypeError, sqlite3.Error, zlib.error):
             if directory is not None:
@@ -1311,9 +1336,11 @@ class BackgroundStore:
                 or capture.signature != manifest["signature"]
                 or capture.scan_signature != capture.job.signature()):
             raise BackgroundError("SQLite checkpoint belongs to different scan criteria.")
+        preserve_chunks = (manifest["job_id"],manifest["scope"]) in getattr(self, "_legacy_checkpoint_jobs", ())
+        publish = self._publish_sqlite_checkpoint if preserve_chunks else self._publish_sqlite_bundles
         data = {"signature": capture.signature, "generation": capture.job.generation,
                 "scan_signature": capture.scan_signature, "engine_schema": ENGINE_SCHEMA,
-                "model_version": MODEL_VERSION, "sqlite": self._publish_sqlite_bundles(Path(capture.job.path))}
+                "model_version": MODEL_VERSION, "sqlite": publish(Path(capture.job.path))}
         name = "checkpoint-" + uuid.uuid4().hex
         log_name = "log-" + uuid.uuid4().hex
         self.save_document(self._job_path(manifest["job_id"], name), data)

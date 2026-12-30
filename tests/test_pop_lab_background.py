@@ -1119,7 +1119,7 @@ class CheckpointStorageTests(unittest.TestCase):
         descriptor = parent["sqlite"]
         self.assertGreater(descriptor["bytes"], 36_000_000)
         self.assertEqual(descriptor["format"], "pop-lab-sqlite-bundles-v1")
-        self.assertEqual(len(descriptor["bundles"]), 3)
+        self.assertEqual(len(descriptor["bundles"]), 5)
         self.assertLess(max(self.http.put_sizes), 43_000_000)
         restored = self.track(self.store.restore_job(saved))
         self.assertEqual(self.digest(restored.path), descriptor["sha256"])
@@ -1179,19 +1179,104 @@ class CheckpointStorageTests(unittest.TestCase):
         legacy_writes = sum(p.startswith("pop-lab/v1/checkpoints/chunks/") for p in self.http.put_paths)
         descriptor = self.store._publish_sqlite_bundles(path)
         bundle_writes = sum(p.startswith("pop-lab/v1/checkpoints/bundles/") for p in self.http.put_paths)
-        self.assertEqual((legacy_writes,bundle_writes),(8,2))
+        self.assertEqual((legacy_writes,bundle_writes),(8,4))
         self.assertEqual(old["sha256"],descriptor["sha256"])
         restored = Path(self.directory.name)/"bundle-restored.sqlite"
         fresh = BackgroundStore(self.store.config,self.http)
         before = len(self.http.get_paths)
         fresh._restore_sqlite_checkpoint(descriptor,restored)
-        self.assertEqual(len(self.http.get_paths)-before,2)
+        self.assertEqual(len(self.http.get_paths)-before,4)
         self.assertEqual(self.digest(path),self.digest(restored))
         before = len(self.http.calls)
         with patch("src.pop_lab_background.zlib.compress",side_effect=AssertionError("Verified unchanged blocks must not recompress")):
             self.assertEqual(fresh._publish_sqlite_bundles(restored),descriptor)
         self.assertEqual(len(self.http.calls),before)
-        self.assertLess(max(self.http.put_sizes),43_000_000)
+        self.assertLess(max(self.http.put_sizes),22_000_000)
+
+    def test_rule_service_timeout_falls_back_to_cached_individual_chunks(self):
+        path=Path(self.directory.name)/"rule-timeout.sqlite"
+        path.write_bytes(os.urandom(10*1024*1024))
+        legacy=self.store._publish_sqlite_checkpoint(path)
+        restored=Path(self.directory.name)/"rule-timeout-copy.sqlite"
+        self.store._restore_sqlite_checkpoint(legacy,restored)
+        with path.open("r+b") as stream:
+            stream.seek(-1,2);changed=bytes([stream.read(1)[0]^1])
+            stream.seek(-1,2);stream.write(changed)
+        original_request=self.http.request
+        denied=[]
+        def request(method,url,**kwargs):
+            if method=="PUT" and "/checkpoints/bundles/" in url:
+                denied.append(url)
+                response=Response(403,{"message":"The rule did not run because of a timeout."})
+                response.headers={"X-RateLimit-Remaining":"3998"}
+                return response
+            return original_request(method,url,**kwargs)
+        before=len(self.http.put_paths)
+        with patch.object(self.http,"request",side_effect=request):
+            descriptor=self.store._publish_sqlite_bundles(path)
+            self.assertEqual(descriptor["format"],"pop-lab-sqlite-chunks-v1")
+            self.assertEqual(len(denied),1)
+            # The two unchanged 4 MiB blocks retain their verified content addresses.
+            self.assertEqual(len(self.http.put_paths)-before,1)
+            self.assertEqual(descriptor["chunks"][:2],legacy["chunks"][:2])
+            self.store._restore_sqlite_checkpoint(descriptor,restored)
+            self.assertEqual(self.digest(path),self.digest(restored))
+            self.assertEqual(self.store._publish_sqlite_bundles(path),descriptor)
+            self.assertEqual(len(denied),1)
+        self.assertTrue(self.store.fork_for_checkpoint(session=self.http)._checkpoint_use_chunks)
+
+    def test_other_provider_denials_preserve_verified_checkpoint_and_never_fallback(self):
+        saved,job=self.saved()
+        with job._connect() as connection:
+            connection.execute("CREATE TABLE denied_fixture(value BLOB)")
+            connection.execute("INSERT INTO denied_fixture VALUES (?)",(os.urandom(1024*1024),))
+        cases=[{"category":"permission","method":"PUT","provider_message":"The rule did not run because of a timeout."},
+               {"category":"primary_rate","method":"PUT","provider_message":"The rule did not run because of a timeout."},
+               {"category":"secondary_rate","method":"PUT","provider_message":"The rule did not run because of a timeout."},
+               {"category":"unknown_denied","method":"GET","provider_message":"The rule did not run because of a timeout."},
+               {"category":"unknown_denied","method":"PUT","provider_message":"Repository rule rejected this file."}]
+        for diagnostic in cases:
+            with self.subTest(diagnostic=diagnostic), \
+                 patch.object(self.store,"_ensure_sqlite_bundle",side_effect=BackgroundError("denied",diagnostic=diagnostic)), \
+                 patch.object(self.store,"_publish_sqlite_checkpoint",side_effect=AssertionError("Other denials cannot change transport")):
+                with self.assertRaisesRegex(BackgroundError,"denied"):
+                    self.store.checkpoint(saved,job,"must retain prior snapshot")
+            latest=self.store.get_manifest(saved["job_id"])
+            for key in ("checkpoint","log","summary","settings","signature","generation"):
+                self.assertEqual(latest[key],saved[key])
+            self.assertFalse(getattr(self.store,"_checkpoint_use_chunks",False))
+
+    def test_previous_four_chunk_bundle_descriptor_still_restores(self):
+        path=Path(self.directory.name)/"old-four-block-bundle.sqlite"
+        path.write_bytes(b"".join(bytes([i])*4*1024*1024 for i in range(4)))
+        with patch("src.pop_lab_background._CHECKPOINT_BUNDLE_CHUNKS",4):
+            descriptor=self.store._publish_sqlite_bundles(path)
+        self.assertEqual(descriptor["bundle_chunks"],4)
+        restored=Path(self.directory.name)/"old-four-block-restored.sqlite"
+        self.store._restore_sqlite_checkpoint(descriptor,restored)
+        self.assertEqual(self.digest(path),self.digest(restored))
+
+    def test_restored_legacy_transport_is_reused_only_for_its_own_job(self):
+        self.store._checkpoint_use_chunks=True
+        saved,job=self.saved(blocks=9)
+        self.store._checkpoint_use_chunks=False
+        reader=BackgroundStore(self.store.config,self.http)
+        restored=self.track(reader.restore_job(saved))
+        publisher=reader.fork_for_checkpoint(session=self.http)
+        before=sum("/checkpoints/chunks/" in path for path in self.http.put_paths)
+        with patch.object(publisher,"_publish_sqlite_bundles",side_effect=AssertionError("Do not migrate a restored legacy job")):
+            updated=publisher.checkpoint(saved,restored,"same transport",status="partial")
+        self.assertEqual(sum("/checkpoints/chunks/" in path for path in self.http.put_paths),before)
+        descriptor=publisher.load_document(publisher._job_path(updated["job_id"],updated["checkpoint"]))["sqlite"]
+        self.assertEqual(descriptor["format"],"pop-lab-sqlite-chunks-v1")
+        again=self.track(reader.restore_job(updated))
+        self.assertEqual(self.digest(again.path),descriptor["sha256"])
+        self.assertEqual(again.query(),job.query())
+        fresh=self.job()
+        request=publisher.submit(["XSP"],{**SETTINGS,"scan_depth":"Deep"},credentials(),"fresh-owner")
+        result=publisher.checkpoint(request,fresh,"fresh default",status="partial")
+        descriptor=publisher.load_document(publisher._job_path(result["job_id"],result["checkpoint"]))["sqlite"]
+        self.assertEqual((descriptor["format"],descriptor["bundle_chunks"]),("pop-lab-sqlite-bundles-v1",2))
 
     def test_bundle_descriptor_and_individual_chunks_reject_corruption(self):
         import base64
@@ -1399,7 +1484,7 @@ class CheckpointStorageTests(unittest.TestCase):
         def bounded_bundle(path, data, digest):
             sizes.extend(chunk["bytes"] for chunk in data["chunks"])
             self.assertTrue(all(chunk["bytes"] <= 4*1024*1024 for chunk in data["chunks"]))
-            self.assertLessEqual(len(data["chunks"]), 4)
+            self.assertLessEqual(len(data["chunks"]), 2)
             return ensure(path, data, digest)
         with patch.object(Path, "read_bytes", side_effect=AssertionError("Whole-file reads are forbidden")), \
              patch.object(self.store, "_ensure_sqlite_bundle", side_effect=bounded_bundle):
@@ -1410,7 +1495,7 @@ class CheckpointStorageTests(unittest.TestCase):
         self.assertGreater(descriptor["bytes"], 150_000_000)
         self.assertLess(descriptor["bytes"], 512*1024*1024)
         self.assertEqual(descriptor["chunk_bytes"], 4*1024*1024)
-        self.assertEqual(len(descriptor["bundles"]), (descriptor["bytes"]+16*1024*1024-1)//(16*1024*1024))
+        self.assertEqual(len(descriptor["bundles"]), (descriptor["bytes"]+8*1024*1024-1)//(8*1024*1024))
         self.assertEqual(max(sizes), 4*1024*1024)
         self.assertLess(max(self.http.put_sizes), 43_000_000)
         for key in ("job_id", "settings", "symbols", "signature", "scan_signature"):
