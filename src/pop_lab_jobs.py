@@ -374,6 +374,7 @@ class ScanJob:
                 if (self._meta(connection, "generation") != self.generation or
                         self._meta(connection, "paused")):
                     return self.summary()
+                connection.execute("CREATE INDEX IF NOT EXISTS result_summary_cover ON results(qualified,pop,rr,unbounded,research)")
                 settings = self._meta(connection, "settings")
                 if self._meta(connection, "source_frozen"):
                     max_reads = 0  # Frozen comparisons never consult a market client.
@@ -539,6 +540,7 @@ def start_job(symbols: list[str], settings: dict[str, Any], *, vault_key: str = 
                 qualified INTEGER,score REAL,pop REAL,rr REAL,unbounded INTEGER,research INTEGER,
                 failure_count INTEGER,payload BLOB,strategy TEXT,reasons BLOB);
             CREATE INDEX IF NOT EXISTS result_rank ON results(qualified,score DESC);
+            CREATE INDEX IF NOT EXISTS result_summary_cover ON results(qualified,pop,rr,unbounded,research);
             CREATE INDEX IF NOT EXISTS unit_work ON units(status,turn,symbol,expiry);
             CREATE INDEX IF NOT EXISTS symbol_work ON symbols(status,rank);
             CREATE TABLE IF NOT EXISTS diagnostics(symbol TEXT,expiry TEXT,reason TEXT,n INTEGER,

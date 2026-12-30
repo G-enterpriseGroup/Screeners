@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import gzip
 from datetime import datetime, timedelta, timezone
 import json
@@ -133,9 +134,49 @@ def _failure_frames(traceback):
     return frames[-12:]
 
 
+class CheckpointPipeline:
+    """Upload one immutable snapshot while the scanner advances its live database."""
+
+    def __init__(self, store):
+        self.store = store
+        self.publisher = store.fork_for_checkpoint()
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pop-checkpoint")
+        self.future = None
+
+    def start(self, manifest, job, log_text, **updates):
+        if self.future is not None:
+            raise BackgroundError("A verified checkpoint publication is already pending.")
+        capture = self.store.capture_checkpoint(manifest, job)
+        def publish():
+            try:
+                with capture:
+                    return self.publisher.publish_checkpoint(manifest, capture, log_text, **updates)
+            except BackgroundError:
+                raise
+            except Exception as exc:
+                raise BackgroundError("Checkpoint publisher failed ("+type(exc).__name__+"); the last verified checkpoint remains saved.") from None
+        try:
+            self.future = self.executor.submit(publish)
+        except BaseException:
+            capture.close()
+            raise
+
+    def collect(self, *, wait=False):
+        if self.future is None or not wait and not self.future.done():
+            return None
+        future, self.future = self.future, None
+        return future.result()
+
+    def close(self):
+        try:
+            return self.collect(wait=True)
+        finally:
+            self.executor.shutdown(wait=True)
+
+
 def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=None,
             client_factory=ETradeClient, clock=time.monotonic, checkpoint_seconds=None,
-            handoff_seconds=None):
+            handoff_seconds=None, overlap_checkpoints=False):
     """Save default progress after 5–15 active minutes, adapting to upload cost.
 
     The possible crash-replay window also includes an in-flight publication.
@@ -202,6 +243,9 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=None,
     started = saved = clock()
     adaptive_checkpoints = checkpoint_seconds is None
     checkpoint_interval = 300 if adaptive_checkpoints else checkpoint_seconds
+    pipeline = None
+    publication_started = None
+    live_saved = started-30
     control_checked = started-10
     def owned(current, **updates):
         store._same_job(current, manifest)
@@ -283,10 +327,22 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=None,
         while True:
             phase = "scan"
             guard()
+            if pipeline is not None:
+                published = pipeline.collect()
+                if published is not None:
+                    manifest = published
+                    saved = clock()
+                    if adaptive_checkpoints:
+                        checkpoint_interval = max(300, min(900, 2*max(0, saved-publication_started)))
+                    print("P.O.P worker: verified checkpoint published; modeling continues", flush=True)
             summary = job.advance(client, max_reads=0 if recorded else 3, max_models=256 if settings.get("scan_depth") == "Quick" else 2000, seconds=1.2)
             log.event("SCAN", **{key: summary.get(key) for key in
                       ("state", "requested", "prepared", "quick_checked", "done", "n", "limited", "deferred",
                        "attempted", "evaluated", "qualified", "failed", "tickers_failed", "activity")})
+            if overlap_checkpoints and clock()-live_saved >= 30:
+                manifest = store._mutate_manifest(job_id, lambda m: owned(m, status="running",
+                    live_progress={"generation": manifest["generation"], "summary": summary}))
+                live_saved = clock()
             if summary["state"] not in {"RUNNING", "PAUSED"}:
                 final_status = "complete"
                 break
@@ -295,7 +351,7 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=None,
                 summary.get("qualified", 0) > 0 or summary.get("quick_checked", 0) > 0
                 or summary.get("done", 0) > 0 or summary.get("prepared", 0) > 0 and elapsed >= 10)
             first_match = summary.get("qualified", 0) > 0 and (manifest.get("summary") or {}).get("qualified") == 0
-            if first_progress or first_match or elapsed >= checkpoint_interval:
+            if (pipeline is None or pipeline.future is None) and (first_progress or first_match or elapsed >= checkpoint_interval):
                 publication_started = clock() if adaptive_checkpoints else None
                 try:
                     phase = "raw source publication"
@@ -305,10 +361,15 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=None,
                     raise WorkerStop("partial", "Raw source cache publication failed: " + str(exc)) from None
                 phase = "checkpoint publication"
                 print("P.O.P worker: saving verified checkpoint", flush=True)
-                manifest = store.checkpoint(manifest, job, log.text(), status="running", lease=owner)
-                saved = clock()
-                if adaptive_checkpoints:
-                    checkpoint_interval = max(300, min(900, 2*max(0, saved-publication_started)))
+                if overlap_checkpoints:
+                    if pipeline is None:
+                        pipeline = CheckpointPipeline(store)
+                    pipeline.start(dict(manifest), job, log.text(), status="running", lease=owner)
+                else:
+                    manifest = store.checkpoint(manifest, job, log.text(), status="running", lease=owner)
+                    saved = clock()
+                    if adaptive_checkpoints:
+                        checkpoint_interval = max(300, min(900, 2*max(0, saved-publication_started)))
     except WorkerStop as exc:
         final_status, error = exc.status, log.clean(str(exc))
         log.event("STOP", phase=phase, reason=error)
@@ -321,6 +382,15 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=None,
     finally:
         log.event("FINISH", status=final_status, error=error)
         cache_updates = {}
+        if pipeline is not None:
+            try:
+                published = pipeline.close()
+                if published is not None:
+                    manifest = published
+            except BackgroundError as exc:
+                error = (error+" " if error else "")+"Checkpoint publication failed: "+log.clean(str(exc))
+                final_status = "partial" if final_status == "complete" else final_status
+                log.event("CHECKPOINT FAILED", phase="overlapped checkpoint publication", reason=str(exc))
         try:
             if recorder is not None:
                 manifest = recorder.flush(manifest)
@@ -334,7 +404,9 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=None,
             log.event("RAW CACHE GAP", phase="final raw source publication", reason=str(exc), uncached_reads=pending)
         if job is not None:
             try:
-                manifest = store.checkpoint(manifest, job, log.text(), status=final_status, error=error, lease="", **cache_updates)
+                final_store = pipeline.publisher if pipeline is not None else store
+                manifest = final_store.checkpoint(manifest, job, log.text(), status=final_status, error=error,
+                                                  lease="", live_progress=None, **cache_updates)
             except BackgroundError as exc:
                 cause = log.clean(str(exc))
                 log.event("CHECKPOINT FAILED", phase="final checkpoint publication", reason=cause)
@@ -371,7 +443,7 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=None,
 
 def run_continuous_job(store, job_id):
     """Continue one logical scan across hosted runner windows without a total deadline."""
-    manifest = run_job(store, job_id, handoff_seconds=5.5 * 3600)
+    manifest = run_job(store, job_id, handoff_seconds=5.5 * 3600, overlap_checkpoints=True)
     if (manifest.get("status") == "partial" and not manifest.get("publication_failed")
             and manifest.get("checkpoint") and not manifest.get("cancel_requested")
             and manifest.get("error") == "Runner handoff; continuing the saved scan in a fresh worker."):

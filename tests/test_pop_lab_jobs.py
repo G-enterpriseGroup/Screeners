@@ -529,6 +529,32 @@ class PopLabJobTests(unittest.TestCase):
                              and row.expiry == EXPIRIES[0] for row in retained), 150)
         self.assertEqual(len(job.query(limit=10000)), 100)
 
+    def test_legacy_summary_index_upgrade_preserves_results_and_read_only_summary(self):
+        job, _ = self.ranked_query_fixture()
+        with job._connect() as connection:
+            connection.execute("DROP INDEX result_summary_cover")
+            connection.execute("UPDATE results SET pop=NULL,rr=NULL WHERE id='leader-000'")
+            connection.execute("UPDATE results SET unbounded=1,research=1 WHERE qualified=0")
+            records = [tuple(row) for row in connection.execute("SELECT * FROM results ORDER BY id")]
+        queries = []
+        connect = ScanJob._connect
+        def traced(instance):
+            connection = connect(instance)
+            connection.set_trace_callback(queries.append)
+            return connection
+        with patch.object(ScanJob, "_connect", traced):
+            before = job.summary()
+        aggregate = next(sql for sql in queries if "MAX(pop)" in sql)
+        with job._connect() as connection:
+            self.assertFalse(connection.execute("SELECT 1 FROM sqlite_master WHERE name='result_summary_cover'").fetchone())
+        # An active worker upgrades a legacy database; passive display never does.
+        job.advance(object(), max_reads=0, max_models=1, now=NOW)
+        self.assertEqual(job.summary(), before)
+        with job._connect() as connection:
+            self.assertEqual([tuple(row) for row in connection.execute("SELECT * FROM results ORDER BY id")], records)
+            plan = " ".join(row[3] for row in connection.execute("EXPLAIN QUERY PLAN " + aggregate))
+            self.assertIn("COVERING INDEX result_summary_cover", plan)
+
     def test_streaming_export_keeps_every_qualifier_in_exact_paged_order(self):
         job, _ = self.ranked_query_fixture()
         expected = [row for offset in range(0,job.result_count(),100) for row in job.query(offset=offset)]

@@ -315,6 +315,63 @@ class PopBackgroundUiTests(unittest.TestCase):
             self.assertEqual(store.restores,1)
             self.assertEqual(app.session_state["_pop_display_job"].generation,self.job.generation)
 
+    def test_current_generation_working_progress_is_separate_from_verified_results(self):
+        store=FakeStore(self.job,status="running")
+        saved={**store.manifest["summary"],"depth":"Deep","requested":65,"prepared":64,
+               "tickers_done":1,"done":27,"n":1046,"evaluated":455326,"qualified":360791}
+        working={**saved,"prepared":65,"tickers_done":2,"done":39,
+                 "evaluated":1000001,"qualified":789123}
+        store.manifest.update(generation=3,checkpoint="cp1",summary=saved,
+                              live_progress={"generation":3,"summary":working})
+        a,b,c,d=self._patches(store)
+        with a,b,c,d:
+            app=self._app(load_results=False)
+            self.assertFalse(app.exception,[repr(item) for item in app.exception])
+            text=app.get("progress")[0].proto.text
+            self.assertIn("2/65 tickers finished (0 failed) // 65 checked",text)
+            self.assertIn("39/1,046 dates complete",text)
+            self.assertIn("1,000,001 modeled // 789,123 matches (working)",text)
+            captions=" ".join(item.value for item in app.caption)
+            self.assertIn("Last verified checkpoint: 455,326 models / 360,791 matches",captions)
+            self.assertIn("Working totals are saved at the next checkpoint",captions)
+            self.assertEqual(store.restores,0)
+            store.manifest["live_progress"]["summary"]={**working,"evaluated":1000002}
+            app.run(timeout=30)
+            self.assertFalse(app.exception,[repr(item) for item in app.exception])
+            self.assertIn("1,000,002 modeled",app.get("progress")[0].proto.text)
+            self.assertEqual(store.manifest["summary"],saved)
+            self.assertEqual(store.restores,0)
+            self.assertEqual(app.session_state["_pop_job"].generation,self.browser.generation)
+
+    def test_stale_or_terminal_working_progress_cannot_replace_verified_totals(self):
+        for status,payload in (
+            ("running",{"generation":2,"summary":{"requested":65,"evaluated":999999,"qualified":888888}}),
+            ("complete",{"generation":3,"summary":{"requested":65,"evaluated":999999,"qualified":888888}}),
+            ("partial",{"generation":3,"summary":{"requested":65,"evaluated":999999,"qualified":888888}}),
+            ("running",{"generation":3,"summary":[]}),
+            ("running",["malformed"]),
+        ):
+            with self.subTest(status=status,payload=payload):
+                store=FakeStore(self.job,status=status)
+                saved={**store.manifest["summary"],"depth":"Deep","requested":65,"prepared":64,
+                       "tickers_done":1,"done":27,"n":1046,"evaluated":455326,"qualified":360791}
+                if status=="partial":
+                    saved["tickers_failed"]=1
+                store.manifest.update(generation=3,checkpoint="cp1",summary=saved,live_progress=payload)
+                original=copy.deepcopy(store.manifest)
+                a,b,c,d=self._patches(store)
+                with a,b,c,d:
+                    app=self._app(load_results=False)
+                self.assertFalse(app.exception,[repr(item) for item in app.exception])
+                text=app.get("progress")[0].proto.text
+                self.assertIn(f"1/65 tickers finished ({saved.get('tickers_failed',0)} failed) // 64 checked",text)
+                self.assertIn("27/1,046 dates complete",text)
+                self.assertIn("455,326 modeled // 360,791 matches (saved)",text)
+                self.assertNotIn("999,999",text)
+                self.assertFalse(any("Last verified checkpoint:" in item.value for item in app.caption))
+                self.assertEqual(store.restores,0)
+                self.assertEqual(store.manifest,original)
+
     def test_current_switches_do_not_leak_into_legacy_saved_run_criteria(self):
         from dataclasses import replace
         from src.pop_lab_scan import qualification

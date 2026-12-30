@@ -1,12 +1,13 @@
 """Headless P.O.P worker tests with genuine broker-shaped synthetic quotes."""
 from pathlib import Path
+from threading import Event
 import gzip
 from datetime import datetime, timedelta, timezone
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from scripts.run_pop_lab_scan import MarketOnlyClient, ScanLog, WorkerStop, _failure_frames, run_job, run_continuous_job
+from scripts.run_pop_lab_scan import CheckpointPipeline, MarketOnlyClient, ScanLog, WorkerStop, _failure_frames, run_job, run_continuous_job
 from src.etrade_client import ETradeError
 from src.pop_lab_background import BackgroundError
 from tests.test_pop_lab_background import fixture, credentials
@@ -14,6 +15,174 @@ from tests.test_pop_lab_jobs import BatchClosingClient, SETTINGS
 
 
 class WorkerTests(unittest.TestCase):
+    def test_modeling_advances_while_immutable_checkpoint_upload_is_blocked(self):
+        from src.pop_lab_background import _canonical
+        from src.pop_lab_jobs import start_job
+        store,http=fixture()
+        settings={**SETTINGS,"scan_depth":"Deep"}
+        manifest=store.submit(["XSP"],settings,credentials(),"owner")
+        job=start_job(["XSP"],settings)
+        raw=BatchClosingClient(expiries=self.expiries,dense=True)
+        job.advance(raw,max_reads=3,max_models=20,seconds=1)
+        before=job.summary()
+        entered,release=Event(),Event()
+        publisher=store.fork_for_checkpoint(session=http)
+        publish=publisher.publish_checkpoint
+        def delayed(*args,**kwargs):
+            entered.set()
+            if not release.wait(10):
+                raise AssertionError("Upload was not released")
+            return publish(*args,**kwargs)
+        with patch.object(store,"fork_for_checkpoint",return_value=publisher), \
+                patch.object(publisher,"publish_checkpoint",side_effect=delayed):
+            pipeline=CheckpointPipeline(store)
+            try:
+                pipeline.start(manifest,job,"safe log",status="running")
+                self.assertTrue(entered.wait(3))
+                after=job.advance(raw,max_reads=3,max_models=2000,seconds=1)
+                self.assertGreater(after["attempted"],before["attempted"])
+                self.assertIsNone(pipeline.collect())
+                release.set()
+                saved=pipeline.collect(wait=True)
+                restored=store.restore_job(saved)
+                import json
+                self.assertEqual(saved["summary"],json.loads(_canonical(before)))
+                self.assertEqual(restored.summary(),before)
+                self.assertEqual(job.summary(),after)
+                self.assertNotEqual(saved["summary"],job.summary())
+            finally:
+                release.set()
+                pipeline.close()
+
+    def test_pipeline_failure_preserves_the_previous_verified_checkpoint(self):
+        from src.pop_lab_jobs import start_job
+        store,http=fixture()
+        settings={**SETTINGS,"scan_depth":"Deep"}
+        manifest=store.submit(["XSP"],settings,credentials(),"owner")
+        job=start_job(["XSP"],settings)
+        saved=store.checkpoint(manifest,job,"original",status="running")
+        publisher=store.fork_for_checkpoint(session=http)
+        with patch.object(store,"fork_for_checkpoint",return_value=publisher), \
+                patch.object(publisher,"publish_checkpoint",side_effect=RuntimeError("private detail")):
+            pipeline=CheckpointPipeline(store)
+            try:
+                pipeline.start(saved,job,"safe log",status="running")
+                with self.assertRaisesRegex(BackgroundError,"publisher failed \\(RuntimeError\\)") as error:
+                    pipeline.collect(wait=True)
+                self.assertNotIn("private detail",str(error.exception))
+                self.assertEqual(store.get_manifest(saved["job_id"])["checkpoint"],saved["checkpoint"])
+            finally:
+                pipeline.close()
+
+    def test_real_worker_overlaps_checkpoints_and_finishes_every_qualifier(self):
+        store,http=fixture()
+        settings={**SETTINGS,"scan_depth":"Quick"}
+        manifest=store.submit(["XSP","MRUT"],settings,credentials(),"owner")
+        publisher=store.fork_for_checkpoint(session=http)
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(store,"fork_for_checkpoint",return_value=publisher), \
+                patch("scripts.run_pop_lab_scan.time.sleep"):
+            done=run_job(store,manifest["job_id"],output_dir=directory,overlap_checkpoints=True,
+                         checkpoint_seconds=0,client_factory=lambda *a:BatchClosingClient(expiries=self.expiries))
+            self.assertEqual(done["status"],"complete")
+            self.assertEqual(done["summary"]["quick_checked"],2)
+            restored=store.restore_job(done)
+            self.assertEqual(restored.result_count(),done["summary"]["qualified"])
+            self.assertIsNone(done["live_progress"])
+            import json
+            from src.pop_lab_jobs import _encode
+            with gzip.open(Path(directory)/"results.jsonl.gz","rt") as stream:
+                self.assertEqual([json.loads(line) for line in stream],[_encode(row) for row in restored.query()])
+
+    def test_cancel_during_blocked_upload_saves_all_new_work_and_joins_publisher(self):
+        from src.pop_lab_jobs import ScanJob,start_job
+        store,http=fixture()
+        settings={**SETTINGS,"scan_depth":"Deep"}
+        manifest=store.submit(["XSP"],settings,credentials(),"owner")
+        raw=BatchClosingClient(expiries=self.expiries,dense=True)
+        seed=start_job(["XSP"],settings)
+        seed.advance(raw,max_reads=3,max_models=20,seconds=1)
+        store.checkpoint(manifest,seed,"seed",status="queued")
+        publisher=store.fork_for_checkpoint(session=http)
+        publish=publisher.publish_checkpoint
+        advance=ScanJob.advance
+        entered,release=Event(),Event()
+        work=[]
+        def blocked(*args,**kwargs):
+            entered.set()
+            if not release.wait(10):
+                raise AssertionError("Upload was not released after cancellation")
+            return publish(*args,**kwargs)
+        def step(current,client,**kwargs):
+            if work:
+                self.assertTrue(entered.wait(3))
+            result=advance(current,client,**{**kwargs,"max_models":20})
+            work.append(result)
+            if len(work)==2:
+                store.cancel(store.get_manifest(manifest["job_id"]))
+                release.set()
+            elif len(work)>2:
+                raise AssertionError("Worker continued modeling after cancellation")
+            return result
+        instant=[0.]
+        def clock():
+            instant[0]+=6
+            return instant[0]
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(store,"fork_for_checkpoint",return_value=publisher), \
+                patch.object(publisher,"publish_checkpoint",side_effect=blocked), \
+                patch.object(ScanJob,"advance",autospec=True,side_effect=step), \
+                patch("scripts.run_pop_lab_scan.time.sleep"):
+            try:
+                done=run_job(store,manifest["job_id"],output_dir=directory,overlap_checkpoints=True,
+                             checkpoint_seconds=0,clock=clock,client_factory=lambda *a:raw)
+            finally:
+                release.set()
+        self.assertEqual(done["status"],"cancelled")
+        self.assertTrue(done["cancel_requested"])
+        self.assertEqual(len(work),2)
+        self.assertGreater(work[1]["attempted"],work[0]["attempted"])
+        restored=store.restore_job(done)
+        self.assertEqual(restored.summary(),work[-1])
+        self.assertEqual(restored.result_count(),done["summary"]["qualified"])
+        self.assertEqual(store.get_manifest(manifest["job_id"])["status"],"cancelled")
+        self.assertIsNone(done["live_progress"])
+
+    def test_pending_checkpoint_preserves_new_source_counters_live_progress_and_cancel(self):
+        from src.pop_lab_jobs import start_job
+        store,http=fixture()
+        settings={**SETTINGS,"scan_depth":"Deep"}
+        manifest=store.submit(["XSP"],settings,credentials(),"owner")
+        job=start_job(["XSP"],settings)
+        publisher=store.fork_for_checkpoint(session=http)
+        publish=publisher.publish_checkpoint
+        entered,release=Event(),Event()
+        def blocked(*args,**kwargs):
+            entered.set()
+            if not release.wait(10):
+                raise AssertionError("Upload was not released after manifest update")
+            return publish(*args,**kwargs)
+        working={"generation":manifest["generation"],"summary":{"evaluated":23,"qualified":17}}
+        with patch.object(store,"fork_for_checkpoint",return_value=publisher), \
+                patch.object(publisher,"publish_checkpoint",side_effect=blocked):
+            pipeline=CheckpointPipeline(store)
+            try:
+                pipeline.start(manifest,job,"safe log",status="running")
+                self.assertTrue(entered.wait(3))
+                store._mutate_manifest(manifest["job_id"],lambda m:{**m,"raw_cache_count":7,
+                    "raw_cache_pending":3,"live_progress":working,"cancel_requested":True})
+                release.set()
+                saved=pipeline.collect(wait=True)
+                self.assertEqual(saved["raw_cache_count"],7)
+                self.assertEqual(saved["raw_cache_pending"],3)
+                self.assertEqual(saved["live_progress"],working)
+                self.assertTrue(saved["cancel_requested"])
+                self.assertEqual(saved["summary"]["evaluated"],0)
+                self.assertEqual(store.get_manifest(manifest["job_id"]),saved)
+            finally:
+                release.set()
+                pipeline.close()
+
     def test_default_worker_continues_beyond_former_90_minute_stop(self):
         _, elapsed, summary = self._slow_publications(publication_seconds=0, steps=70)
         self.assertGreater(elapsed,5400)
@@ -28,7 +197,7 @@ class WorkerTests(unittest.TestCase):
         store.resume.return_value = queued
         with patch("scripts.run_pop_lab_scan.run_job", return_value=saved) as worker:
             self.assertEqual(run_continuous_job(store, saved["job_id"]), queued)
-            worker.assert_called_once_with(store, saved["job_id"], handoff_seconds=19800)
+            worker.assert_called_once_with(store, saved["job_id"], handoff_seconds=19800, overlap_checkpoints=True)
         store.resume.assert_called_once_with(saved, automatic=True)
         for update in ({"status":"complete"}, {"publication_failed":True}, {"checkpoint":None},
                        {"cancel_requested":True}, {"error":"Broker rate limit reached"},

@@ -253,7 +253,12 @@ def render_background_scan(client: Any, state: dict, symbols: list[str], *, vaul
             label = ("Checking status" if poll_failed else "Saving" if latest.get("cancel_requested")
                      else {"queued": "Queued", "discovering": "Preparing scan", "running": "Scanning"}.get(latest.get("status"), ""))
             ui._scan_activity(latest.get("status") in _ACTIVE, label)
-        summary = latest.get("summary") or {}
+        saved_summary = latest.get("summary") or {}
+        working = latest.get("live_progress")
+        live = (latest.get("status") in _ACTIVE and isinstance(working, dict)
+                and working.get("generation") == latest.get("generation")
+                and isinstance(working.get("summary"), dict))
+        summary = working["summary"] if live else saved_summary
         fraction = summary.get("tickers_done", 0) / max(summary.get("requested", len(symbols)), 1)
         status = "CHECKING STATUS" if poll_failed else latest["status"].upper()
         if summary.get("depth") == "Quick":
@@ -263,10 +268,16 @@ def render_background_scan(client: Any, state: dict, symbols: list[str], *, vaul
         if summary.get("search_mode") == "Ranked":
             status = "RANKED // " + status
         text = (f"{status} // {summary.get('tickers_done', 0):,}/{summary.get('requested', len(symbols)):,} tickers"
-                f" // {summary.get('evaluated', 0):,} modeled // {summary.get('qualified', 0):,} matches")
-        timing = {**_progress_timing(latest, local), "state": status}
+                f" finished ({summary.get('tickers_failed', 0):,} failed) // {summary.get('prepared', 0):,} checked"
+                f" // {summary.get('done', 0):,}/{summary.get('n', 0):,} dates complete"
+                f" // {summary.get('evaluated', 0):,} modeled // {summary.get('qualified', 0):,} matches"
+                + (" (working)" if live else " (saved)"))
+        timing = {**_progress_timing({**latest, "summary": summary}, local), "state": status}
         text += " // " + ui._scan_timing(timing).replace("Elapsed:", "Elapsed this run:", 1)
         st.progress(min(1., max(0., fraction)), text=text)
+        if live:
+            st.caption(f"Last verified checkpoint: {saved_summary.get('evaluated', 0):,} models / "
+                       f"{saved_summary.get('qualified', 0):,} matches. Working totals are saved at the next checkpoint.")
         if latest.get("cancel_requested") and latest.get("status") in _ACTIVE:
             st.caption("Stop requested. The worker will finish its current bounded step and preserve the checkpoint.")
         if latest.get("error"):

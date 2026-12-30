@@ -1118,15 +1118,15 @@ class CheckpointStorageTests(unittest.TestCase):
         parent = self.store.load_document(self.store._job_path(saved["job_id"], saved["checkpoint"]))
         descriptor = parent["sqlite"]
         self.assertGreater(descriptor["bytes"], 36_000_000)
-        self.assertEqual(descriptor["format"], "pop-lab-sqlite-chunks-v1")
-        self.assertGreater(len(descriptor["chunks"]), 8)
-        self.assertLess(max(self.http.put_sizes), 11_000_000)
+        self.assertEqual(descriptor["format"], "pop-lab-sqlite-bundles-v1")
+        self.assertEqual(len(descriptor["bundles"]), 3)
+        self.assertLess(max(self.http.put_sizes), 43_000_000)
         restored = self.track(self.store.restore_job(saved))
         self.assertEqual(self.digest(restored.path), descriptor["sha256"])
         with job._connect() as before, restored._connect() as after:
             self.assertEqual(list(before.execute("SELECT id,payload FROM synthetic_checkpoint_noise")),
                              list(after.execute("SELECT id,payload FROM synthetic_checkpoint_noise")))
-        chunk_prefix = "pop-lab/v1/checkpoints/chunks/"
+        chunk_prefix = "pop-lab/v1/checkpoints/bundles/"
         puts = sum(path.startswith(chunk_prefix) for path in self.http.put_paths)
         reads = sum(path.startswith(chunk_prefix) for path in self.http.get_paths)
         saved = self.store.checkpoint(saved, job, "unchanged")
@@ -1142,7 +1142,7 @@ class CheckpointStorageTests(unittest.TestCase):
         self.assertLessEqual(changed, 4)
         changed_parent = self.store.load_document(self.store._job_path(saved["job_id"], saved["checkpoint"]))
         self.assertEqual(self.digest(self.track(self.store.restore_job(saved)).path), changed_parent["sqlite"]["sha256"])
-        self.assertLess(max(self.http.put_sizes), 11_000_000)
+        self.assertLess(max(self.http.put_sizes), 43_000_000)
 
     def test_direct_chunk_roundtrip_is_exact_and_fresh_store_verifies_existing_objects(self):
         import base64
@@ -1160,6 +1160,7 @@ class CheckpointStorageTests(unittest.TestCase):
         puts = len(self.http.put_paths)
         self.assertEqual(other._publish_sqlite_checkpoint(path), descriptor)
         self.assertEqual(len(self.http.put_paths), puts)
+
         restored = Path(self.directory.name)/"restored.sqlite"
         other._restore_sqlite_checkpoint(descriptor, restored)
         self.assertEqual(self.digest(restored), self.digest(path))
@@ -1170,6 +1171,139 @@ class CheckpointStorageTests(unittest.TestCase):
         self.assertEqual(resumed._publish_sqlite_checkpoint(restored), descriptor)
         self.assertEqual(len(self.http.get_paths), reads)
         self.assertEqual(len(self.http.put_paths), puts)
+
+    def test_bundles_reduce_file_requests_and_reuse_verified_objects(self):
+        path = Path(self.directory.name)/"source-bundled.sqlite"
+        path.write_bytes(os.urandom(32*1024*1024))
+        old = self.store._publish_sqlite_checkpoint(path)
+        legacy_writes = sum(p.startswith("pop-lab/v1/checkpoints/chunks/") for p in self.http.put_paths)
+        descriptor = self.store._publish_sqlite_bundles(path)
+        bundle_writes = sum(p.startswith("pop-lab/v1/checkpoints/bundles/") for p in self.http.put_paths)
+        self.assertEqual((legacy_writes,bundle_writes),(8,2))
+        self.assertEqual(old["sha256"],descriptor["sha256"])
+        restored = Path(self.directory.name)/"bundle-restored.sqlite"
+        fresh = BackgroundStore(self.store.config,self.http)
+        before = len(self.http.get_paths)
+        fresh._restore_sqlite_checkpoint(descriptor,restored)
+        self.assertEqual(len(self.http.get_paths)-before,2)
+        self.assertEqual(self.digest(path),self.digest(restored))
+        before = len(self.http.calls)
+        with patch("src.pop_lab_background.zlib.compress",side_effect=AssertionError("Verified unchanged blocks must not recompress")):
+            self.assertEqual(fresh._publish_sqlite_bundles(restored),descriptor)
+        self.assertEqual(len(self.http.calls),before)
+        self.assertLess(max(self.http.put_sizes),43_000_000)
+
+    def test_bundle_descriptor_and_individual_chunks_reject_corruption(self):
+        import base64
+        import zlib
+        path = Path(self.directory.name)/"bundle-corruption.sqlite"
+        path.write_bytes(b"".join(bytes([index])*4*1024*1024 for index in range(4))+b"tail"*4+b"!")
+        descriptor = self.store._publish_sqlite_bundles(path)
+        output = Path(self.directory.name)/"bundle-corruption-restored.sqlite"
+        for mutate in (lambda d:d["bundles"].reverse(),lambda d:d["bundles"].pop(),
+                       lambda d:d["bundles"][0].update(path="pop-lab/v1/checkpoints/bundles/"+"0"*64+".enc"),
+                       lambda d:d["bundles"][0].update(bytes=1),lambda d:d.update(bundle_chunks=3),
+                       lambda d:d.update(chunk_bytes=1024*1024),lambda d:d.update(bytes=True),
+                       lambda d:d.update(sha256="0"*64)):
+            bad=deepcopy(descriptor);mutate(bad)
+            with self.assertRaises((ValueError,BackgroundError)):
+                self.store._restore_sqlite_checkpoint(bad,output)
+        original=self.store.load_document(descriptor["bundles"][0]["path"])
+        for mutate in (lambda d:d["chunks"].reverse(),lambda d:d["chunks"].pop(),
+                       lambda d:d["chunks"][0].update(bytes=True),
+                       lambda d:d["chunks"][0].update(sha256="0"*64),
+                       lambda d:d["chunks"][0].update(content=base64.b64encode(zlib.compress(b"x"*(4*1024*1024+1))).decode()),
+                       lambda d:d["chunks"][0].update(content=base64.b64encode(base64.b64decode(d["chunks"][0]["content"])+b"trailing").decode())):
+            data=deepcopy(original);mutate(data)
+            digest=hashlib.sha256(_canonical(data)).hexdigest()
+            bad=deepcopy(descriptor)
+            bad["bundles"][0].update(path="pop-lab/v1/checkpoints/bundles/"+digest+".enc",sha256=digest)
+            self.store.ensure_document(bad["bundles"][0]["path"],data)
+            with self.assertRaises((ValueError,BackgroundError)):
+                self.store._restore_sqlite_checkpoint(bad,output)
+        record=self.http.files.pop(descriptor["bundles"][0]["path"])
+        with self.assertRaises((ValueError,BackgroundError)):
+            self.store._restore_sqlite_checkpoint(descriptor,output)
+        self.http.files[descriptor["bundles"][0]["path"]]=record
+
+    def test_large_restore_resolves_tree_once_without_bypassing_pinned_readback(self):
+        class LargeGitHub(self.GitHub):
+            tree_mode = "complete"
+            def request(inner,method,url,**kwargs):
+                suffix=url.split("/Screeners",1)[1]
+                if suffix.startswith("/git/trees/"):
+                    inner.calls.append((method,suffix,{}))
+                    if inner.tree_mode == "missing": return Response(404)
+                    entries=[{"path":path,"type":"blob","sha":value["sha"]} for path,value in inner.files.items()]
+                    if inner.tree_mode == "partial": entries=entries[:-1]
+                    return Response(200,{"sha":"a"*40,"truncated":inner.tree_mode=="truncated","tree":entries})
+                if suffix.startswith("/git/blobs/"):
+                    inner.calls.append((method,suffix,{}))
+                    value=next((value for value in inner.files.values() if value["sha"]==suffix.rsplit("/",1)[-1]),None)
+                    return Response(200,value) if value else Response(404)
+                result=super().request(method,url,**kwargs)
+                if method == "GET" and result.status_code == 200:
+                    value=result.json()
+                    if len(value.get("content",""))>1_000_000:
+                        return Response(200,{"encoding":"none","sha":value["sha"]})
+                return result
+        http=LargeGitHub()
+        writer=BackgroundStore(self.store.config,http)
+        path=Path(self.directory.name)/"legacy-large-restore.sqlite"
+        path.write_bytes(os.urandom(32*1024*1024))
+        descriptor=writer._publish_sqlite_checkpoint(path)
+        restored=Path(self.directory.name)/"tree-resolved.sqlite"
+        reader=BackgroundStore(self.store.config,http)
+        before=len(http.calls)
+        reader._restore_sqlite_checkpoint(descriptor,restored)
+        reads=http.calls[before:]
+        self.assertEqual(len(reads),9)  # One tree plus eight blobs, versus sixteen per-path reads.
+        self.assertEqual(sum(suffix.startswith("/contents/") for _,suffix,_ in reads),0)
+        self.assertEqual(self.digest(path),self.digest(restored))
+        last=descriptor["chunks"][-1]["path"]
+        before=len(http.calls)
+        reader._read(last,ref=next(reversed(http.commits)),blob=http.files[last]["sha"])
+        self.assertTrue(http.calls[before][1].startswith("/contents/"))
+        for mode in ("missing","truncated","partial"):
+            http.tree_mode=mode
+            before=len(http.calls)
+            reader._restore_sqlite_checkpoint(descriptor,restored)
+            self.assertEqual(self.digest(path),self.digest(restored))
+            count=sum(suffix.startswith("/contents/") for _,suffix,_ in http.calls[before:])
+            self.assertEqual(count,1 if mode=="partial" else 8)
+        # Tree metadata cannot substitute another path's otherwise valid ciphertext.
+        http.tree_mode="complete"
+        first=descriptor["chunks"][0]["path"]
+        original=http.files[first]
+        http.files[first]=http.files[last]
+        with self.assertRaises(BackgroundError): reader._restore_sqlite_checkpoint(descriptor,restored)
+        http.files[first]=original
+
+    def test_capture_pins_counters_and_rows_while_live_job_advances(self):
+        job=self.job()
+        with job._connect() as connection:
+            connection.execute("CREATE TABLE snapshot_fixture(value TEXT)")
+            connection.execute("INSERT INTO snapshot_fixture VALUES ('before')")
+        manifest=self.store.submit(["XSP"],{**SETTINGS,"scan_depth":"Deep"},credentials(),"owner")
+        with self.store.capture_checkpoint(manifest,job) as capture:
+            copied=Path(capture.job.path)
+            before=deepcopy(capture.summary)
+            with job._connect() as connection:
+                connection.execute("UPDATE snapshot_fixture SET value='after'")
+            for _ in range(4):
+                job.advance(RecordedClosingClient(),max_reads=4,now=NOW)
+            self.assertGreater(job.summary()["evaluated"],before["evaluated"])
+            publisher=self.store.fork_for_checkpoint(session=self.http)
+            self.assertIs(publisher._http_gate,self.store._http_gate)
+            saved=publisher.publish_checkpoint(manifest,capture,"captured log",status="partial")
+            self.assertEqual(saved["summary"],before)
+            restored=self.track(self.store.restore_job(saved))
+            self.assertEqual(restored.summary()["evaluated"],before["evaluated"])
+            with restored._connect() as connection:
+                self.assertEqual(connection.execute("SELECT value FROM snapshot_fixture").fetchone()[0],"before")
+            with self.assertRaises(BackgroundError):
+                publisher.publish_checkpoint({**manifest,"generation":2},capture,"wrong generation")
+        self.assertFalse(copied.exists())
 
     def test_legacy_base64_zlib_restores_normal_and_recorded_paths(self):
         import base64
@@ -1190,9 +1324,11 @@ class CheckpointStorageTests(unittest.TestCase):
         self.assertEqual(self.track(self.store.restore_recorded_source(saved, saved["scope"])).query(), job.query())
 
     def test_descriptor_order_path_size_hash_and_truncation_are_rejected(self):
-        saved, _ = self.saved(blocks=5)
+        saved, job = self.saved(blocks=5)
         parent_path = self.store._job_path(saved["job_id"], saved["checkpoint"])
         original = self.store.load_document(parent_path)
+        original["sqlite"] = self.store._publish_sqlite_checkpoint(Path(job.path))
+        self.store.save_document(parent_path, original)
         def wrong_path(value): value["chunks"][0]["path"] = "pop-lab/v1/checkpoints/chunks/"+"0"*64+".enc"
         def short_middle(value): value["chunks"][0]["bytes"] -= 1
         changes = [lambda d: d["chunks"].reverse(), lambda d: d["chunks"].pop(), wrong_path, short_middle,
@@ -1259,13 +1395,14 @@ class CheckpointStorageTests(unittest.TestCase):
             connection.execute("INSERT INTO capacity_fixture VALUES (zeroblob(?))", (151_000_000,))
         connection.close()
         sizes = []
-        ensure = self.store._ensure_sqlite_chunk
-        def bounded_chunk(path, raw, digest):
-            sizes.append(len(raw))
-            self.assertLessEqual(len(raw), 4*1024*1024)
-            return ensure(path, raw, digest)
+        ensure = self.store._ensure_sqlite_bundle
+        def bounded_bundle(path, data, digest):
+            sizes.extend(chunk["bytes"] for chunk in data["chunks"])
+            self.assertTrue(all(chunk["bytes"] <= 4*1024*1024 for chunk in data["chunks"]))
+            self.assertLessEqual(len(data["chunks"]), 4)
+            return ensure(path, data, digest)
         with patch.object(Path, "read_bytes", side_effect=AssertionError("Whole-file reads are forbidden")), \
-             patch.object(self.store, "_ensure_sqlite_chunk", side_effect=bounded_chunk):
+             patch.object(self.store, "_ensure_sqlite_bundle", side_effect=bounded_bundle):
             updated = self.store.checkpoint(saved, job, "large streamed checkpoint", status="partial")
             descriptor = self.store.load_document(self.store._job_path(updated["job_id"], updated["checkpoint"]))["sqlite"]
             restored = self.track(self.store.restore_job(updated))
@@ -1273,9 +1410,9 @@ class CheckpointStorageTests(unittest.TestCase):
         self.assertGreater(descriptor["bytes"], 150_000_000)
         self.assertLess(descriptor["bytes"], 512*1024*1024)
         self.assertEqual(descriptor["chunk_bytes"], 4*1024*1024)
-        self.assertEqual(len(descriptor["chunks"]), (descriptor["bytes"]+4*1024*1024-1)//(4*1024*1024))
+        self.assertEqual(len(descriptor["bundles"]), (descriptor["bytes"]+16*1024*1024-1)//(16*1024*1024))
         self.assertEqual(max(sizes), 4*1024*1024)
-        self.assertLess(max(self.http.put_sizes), 11_000_000)
+        self.assertLess(max(self.http.put_sizes), 43_000_000)
         for key in ("job_id", "settings", "symbols", "signature", "scan_signature"):
             self.assertEqual(updated[key], saved[key])
         self.assertEqual(restored.signature(), job.signature())
@@ -1326,21 +1463,21 @@ class CheckpointStorageTests(unittest.TestCase):
         previous = self.store.load_document(self.store._job_path(saved["job_id"], saved["checkpoint"]))
         with job._connect() as connection:
             connection.execute("CREATE TABLE synthetic_checkpoint_noise(payload BLOB)")
-            connection.execute("INSERT INTO synthetic_checkpoint_noise VALUES (?)", (os.urandom(5*1024*1024),))
-        ensure = self.store._ensure_sqlite_chunk
+            connection.execute("INSERT INTO synthetic_checkpoint_noise VALUES (?)", (os.urandom(20*1024*1024),))
+        ensure = self.store._ensure_sqlite_bundle
         published = []
-        def fail_second(path, raw, digest):
+        def fail_second(path, data, digest):
             if len(published) == 1: raise BackgroundError("Synthetic interrupted chunk publication")
-            ensure(path, raw, digest); published.append(path)
+            ensure(path, data, digest); published.append(path)
         count = len(self.http.put_paths)
-        with patch.object(self.store, "_ensure_sqlite_chunk", side_effect=fail_second):
+        with patch.object(self.store, "_ensure_sqlite_bundle", side_effect=fail_second):
             with self.assertRaisesRegex(BackgroundError, "interrupted"):
                 self.store.checkpoint(saved, job, "must not replace")
         latest = self.store.get_manifest(saved["job_id"])
         self.assertEqual(latest["checkpoint"], saved["checkpoint"])
         self.assertEqual(latest["log"], saved["log"])
         self.assertEqual(self.store.log_text(latest), "original log")
-        self.assertTrue(all("/checkpoints/chunks/" in path for path in self.http.put_paths[count:]))
+        self.assertTrue(all("/checkpoints/bundles/" in path for path in self.http.put_paths[count:]))
         self.assertEqual(self.digest(self.track(self.store.restore_job(latest)).path), previous["sqlite"]["sha256"])
         repaired = self.store.checkpoint(latest, job, "resumed publication")
         self.assertNotEqual(repaired["checkpoint"], latest["checkpoint"])
