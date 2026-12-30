@@ -8,6 +8,7 @@ import io
 import json
 from pathlib import Path
 import shutil
+import time
 from typing import Any
 import zipfile
 
@@ -17,6 +18,38 @@ from src.pop_lab_background import BackgroundConfig, BackgroundError, Background
 
 
 _ACTIVE = {"queued", "discovering", "running"}
+
+
+def _progress_timing(manifest: dict, local: dict, *, now=None) -> dict:
+    """Time this worker generation and estimate from newly observed progress."""
+    now = time.time() if now is None else now
+    summary = manifest.get("summary") or {}
+    status = manifest.get("status", "queued")
+    def timestamp(value):
+        try:
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        except (AttributeError, TypeError, ValueError):
+            return None
+    started = (timestamp(manifest.get("dispatched_at")) or timestamp(summary.get("started"))
+               or timestamp(manifest.get("created_at")))
+    end = now if status in _ACTIVE else timestamp(manifest.get("updated_at")) or summary.get("finished_at") or now
+    timing = {**summary, "state": status.upper(), "started": summary.get("started"),
+              "elapsed_seconds": max(0, end-started) if started is not None else None,
+              "paused_seconds": 0}
+    done = summary.get("tickers_done", 0)
+    if status == "running":
+        key = (manifest.get("job_id"), manifest.get("generation"))
+        sample = local.get("timing_sample")
+        if not sample or sample["key"] != key or done < sample["done"]:
+            sample = local["timing_sample"] = {"key": key, "done": done, "at": now}
+        timing.update(tickers_done=done-sample["done"],
+                      requested=max(0, summary.get("requested", 0)-sample["done"]),
+                      active_seconds=max(0, now-sample["at"]))
+    else:
+        local.pop("timing_sample", None)
+        if status in _ACTIVE:
+            timing["tickers_done"] = 0
+    return timing
 
 
 def _credentials(client: Any) -> dict[str, Any] | None:
@@ -231,13 +264,8 @@ def render_background_scan(client: Any, state: dict, symbols: list[str], *, vaul
             status = "RANKED // " + status
         text = (f"{status} // {summary.get('tickers_done', 0):,}/{summary.get('requested', len(symbols)):,} tickers"
                 f" // {summary.get('evaluated', 0):,} modeled // {summary.get('qualified', 0):,} matches")
-        timing = {**summary, "state": status, "started": summary.get("started") or latest.get("created_at")}
-        if latest.get("status") not in _ACTIVE and not timing.get("finished_at"):
-            try:
-                timing["finished_at"] = datetime.fromisoformat(latest["updated_at"].replace("Z", "+00:00")).timestamp()
-            except (KeyError, TypeError, ValueError):
-                pass
-        text += " // " + ui._scan_timing(timing)
+        timing = {**_progress_timing(latest, local), "state": status}
+        text += " // " + ui._scan_timing(timing).replace("Elapsed:", "Elapsed this run:", 1)
         st.progress(min(1., max(0., fraction)), text=text)
         if latest.get("cancel_requested") and latest.get("status") in _ACTIVE:
             st.caption("Stop requested. The worker will finish its current bounded step and preserve the checkpoint.")
