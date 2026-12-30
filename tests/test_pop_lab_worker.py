@@ -74,6 +74,106 @@ class WorkerTests(unittest.TestCase):
             finally:
                 pipeline.close()
 
+    def test_pipeline_adopts_verified_page_state_before_final_current_save(self):
+        from tests.test_pop_lab_background import PageCheckpointTests
+        case = PageCheckpointTests(); case.setUp()
+        self.addCleanup(case.doCleanups)
+        store, saved, job, _ = case.page_source()
+        case.advance_captured(job)
+        first = case.oracle(job)
+        publisher = store.fork_for_checkpoint(session=case.http)
+        case.keep_state(publisher)
+        with patch.object(store, "fork_for_checkpoint", return_value=publisher):
+            pipeline = CheckpointPipeline(store)
+            try:
+                pipeline.start(saved, job, "immutable page capture", status="running")
+                case.advance_captured(job)
+                current = case.oracle(job)
+                published = pipeline.collect(wait=True)
+                case.keep_state(publisher); case.keep_state(store)
+                self.assertEqual(published["summary"], first["summary"])
+                self.assertGreater(current["summary"]["qualified"], published["summary"]["qualified"])
+                self.assertEqual(store._page_checkpoint_state.checkpoint, published["checkpoint"])
+                self.assertIs(store._page_checkpoint_state, publisher._page_checkpoint_state)
+                self.assertEqual(store._page_checkpoint_state.hashes, publisher._page_checkpoint_state.hashes)
+                first_descriptor = case.page_descriptor(store, published)
+                final, final_descriptor = case.page_save(store, published, job, "final current page save")
+                self.assertEqual(final_descriptor["base"], first_descriptor["base"])
+                reader = case.page_store()
+                case.assert_restored_exact(reader, final, current, final_descriptor)
+                case.keep_state(reader)
+            finally:
+                pipeline.close()
+
+    def assert_successful_publication_survives_optional_main_cache_adoption_failure(self, failure):
+        import io
+        from contextlib import redirect_stdout
+        from tests.test_pop_lab_background import PageCheckpointTests
+        case = PageCheckpointTests(); case.setUp()
+        self.addCleanup(case.doCleanups)
+        store, saved, job, _ = case.page_source()
+        original = case.keep_state(store)
+        publisher = store.fork_for_checkpoint(session=case.http)
+        case.keep_state(publisher)
+        output = io.StringIO()
+        before = len(case.http.put_paths)
+        with patch.object(store, "fork_for_checkpoint", return_value=publisher), \
+             patch.object(store, "_adopt_page_checkpoint_state", side_effect=failure), \
+             redirect_stdout(output):
+            pipeline = CheckpointPipeline(store)
+            try:
+                for _ in range(2):
+                    case.advance_captured(job)
+                    pipeline.start(saved, job, "verified publication", status="running")
+                    saved = pipeline.collect(wait=True)
+                    self.assertEqual(store.get_manifest(saved["job_id"])["checkpoint"], saved["checkpoint"])
+                    self.assertEqual(publisher._page_checkpoint_state.checkpoint, saved["checkpoint"])
+                    self.assertTrue(publisher._page_checkpoint_state.path.is_file())
+                    self.assertIs(store._page_checkpoint_state, original)
+                    self.assertIsNone(pipeline.future)
+                    case.keep_state(publisher)
+                case.advance_captured(job)
+                expected = case.oracle(job)
+                final, descriptor = case.page_save(pipeline.publisher, saved, job, "final current snapshot")
+                reader = case.page_store()
+                case.assert_restored_exact(reader, final, expected, descriptor)
+                case.keep_state(reader)
+            finally:
+                pipeline.close()
+        self.assertNotIn("private-cache-copy-detail", output.getvalue())
+        self.assertFalse(any("/checkpoints/chunks/" in path or "/checkpoints/bundles/" in path
+                             for path in case.http.put_paths[before:]))
+
+    def test_successful_publication_survives_optional_main_cache_adoption_failure(self):
+        self.assert_successful_publication_survives_optional_main_cache_adoption_failure(
+            BackgroundError("private-cache-copy-detail"))
+
+    def test_successful_publication_survives_oserror_during_optional_cache_adoption(self):
+        self.assert_successful_publication_survives_optional_main_cache_adoption_failure(
+            OSError("private-cache-copy-detail"))
+
+    def test_collect_adopts_verified_immutable_state_without_copy_io(self):
+        from tests.test_pop_lab_background import PageCheckpointTests
+        case = PageCheckpointTests(); case.setUp()
+        self.addCleanup(case.doCleanups)
+        store, saved, job, _ = case.page_source()
+        case.advance_captured(job)
+        publisher = store.fork_for_checkpoint(session=case.http)
+        case.keep_state(publisher)
+        with patch.object(store, "fork_for_checkpoint", return_value=publisher):
+            pipeline = CheckpointPipeline(store)
+            try:
+                pipeline.start(saved, job, "verified before optional adoption", status="running")
+                expected = pipeline.future.result(timeout=5)
+                with patch.object(store, "_copy_page_checkpoint_state", side_effect=BackgroundError("no metadata-copy space")) as copy:
+                    published = pipeline.collect(wait=True)
+                self.assertEqual(published, expected)
+                copy.assert_not_called()
+                self.assertIs(store._page_checkpoint_state, publisher._page_checkpoint_state)
+                case.keep_state(store); case.keep_state(publisher)
+            finally:
+                pipeline.close()
+
     def test_real_worker_overlaps_checkpoints_and_finishes_every_qualifier(self):
         store,http=fixture()
         settings={**SETTINGS,"scan_depth":"Quick"}
@@ -437,8 +537,10 @@ class WorkerTests(unittest.TestCase):
              patch("scripts.run_pop_lab_scan.run_job", return_value={"status": "complete"}), \
              patch("sys.argv", ["run_pop_lab_scan.py", "--job-id", "a"*32]):
             self.assertEqual(main(), 0)
-        constructor.assert_called_once_with(store.config, rate_wait=True)
+        constructor.assert_called_once_with(store.config, rate_wait=True, bulk_checkpoint_reads=True, page_checkpoint_writes=True)
         self.assertFalse(store.rate_wait)
+        self.assertFalse(store.bulk_checkpoint_reads)
+        self.assertFalse(store.page_checkpoint_writes)
 
     def test_market_wrapper_only_reads_and_paces_calls(self):
         class Raw:
