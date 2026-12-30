@@ -77,6 +77,44 @@ class FakeStore:
 
 
 class PopBackgroundUiTests(unittest.TestCase):
+    def test_resume_clock_excludes_overnight_stop_and_old_ticker_rate(self):
+        from src.pop_lab_ui import _scan_timing
+        manifest = {"job_id":"a"*32,"generation":3,"status":"queued",
+            "created_at":"2026-12-29T19:00:00Z","dispatched_at":"2026-12-30T05:00:00Z",
+            "summary":{"started":"2026-12-29T19:00:00Z","tickers_done":1,"requested":65,
+                       "paused_seconds":900,"finished_at":1}}
+        now = 1798606920  # 2026-12-30 05:02 UTC
+        local = {}
+        queued = ui._progress_timing(manifest,local,now=now)
+        self.assertEqual(queued["elapsed_seconds"],120)
+        self.assertIn("estimating after first ticker",_scan_timing(queued))
+        running = {**manifest,"status":"running"}
+        first = ui._progress_timing(running,local,now=now+60)
+        self.assertEqual(first["tickers_done"],0)
+        later = {**running,"summary":{**running["summary"],"tickers_done":2}}
+        measured = ui._progress_timing(later,local,now=now+120)
+        self.assertEqual(measured["elapsed_seconds"],240)
+        self.assertEqual(measured["active_seconds"],60)
+        self.assertIn("Estimated remaining: ~1h 03m 00s",_scan_timing(measured))
+        self.assertEqual(manifest["summary"]["tickers_done"],1)
+        # A new generation and a lower verified restore count both restart the sample.
+        new = ui._progress_timing({**later,"generation":4},local,now=now+180)
+        self.assertEqual(new["tickers_done"],0)
+        rollback = ui._progress_timing({**running,"generation":4},local,now=now+240)
+        self.assertEqual(rollback["tickers_done"],0)
+
+    def test_terminal_run_clock_freezes_and_accepts_legacy_completion_time(self):
+        manifest = {"job_id":"a"*32,"generation":2,"status":"partial",
+            "dispatched_at":"2026-12-30T05:00:00Z","updated_at":"2026-12-30T05:03:00Z",
+            "summary":{"started":"2026-12-29T19:00:00Z","tickers_done":1,"requested":65}}
+        first = ui._progress_timing(manifest,{},now=1798608000)
+        second = ui._progress_timing(manifest,{},now=1798618000)
+        self.assertEqual(first["elapsed_seconds"],180)
+        self.assertEqual(first,second)
+        legacy = {"status":"complete","created_at":"2026-12-30T05:00:00Z",
+                  "summary":{"finished_at":1798606920}}
+        self.assertEqual(ui._progress_timing(legacy,{},now=1798618000)["elapsed_seconds"],120)
+
     @classmethod
     def setUpClass(cls):
         cls.settings = {**SETTINGS,"scan_depth":"Quick"}
