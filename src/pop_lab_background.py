@@ -18,9 +18,10 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import threading
 import time
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 import uuid
 import zlib
 from zoneinfo import ZoneInfo
@@ -28,7 +29,7 @@ from zoneinfo import ZoneInfo
 from cryptography.fernet import Fernet, InvalidToken
 import requests
 
-from src.pop_lab_jobs import ScanJob, job_signature
+from src.pop_lab_jobs import ScanJob, job_signature, _lock
 
 _ID = re.compile(r"[a-f0-9]{32}\Z")
 _MAX_DOCUMENT = 45_000_000
@@ -39,6 +40,8 @@ _LEGACY_CHECKPOINT_CHUNK_BYTES = 1024 * 1024
 _CHECKPOINT_CHUNK_BYTES = 4 * 1024 * 1024
 _CHECKPOINT_SQLITE_LIMIT = 512 * 1024 * 1024  # Legacy single-payload decompression guard only.
 _CHECKPOINT_CHUNK_PREFIX = _PREFIX + "checkpoints/chunks/"
+_CHECKPOINT_BUNDLE_PREFIX = _PREFIX + "checkpoints/bundles/"
+_CHECKPOINT_BUNDLE_CHUNKS = 4
 ENGINE_SCHEMA = 2
 MODEL_VERSION = "atm-lognormal-act365-zero-carry-v1"
 
@@ -49,6 +52,25 @@ class BackgroundError(RuntimeError):
     def __init__(self, message, *, diagnostic=None):
         self.diagnostic = diagnostic or {}
         super().__init__(message)
+
+
+@dataclass(frozen=True)
+class CheckpointCapture:
+    job: ScanJob
+    summary: dict
+    signature: str
+    scan_signature: str
+    owner: tuple
+    _directory: Any = field(repr=False)
+
+    def close(self):
+        self._directory.cleanup()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
 
 
 def _now() -> datetime:
@@ -144,6 +166,16 @@ class BackgroundStore:
         self.cipher = Fernet(config.runner_key.encode("ascii"))
         self._cache: dict[str, tuple[float, dict]] = {}
         self._conditional_reads = {}
+        self._http_gate = threading.RLock()
+
+    def fork_for_checkpoint(self, *, session=None):
+        """Give the publisher its own HTTP session and verified-object caches."""
+        other = BackgroundStore(self.config, session, rate_wait=self.rate_wait)
+        other._verified_checkpoint_chunks = set(getattr(self, "_verified_checkpoint_chunks", ()))
+        other._verified_checkpoint_bundles = set(getattr(self, "_verified_checkpoint_bundles", ()))
+        other._checkpoint_bundle_pointers = dict(getattr(self, "_checkpoint_bundle_pointers", {}))
+        other._http_gate = self._http_gate
+        return other
 
     def scope_for(self, vaultkey: str) -> str:
         if not vaultkey or vaultkey == "default":
@@ -165,8 +197,9 @@ class BackgroundStore:
         diagnostic = {}
         for attempt in range(3 if retryable else 1):
             try:
-                response = self.http.request(method, "https://api.github.com/repos/" + self.config.repository + suffix,
-                    headers=headers, timeout=(5, 45), allow_redirects=False, **kwargs)
+                with self._http_gate:
+                    response = self.http.request(method, "https://api.github.com/repos/" + self.config.repository + suffix,
+                        headers=headers, timeout=(5, 45), allow_redirects=False, **kwargs)
             except requests.RequestException as exc:
                 temporary = isinstance(exc, (requests.ConnectionError, requests.Timeout)) and not isinstance(exc, requests.exceptions.SSLError)
                 if temporary and retryable and attempt < 2 and time.monotonic()-started + .5 * 2**attempt < retry_window:
@@ -296,18 +329,24 @@ class BackgroundStore:
         except (ValueError, TypeError):
             raise BackgroundError("GitHub returned an invalid background-service response.") from None
 
-    def _read(self, path, ref=None, *, conditional=False):
+    def _read(self, path, ref=None, *, conditional=False, blob=None):
         path = self._path(path)
         cached = self._conditional_reads.get(path) if conditional and ref is None else None
-        result = self._api("GET", "/contents/" + path, params={"ref": ref or self.config.branch},
-                           conditional_etag=cached[0] if cached else None)
+        blob = blob if ref is None and not conditional else None
+        result = (self._api("GET", "/git/blobs/"+blob) if blob else
+                  self._api("GET", "/contents/" + path, params={"ref": ref or self.config.branch},
+                            conditional_etag=cached[0] if cached else None))
         if result.status_code == 304:
             if cached is None:
                 raise BackgroundError("Conditional scan state has no verified local value.")
             return json.loads(_canonical(cached[1])), cached[2]
         if result.status_code == 404:
+            if blob:
+                return self._read(path, ref, conditional=conditional)
             return None, None
         record = self._json(result)
+        if blob and record.get("sha") != blob:
+            raise BackgroundError("Durable scan blob identity failed validation.")
         if record.get("encoding") != "base64" or not record.get("content"):
             record = self._json(self._api("GET", "/git/blobs/" + str(record.get("sha", ""))))
         try:
@@ -324,6 +363,29 @@ class BackgroundStore:
             return data, sha
         except (ValueError, KeyError, InvalidToken, TypeError):
             raise BackgroundError("Durable scan document failed authentication or format validation.") from None
+
+    def _prefetch_checkpoint_blobs(self, paths):
+        """Resolve immutable restore objects once; their ciphertext still authenticates each path."""
+        allowed = re.compile(re.escape(_PREFIX)+r"checkpoints/(?:chunks|bundles)/[a-f0-9]{64}\.enc\Z")
+        if len(paths) < 8 or any(not isinstance(path, str) or not allowed.fullmatch(path) for path in paths):
+            return {}
+        result = self._api("GET", "/git/trees/"+quote(self.config.branch, safe=""), params={"recursive": "1"})
+        if result.status_code == 404:
+            return {}
+        value = self._json(result)
+        if (value.get("truncated") is not False or not isinstance(value.get("tree"), list)
+                or not isinstance(value.get("sha"), str) or not re.fullmatch(r"[a-f0-9]{40}", value["sha"])):
+            return {}
+        wanted, resolved = set(paths), {}
+        for item in value["tree"]:
+            if not isinstance(item, dict) or item.get("path") not in wanted:
+                continue
+            path, identity = item["path"], item.get("sha")
+            if (path in resolved or item.get("type") != "blob" or not isinstance(identity, str)
+                    or not re.fullmatch(r"[a-f0-9]{40}", identity)):
+                return {}
+            resolved[path] = identity
+        return resolved
 
     def load_document(self, path):
         return self._read(path)[0]
@@ -996,6 +1058,122 @@ class BackgroundStore:
         return {"format": "pop-lab-sqlite-chunks-v1", "chunk_bytes": _CHECKPOINT_CHUNK_BYTES,
                 "bytes": total, "sha256": whole.hexdigest(), "chunks": chunks}
 
+    def _ensure_sqlite_bundle(self, path, data, digest):
+        for _ in range(4):
+            current, _ = self._read(path)
+            if current is not None:
+                if hashlib.sha256(_canonical(current)).hexdigest() != digest or current != data:
+                    raise BackgroundError("Stored SQLite checkpoint bundle failed validation.")
+                return
+            if self._write(path, data):
+                return
+        raise BackgroundError("SQLite checkpoint bundle publication conflicted; retain the last verified checkpoint.")
+
+    def _publish_sqlite_bundles(self, path):
+        """Batch four independently verified 4 MiB blocks into each document."""
+        size = path.stat().st_size
+        if size <= 0:
+            raise BackgroundError("Durable SQLite checkpoint is empty; retain the last verified checkpoint.")
+        verified = getattr(self, "_verified_checkpoint_bundles", None)
+        if verified is None:
+            verified = self._verified_checkpoint_bundles = set()
+        pointers = getattr(self, "_checkpoint_bundle_pointers", None)
+        if pointers is None:
+            pointers = self._checkpoint_bundle_pointers = {}
+        bundles, whole, total = [], hashlib.sha256(), 0
+        with path.open("rb") as source:
+            while True:
+                blocks, bundle_bytes = [], 0
+                for _ in range(_CHECKPOINT_BUNDLE_CHUNKS):
+                    raw = source.read(_CHECKPOINT_CHUNK_BYTES)
+                    if not raw:
+                        break
+                    total += len(raw)
+                    bundle_bytes += len(raw)
+                    whole.update(raw)
+                    blocks.append((hashlib.sha256(raw).hexdigest(),raw))
+                if not blocks:
+                    break
+                identity = tuple((digest,len(raw)) for digest,raw in blocks)
+                prior = pointers.get(identity)
+                if prior and prior[0] in verified:
+                    bundles.append({"path": _CHECKPOINT_BUNDLE_PREFIX+prior[0]+".enc",
+                                    "sha256": prior[0], "bytes": prior[1]})
+                    continue
+                chunks = [{"format": "pop-lab-sqlite-chunk-v1", "encoding": "base64+zlib",
+                           "sha256": digest, "bytes": len(raw),
+                           "content": base64.b64encode(zlib.compress(raw, 6)).decode()} for digest,raw in blocks]
+                data = {"format": "pop-lab-sqlite-bundle-v1", "chunks": chunks}
+                digest = hashlib.sha256(_canonical(data)).hexdigest()
+                bundle_path = _CHECKPOINT_BUNDLE_PREFIX + digest + ".enc"
+                if digest not in verified:
+                    self._ensure_sqlite_bundle(bundle_path, data, digest)
+                    if len(verified) >= 2048:
+                        verified.clear()
+                    verified.add(digest)
+                if len(pointers) >= 2048:
+                    pointers.clear()
+                pointers[identity] = (digest,bundle_bytes)
+                bundles.append({"path": bundle_path, "sha256": digest, "bytes": bundle_bytes})
+        if total != size:
+            raise BackgroundError("SQLite checkpoint changed during publication; retain the last verified checkpoint.")
+        return {"format": "pop-lab-sqlite-bundles-v1", "chunk_bytes": _CHECKPOINT_CHUNK_BYTES,
+                "bundle_chunks": _CHECKPOINT_BUNDLE_CHUNKS, "bytes": total,
+                "sha256": whole.hexdigest(), "bundles": bundles}
+
+    def _restore_sqlite_bundles(self, value, path, target):
+        size, digest, bundles = value.get("bytes"), value.get("sha256"), value.get("bundles")
+        bundle_size = _CHECKPOINT_CHUNK_BYTES*_CHECKPOINT_BUNDLE_CHUNKS
+        if (type(size) is not int or size <= 0 or value.get("chunk_bytes") != _CHECKPOINT_CHUNK_BYTES
+                or type(value.get("chunk_bytes")) is not int or value.get("bundle_chunks") != _CHECKPOINT_BUNDLE_CHUNKS
+                or type(value.get("bundle_chunks")) is not int
+                or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
+                or not isinstance(bundles, list) or len(bundles) != (size+bundle_size-1)//bundle_size):
+            raise ValueError
+        self._require_checkpoint_space(path, size)
+        blobs = self._prefetch_checkpoint_blobs([item.get("path") if isinstance(item, dict) else None for item in bundles])
+        whole, total = hashlib.sha256(), 0
+        for index, bundle in enumerate(bundles):
+            expected = min(bundle_size, size-index*bundle_size)
+            if not isinstance(bundle, dict):
+                raise ValueError
+            identity = bundle.get("sha256")
+            if (not isinstance(identity, str) or not re.fullmatch(r"[a-f0-9]{64}", identity)
+                    or type(bundle.get("bytes")) is not int or bundle["bytes"] != expected
+                    or bundle.get("path") != _CHECKPOINT_BUNDLE_PREFIX+identity+".enc"):
+                raise ValueError
+            data = self._read(bundle["path"], blob=blobs.get(bundle["path"]))[0]
+            if (not isinstance(data, dict) or data.get("format") != "pop-lab-sqlite-bundle-v1"
+                    or hashlib.sha256(_canonical(data)).hexdigest() != identity
+                    or not isinstance(data.get("chunks"), list)
+                    or len(data["chunks"]) != (expected+_CHECKPOINT_CHUNK_BYTES-1)//_CHECKPOINT_CHUNK_BYTES):
+                raise ValueError
+            for number, chunk in enumerate(data["chunks"]):
+                if not isinstance(chunk, dict):
+                    raise ValueError
+                chunk_digest = chunk.get("sha256")
+                if not isinstance(chunk_digest, str) or not re.fullmatch(r"[a-f0-9]{64}", chunk_digest):
+                    raise ValueError
+                length = min(_CHECKPOINT_CHUNK_BYTES, expected-number*_CHECKPOINT_CHUNK_BYTES)
+                raw = self._decode_sqlite_chunk(chunk, chunk_digest, length)
+                target.write(raw)
+                whole.update(raw)
+                total += len(raw)
+            verified = getattr(self, "_verified_checkpoint_bundles", None)
+            if verified is None:
+                verified = self._verified_checkpoint_bundles = set()
+            if len(verified) >= 2048:
+                verified.clear()
+            verified.add(identity)
+            pointers = getattr(self, "_checkpoint_bundle_pointers", None)
+            if pointers is None:
+                pointers = self._checkpoint_bundle_pointers = {}
+            if len(pointers) >= 2048:
+                pointers.clear()
+            pointers[tuple((chunk["sha256"],chunk["bytes"]) for chunk in data["chunks"])] = (identity,expected)
+        if total != size or whole.hexdigest() != digest:
+            raise ValueError
+
     def _restore_sqlite_checkpoint(self, value, path):
         """Reconstruct new chunks or legacy zlib without a full raw copy in memory."""
         whole, total = hashlib.sha256(), 0
@@ -1020,6 +1198,8 @@ class BackgroundStore:
                 if not decoder.eof or decoder.unused_data or not total:
                     raise ValueError
                 return
+            if isinstance(value, dict) and value.get("format") == "pop-lab-sqlite-bundles-v1":
+                return self._restore_sqlite_bundles(value, path, target)
             if not isinstance(value, dict) or value.get("format") != "pop-lab-sqlite-chunks-v1":
                 raise ValueError
             size, digest, chunks = value.get("bytes"), value.get("sha256"), value.get("chunks")
@@ -1030,6 +1210,7 @@ class BackgroundStore:
                     or not isinstance(chunks, list) or len(chunks) != (size+chunk_bytes-1)//chunk_bytes):
                 raise ValueError
             self._require_checkpoint_space(path, size)
+            blobs = self._prefetch_checkpoint_blobs([item.get("path") if isinstance(item, dict) else None for item in chunks])
             for index, chunk in enumerate(chunks):
                 expected_size = min(chunk_bytes, size-index*chunk_bytes)
                 if not isinstance(chunk, dict):
@@ -1039,7 +1220,7 @@ class BackgroundStore:
                         or type(chunk.get("bytes")) is not int or chunk["bytes"] != expected_size
                         or chunk.get("path") != _CHECKPOINT_CHUNK_PREFIX+chunk_digest+".enc"):
                     raise ValueError
-                data = self.load_document(chunk["path"])
+                data = self._read(chunk["path"], blob=blobs.get(chunk["path"]))[0]
                 raw = self._decode_sqlite_chunk(data, chunk_digest, expected_size)
                 self._remember_sqlite_chunk(chunk_digest)
                 target.write(raw)
@@ -1099,22 +1280,40 @@ class BackgroundStore:
         data = self.load_document(self._job_path(manifest["job_id"], manifest["log"]))
         return str((data or {}).get("text", ""))
 
-    def checkpoint(self, manifest, job, log_text, **updates):
+    def capture_checkpoint(self, manifest, job):
+        """Freeze SQLite and its counters before publishing off the scan thread."""
         _check_version(manifest)
         settings = dict(manifest["settings"])
         settings.pop("universe_mode", None)
         expected = job_signature(manifest.get("resolved_symbols", manifest["symbols"]), settings)
         if job.signature() != expected:
             raise BackgroundError("SQLite checkpoint belongs to different scan criteria.")
-        with tempfile.TemporaryDirectory(prefix="pop-checkpoint-") as directory:
-            path = Path(directory) / "snapshot.sqlite"
-            with job._connect() as source, sqlite3.connect(path) as target:
+        directory = tempfile.TemporaryDirectory(prefix="pop-checkpoint-")
+        try:
+            path = Path(directory.name) / "snapshot.sqlite"
+            with _lock(job.path), job._connect() as source, sqlite3.connect(path) as target:
                 required = source.execute("PRAGMA page_count").fetchone()[0] * source.execute("PRAGMA page_size").fetchone()[0]
                 self._require_checkpoint_space(path, required)
                 source.backup(target)
-            data = {"signature": manifest["signature"], "generation": job.generation, "scan_signature": expected,
-                    "engine_schema": ENGINE_SCHEMA, "model_version": MODEL_VERSION,
-                    "sqlite": self._publish_sqlite_checkpoint(path)}
+            path.chmod(0o600)
+            frozen = ScanJob(str(path), job.generation)
+            if not frozen.valid() or frozen.signature() != expected:
+                raise BackgroundError("SQLite checkpoint changed while being captured.")
+            owner = tuple(manifest.get(key) for key in ("job_id", "scope", "generation", "lease"))
+            return CheckpointCapture(frozen, json.loads(_canonical(frozen.summary())), manifest["signature"], expected, owner, directory)
+        except BaseException:
+            directory.cleanup()
+            raise
+
+    def publish_checkpoint(self, manifest, capture, log_text, **updates):
+        _check_version(manifest)
+        if (capture.owner != tuple(manifest.get(key) for key in ("job_id", "scope", "generation", "lease"))
+                or capture.signature != manifest["signature"]
+                or capture.scan_signature != capture.job.signature()):
+            raise BackgroundError("SQLite checkpoint belongs to different scan criteria.")
+        data = {"signature": capture.signature, "generation": capture.job.generation,
+                "scan_signature": capture.scan_signature, "engine_schema": ENGINE_SCHEMA,
+                "model_version": MODEL_VERSION, "sqlite": self._publish_sqlite_bundles(Path(capture.job.path))}
         name = "checkpoint-" + uuid.uuid4().hex
         log_name = "log-" + uuid.uuid4().hex
         self.save_document(self._job_path(manifest["job_id"], name), data)
@@ -1124,8 +1323,12 @@ class BackgroundStore:
             if m.get("lease") != manifest.get("lease"):
                 raise BackgroundError("Background scan generation was replaced.")
             return {**m, **updates, "checkpoint": name, "log": log_name, "promotion": None,
-                    "scan_signature": expected, "summary": job.summary()}
+                    "scan_signature": capture.scan_signature, "summary": capture.summary}
         return self._mutate_manifest(manifest["job_id"], progress)
+
+    def checkpoint(self, manifest, job, log_text, **updates):
+        with self.capture_checkpoint(manifest, job) as capture:
+            return self.publish_checkpoint(manifest, capture, log_text, **updates)
 
 
 class RawMarketRecorder:
