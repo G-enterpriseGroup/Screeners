@@ -1,5 +1,6 @@
 """Headless P.O.P worker tests with genuine broker-shaped synthetic quotes."""
 from pathlib import Path
+import gzip
 from datetime import datetime, timedelta, timezone
 import tempfile
 import unittest
@@ -61,6 +62,7 @@ class WorkerTests(unittest.TestCase):
                 return self.current
             def summary(self): return self.current
             def query(self, **kwargs): return []
+            iter_candidate_json = query
         job = ProgressJob()
         def checkpoint(current, supplied_job, text, **updates):
             self.assertIs(supplied_job, job)
@@ -117,6 +119,7 @@ class WorkerTests(unittest.TestCase):
                         "prepared": 1, "done": int(self.index == steps), "qualified": 1,
                         "attempted": self.index*2000, "evaluated": self.index*100}
             def query(self, **kwargs): return []
+            iter_candidate_json = query
         job = ProgressJob()
         def publish(current, supplied_job, text, **updates):
             publications.append((instant[0], updates["status"], dict(job.summary())))
@@ -199,6 +202,7 @@ class WorkerTests(unittest.TestCase):
                 return {"state": "COMPLETE" if self.index == 2 else "RUNNING", "requested": 1,
                         "prepared": 1, "done": 0, "qualified": 0}
             def query(self, **kwargs): return []
+            iter_candidate_json = query
         job = ProgressJob()
         def publish(current, supplied_job, text, **updates):
             publications.append(updates["status"])
@@ -233,6 +237,7 @@ class WorkerTests(unittest.TestCase):
                     def advance(self, client, **kwargs): return self.summary()
                     def summary(self): return {"state": "RUNNING" if periodic else "COMPLETE", "requested": 1, "done": 1}
                     def query(self, **kwargs): return []
+                    iter_candidate_json = query
                 cause = "GitHub background request was denied (HTTP 403; cause unknown); request_id=ABCD:1234 " + private["oauth_token"]
                 with tempfile.TemporaryDirectory() as directory, \
                      patch.object(store, "restore_job", return_value=ProgressJob()), \
@@ -341,12 +346,18 @@ class WorkerTests(unittest.TestCase):
             self.assertEqual(done["status"], "complete")
             self.assertEqual(done["summary"]["quick_checked"], 2)
             self.assertEqual(done["summary"]["deferred"], 2)
-            text = "".join(path.read_text() for path in Path(directory).iterdir())
+            text = "".join(gzip.open(path,"rt").read() if path.suffix == ".gz" else path.read_text() for path in Path(directory).iterdir())
             for secret in (secrets["consumer_secret"], secrets["oauth_token"], store.config.runner_key, store.config.github_token):
                 self.assertNotIn(secret, text)
             self.assertIn("research_only", text)
             self.assertTrue((Path(directory)/"scan.log.txt").exists())
             restored = store.restore_job(done)
+            import json
+            from src.pop_lab_jobs import _encode
+            with gzip.open(Path(directory)/"results.jsonl.gz","rt") as stream:
+                exported = [json.loads(line) for line in stream]
+            expected = [_encode(row) for offset in range(0,restored.result_count(),100) for row in restored.query(offset=offset)]
+            self.assertEqual(exported,expected)
             self.assertTrue(all(c.research_only for c in restored.query()))
             self.assertEqual(restored.result_count(), done["summary"]["qualified"])
             receipts = list(store.source_backlog(done))
@@ -461,7 +472,7 @@ class WorkerTests(unittest.TestCase):
             self.assertTrue(done["publication_failed"])
             self.assertTrue((Path(directory)/"scan.log.txt").exists())
             self.assertTrue((Path(directory)/"summary.json").exists())
-            self.assertTrue((Path(directory)/"results.jsonl").exists())
+            self.assertTrue((Path(directory)/"results.jsonl.gz").exists())
             self.assertEqual(store.get_manifest(manifest["job_id"])["status"], "partial")
 
     def test_quick_to_deep_promotion_keeps_focused_results_and_only_loads_deferred_chain(self):

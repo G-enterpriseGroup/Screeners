@@ -96,14 +96,19 @@ class PopBackgroundUiTests(unittest.TestCase):
         del globals()["_background_ui_jobs"]
         del globals()["_background_ui_client"]
 
-    def _app(self, *, history=False):
-        return AppTest.from_string("import streamlit as st\n"
+    def _app(self, *, history=False, load_results=True):
+        app = AppTest.from_string("import streamlit as st\n"
             "from src.pop_lab_ui import _clean_state\n"
             "from src.pop_lab_background_ui import render_background_scan\n"
             "from tests.test_pop_lab_background_ui import _background_ui_jobs,_background_ui_client\n"
             "job,browser,settings=_background_ui_jobs\n"
             "st.session_state.setdefault('_pop_job',browser)\n"
             f"render_background_scan(_background_ui_client,_clean_state({{'settings':settings}}),['XSP'],vault_key='owner',history_only={history!r})\n").run(timeout=30)
+        if load_results and not history and not app.exception:
+            # Result assertions explicitly request the saved table; ordinary
+            # scanner visits now keep checkpoint I/O out of the progress path.
+            app.button(key="pop_background_update").click().run(timeout=30)
+        return app
 
     def _patches(self, store):
         return (patch.object(ui.BackgroundConfig,"from_runtime",return_value=SimpleNamespace()),
@@ -256,6 +261,21 @@ class PopBackgroundUiTests(unittest.TestCase):
             self.assertEqual(store.latest_reads,2)
             self.assertEqual(store.restores,2)
             self.assertEqual(second.session_state["_pop_job"].generation,self.browser.generation)
+
+    def test_progress_does_not_download_a_checkpoint_until_update_results(self):
+        store=FakeStore(self.job)
+        a,b,c,d=self._patches(store)
+        with a,b,c,d:
+            app=self._app(load_results=False)
+            for _ in range(3):
+                app.run(timeout=30)
+            self.assertFalse(app.exception,[repr(x) for x in app.exception])
+            self.assertEqual(store.restores,0)
+            self.assertTrue(any("Saved results are available" in x.value for x in app.info))
+            app.button(key="pop_background_update").click().run(timeout=30)
+            self.assertFalse(app.exception,[repr(x) for x in app.exception])
+            self.assertEqual(store.restores,1)
+            self.assertEqual(app.session_state["_pop_display_job"].generation,self.job.generation)
 
     def test_current_switches_do_not_leak_into_legacy_saved_run_criteria(self):
         from dataclasses import replace

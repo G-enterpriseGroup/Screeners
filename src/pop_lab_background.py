@@ -37,7 +37,7 @@ _RAW_PREFIX = _PREFIX + "raw/"
 _RAW_LIMIT = 16 * 1024 * 1024
 _LEGACY_CHECKPOINT_CHUNK_BYTES = 1024 * 1024
 _CHECKPOINT_CHUNK_BYTES = 4 * 1024 * 1024
-_CHECKPOINT_SQLITE_LIMIT = 512 * 1024 * 1024
+_CHECKPOINT_SQLITE_LIMIT = 512 * 1024 * 1024  # Legacy single-payload decompression guard only.
 _CHECKPOINT_CHUNK_PREFIX = _PREFIX + "checkpoints/chunks/"
 ENGINE_SCHEMA = 2
 MODEL_VERSION = "atm-lognormal-act365-zero-carry-v1"
@@ -975,8 +975,8 @@ class BackgroundStore:
     def _publish_sqlite_checkpoint(self, path):
         """Publish verified immutable chunks before exposing their descriptor."""
         size = path.stat().st_size
-        if not 0 < size <= _CHECKPOINT_SQLITE_LIMIT:
-            raise BackgroundError("Durable SQLite checkpoint reached its aggregate size budget; retain the last verified checkpoint.")
+        if size <= 0:
+            raise BackgroundError("Durable SQLite checkpoint is empty; retain the last verified checkpoint.")
         verified = getattr(self, "_verified_checkpoint_chunks", None)
         if verified is None:
             verified = self._verified_checkpoint_chunks = set()
@@ -984,8 +984,6 @@ class BackgroundStore:
         with path.open("rb") as source:
             while raw := source.read(_CHECKPOINT_CHUNK_BYTES):
                 total += len(raw)
-                if total > _CHECKPOINT_SQLITE_LIMIT:
-                    raise BackgroundError("Durable SQLite checkpoint reached its aggregate size budget; retain the last verified checkpoint.")
                 whole.update(raw)
                 digest = hashlib.sha256(raw).hexdigest()
                 chunk_path = _CHECKPOINT_CHUNK_PREFIX + digest + ".enc"
@@ -1026,11 +1024,12 @@ class BackgroundStore:
                 raise ValueError
             size, digest, chunks = value.get("bytes"), value.get("sha256"), value.get("chunks")
             chunk_bytes = value.get("chunk_bytes")
-            if (type(size) is not int or not 0 < size <= _CHECKPOINT_SQLITE_LIMIT
+            if (type(size) is not int or size <= 0
                     or type(chunk_bytes) is not int or chunk_bytes not in {_LEGACY_CHECKPOINT_CHUNK_BYTES, _CHECKPOINT_CHUNK_BYTES}
                     or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
                     or not isinstance(chunks, list) or len(chunks) != (size+chunk_bytes-1)//chunk_bytes):
                 raise ValueError
+            self._require_checkpoint_space(path, size)
             for index, chunk in enumerate(chunks):
                 expected_size = min(chunk_bytes, size-index*chunk_bytes)
                 if not isinstance(chunk, dict):
@@ -1048,6 +1047,11 @@ class BackgroundStore:
                 total += len(raw)
             if total != size or whole.hexdigest() != digest:
                 raise ValueError
+
+    @staticmethod
+    def _require_checkpoint_space(path, size):
+        if size + 64*1024*1024 > shutil.disk_usage(path.parent).free:
+            raise BackgroundError("Insufficient temporary disk space for this checkpoint; the last verified checkpoint remains saved.")
 
     def restore_job(self, manifest):
         if not manifest.get("checkpoint"):
@@ -1105,6 +1109,8 @@ class BackgroundStore:
         with tempfile.TemporaryDirectory(prefix="pop-checkpoint-") as directory:
             path = Path(directory) / "snapshot.sqlite"
             with job._connect() as source, sqlite3.connect(path) as target:
+                required = source.execute("PRAGMA page_count").fetchone()[0] * source.execute("PRAGMA page_size").fetchone()[0]
+                self._require_checkpoint_space(path, required)
                 source.backup(target)
             data = {"signature": manifest["signature"], "generation": job.generation, "scan_signature": expected,
                     "engine_schema": ENGINE_SCHEMA, "model_version": MODEL_VERSION,

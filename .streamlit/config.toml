@@ -19,3 +19,8 @@ showWidgetBorder = true
 [server]
 headless = true
 enableStaticServing = true
+
+[global]
+# Avoid stale message references during overlapping timed fragments/reruns.
+# Full messages retain the same data; this changes transport caching only.
+minCachedMessageSize = 2147483647.0

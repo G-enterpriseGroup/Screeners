@@ -267,10 +267,10 @@ def render_background_scan(client: Any, state: dict, symbols: list[str], *, vaul
     if manifest.get("run_url"):
         st.link_button("OPEN ACTIONS RUN", manifest["run_url"])
     checkpoint = manifest.get("checkpoint")
-    if checkpoint and (update or local.get("restored") is None or manifest["status"] not in _ACTIVE
-                       and checkpoint != local.get("checkpoint")):
+    if checkpoint and (update or history_only and local.get("restored") is None):
         try:
-            restored = store.restore_job(manifest)
+            with st.spinner("Loading the verified saved results…"):
+                restored = store.restore_job(manifest)
             _forget_checkpoint(local, restored)
             local.update(restored=restored, checkpoint=checkpoint)
         except BackgroundError as exc:
@@ -295,6 +295,8 @@ def render_background_scan(client: Any, state: dict, symbols: list[str], *, vaul
         if manifest["status"] in {"failed", "partial", "cancelled"} and summary["state"] == "RUNNING":
             summary = {**summary, "state": "PAUSED"}
         ui._render_job_results(client, {**state, "settings": settings}, restored, summary, vault_key, recorded=True)
+    elif checkpoint:
+        st.info("Saved results are available. UPDATE RESULTS loads the verified checkpoint; scan progress continues above.")
     else:
         st.info("The worker has not published its first model checkpoint yet. This page does not need to stay open.")
     with st.expander("RAW TXT LOG", expanded=history_only):
