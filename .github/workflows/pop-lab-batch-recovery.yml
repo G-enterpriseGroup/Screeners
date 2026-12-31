@@ -1,0 +1,52 @@
+name: Isolated P.O.P checkpoint recovery proof
+
+on:
+  push:
+    branches: [codex/pop-batch-recovery-20261231]
+    paths:
+      - src/pop_lab_background.py
+      - scripts/benchmark_pop_lab_storage.py
+      - scripts/benchmark_pop_lab_batch_recovery.py
+      - .github/workflows/pop-lab-batch-recovery.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pop-lab-batch-recovery-proof
+  cancel-in-progress: false
+
+jobs:
+  benchmark:
+    if: github.repository == 'G-enterpriseGroup/Screeners' && github.ref == 'refs/heads/codex/pop-batch-recovery-20261231'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install storage-only dependencies
+        run: python -m pip install 'requests>=2.32,<3' 'requests-oauthlib>=2,<3' 'cryptography>=43,<47' 'numpy>=2,<3'
+      - name: Prove exact bounded production checkpoint publication
+        run: python scripts/benchmark_pop_lab_batch_recovery.py
+        env:
+          POP_RECOVERY_TOKEN: ${{ github.token }}
+      - name: Retry cleanup of this run's temporary synthetic ref
+        if: always()
+        run: python scripts/benchmark_pop_lab_batch_recovery.py --cleanup
+        env:
+          POP_RECOVERY_TOKEN: ${{ github.token }}
+      - name: Retain sanitized measurements only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pop-batch-recovery-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pop-batch-recovery/metrics.json
+          if-no-files-found: warn
+          retention-days: 7
