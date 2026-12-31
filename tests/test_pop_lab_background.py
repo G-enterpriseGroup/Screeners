@@ -2696,6 +2696,9 @@ class BatchMemoryGitHub(MemoryGitHub):
         self.head = "0"*40
         self.commits[self.head] = {}
         self.graphql, self.mutations, self.events, self.behaviors = [], [], [], []
+        self.query_behaviors = []
+        self.commit_metadata, self.proof_reads = {}, []
+        self.proof_fault, self.descendant_count = None, 1
         self.put_paths, self.put_sizes, self.get_paths = [], [], []
         self.transform = None
 
@@ -2725,6 +2728,15 @@ class BatchMemoryGitHub(MemoryGitHub):
         import base64
         if url == "https://api.github.com/graphql":
             return self.graphql_request(kwargs["json"])
+        if method == "GET" and url.startswith("https://api.github.com/repos/G-enterpriseGroup/Screeners/git/commits/"):
+            identity = url.rsplit("/", 1)[1]; self.proof_reads.append(identity)
+            value = deepcopy(self.commit_metadata.get(identity))
+            if value is None: return Response(404)
+            if self.proof_fault == "unsigned": value["verification"] = {"verified": False, "reason": "unsigned", "signature": None}
+            elif self.proof_fault == "wrong_parent": value["parents"] = [{"sha": "f"*40}]
+            elif self.proof_fault == "wrong_tree": value["tree"]["sha"] = "f"*40
+            elif self.proof_fault == "wrong_oid": value["sha"] = "f"*40
+            return Response(200, value)
         response = super().request(method, url, **kwargs)
         suffix = url.split("/Screeners", 1)[1]
         if suffix.startswith("/contents/"):
@@ -2733,18 +2745,39 @@ class BatchMemoryGitHub(MemoryGitHub):
                 self.head = response.payload["commit"]["sha"]
                 self.events.append(("put", path)); self.put_paths.append(path)
                 self.put_sizes.append(len(_canonical(kwargs["json"])))
-            elif method == "GET": self.get_paths.append(path)
+            elif method == "GET":
+                self.get_paths.append(path)
+                if response.status_code == 200:
+                    value = response.json(); raw = base64.b64decode(value["content"])
+                    value.update(path=path, type="file", size=len(raw))
+                    if self.proof_fault == "wrong_cipher" and kwargs.get("params", {}).get("ref") in self.commit_metadata:
+                        value["sha"] = "f"*40
+                    response = Response(200, value)
         return response
 
     def graphql_request(self, body):
         import base64
         self.graphql.append(deepcopy(body)); variables = body["variables"]
         if "input" not in variables:
+            action = self.query_behaviors.pop(0) if self.query_behaviors else None
+            failure = self.service_reply(action)
+            if failure is not None: return failure
             response = {"data": {"repository": {"ref": {"target": self.view(self.head, variables)}}}}
         else:
             self.mutations.append(deepcopy(body))
             action = self.behaviors.pop(0) if self.behaviors else None
-            if action == "timeout_before": raise requests.Timeout("private transport details")
+            if action == "partial_before":
+                item = variables["input"]["fileChanges"]["additions"][0]
+                raw = base64.b64decode(item["contents"], validate=True)
+                parent = self.head
+                identity = self.advance_head({**self.files, item["path"]: {"encoding": "base64", "content": item["contents"], "sha": self.blob(raw)}})
+                self.commit_metadata[identity] = {"sha": identity, "tree": {"sha": self.view(identity, {})["tree"]["oid"]},
+                    "parents": [{"sha": parent}], "verification": {"verified": True, "reason": "valid", "signature": "synthetic signed commit"}}
+                self.events.append(("concurrent", item["path"]))
+                raise requests.Timeout("private transport details")
+            if action and action.endswith("_before"):
+                failure = self.service_reply(action)
+                if failure is not None: return failure
             if action == "denied_http": return Response(403, {"message": "Resource not accessible by integration"})
             if action == "denied_graphql":
                 return Response(200, {"errors": [{"type": "FORBIDDEN", "message": "private transport details"}], "data": {"createCommitOnBranch": None}})
@@ -2764,10 +2797,53 @@ class BatchMemoryGitHub(MemoryGitHub):
             identity = self.advance_head(files)
             self.events.append(("batch", tuple(item["path"] for item in additions)))
             commit = {**self.view(identity, variables), "parents": {"nodes": [{"oid": parent}]}, "signature": {"isValid": True, "state": "VALID"}}
+            self.commit_metadata[identity] = {"sha": identity, "tree": {"sha": commit["tree"]["oid"]},
+                "parents": [{"sha": parent}], "verification": {"verified": True, "reason": "valid", "signature": "synthetic signed commit"}}
             response = {"data": {"createCommitOnBranch": {"commit": commit}}}
-            if action == "timeout_after": raise requests.Timeout("private transport details")
+            if action == "timeout_descendant_after":
+                for number in range(self.descendant_count):
+                    parent = self.head
+                    next_head = self.advance_head({**self.files, f"heartbeat-{number}.txt": {
+                        "encoding": "base64", "content": base64.b64encode(str(number).encode()).decode()}})
+                    self.commit_metadata[next_head] = {"sha": next_head, "tree": {"sha": self.view(next_head, {})["tree"]["oid"]},
+                        "parents": [{"sha": parent}], "verification": {"verified": True, "reason": "valid", "signature": "synthetic signed commit"}}
+                raise requests.Timeout("private transport details")
+            if action and action.endswith("_after"):
+                failure = self.service_reply(action)
+                if failure is not None: return failure
         if self.transform: response = self.transform(deepcopy(response), body)
         return Response(200, response)
+
+    @staticmethod
+    def service_reply(action):
+        if not action: return None
+        name = action.removesuffix("_before").removesuffix("_after")
+        if name == "timeout": raise requests.Timeout("private transport details")
+        if name == "connection": raise requests.ConnectionError("private transport details")
+        if name == "ssl": raise requests.exceptions.SSLError("private transport details")
+        if name.startswith("http") and name[4:].isdigit():
+            return Response(int(name[4:]), {"message": "Synthetic provider failure"})
+        malformed = {"http500_errors_empty": [], "http500_errors_null": None, "http500_errors_string": "private transport details"}
+        if name in malformed:
+            return Response(500, {"data": {"createCommitOnBranch": None}, "errors": malformed[name]})
+        if name.startswith("http500_"):
+            label = {"http500_forbidden": "FORBIDDEN", "http500_rate": "RATE_LIMITED",
+                     "http500_policy": "PAYLOAD_TOO_LARGE", "http500_internal": "INTERNAL"}[name]
+            return Response(500, {"data": {"createCommitOnBranch": None}, "errors": [
+                {"type": label, "message": "private transport details"}]})
+        variants = {
+            "internal_type": [{"type": "INTERNAL"}],
+            "service_code": [{"extensions": {"code": "SERVICE_UNAVAILABLE"}}],
+            "service_both": [{"type": "INTERNAL", "extensions": {"code": "SERVICE_UNAVAILABLE"}}],
+            "conflicting_labels": [{"type": "INTERNAL", "extensions": {"code": "FORBIDDEN"}}],
+            "mixed_forbidden": [{"type": "INTERNAL"}, {"type": "FORBIDDEN"}],
+            "mixed_rate": [{"type": "INTERNAL"}, {"extensions": {"code": "RATE_LIMITED"}}],
+            "unknown_type": [{"type": "UNRECOGNIZED"}],
+            "untyped": [{}],
+        }
+        if name not in variants: return None
+        errors = [{**item, "message": "private transport details", "path": ["createCommitOnBranch"]} for item in variants[name]]
+        return Response(200, {"data": {"createCommitOnBranch": None}, "errors": errors})
 
 
 class BatchCheckpointTests(unittest.TestCase):
@@ -2880,18 +2956,19 @@ class BatchCheckpointTests(unittest.TestCase):
         self.assertTrue(all(name in self.http.files for name in expected))
         self.assertFalse(self.http.put_paths)
 
-    def test_ambiguous_mutation_is_not_replayed_and_resume_reconciles_exact_objects(self):
+    def test_ambiguous_mutation_recovers_only_after_fresh_verified_head(self):
         for action in ("timeout_before", "timeout_after"):
             with self.subTest(action=action):
                 self.http = self.GitHub(); store = self.page_store(); self.http.behaviors = [action]
-                with self.transport(store), self.assertRaisesRegex(BackgroundError, "confirmation is unavailable") as error:
-                    with store._checkpoint_object_batch(self.snapshot()): name, _ = self.queue(store, 9)
-                self.assertNotIn("private transport details", str(error.exception))
-                self.assertEqual(len(self.http.mutations), 1)
-                self.assertFalse(hasattr(store, "_checkpoint_write_batch"))
-                self.assertEqual(name in self.http.files, action == "timeout_after")
-                with self.transport(store), store._checkpoint_object_batch(self.snapshot()): self.queue(store, 9)
+                with self.transport(store), store._checkpoint_object_batch(self.snapshot()): name, _ = self.queue(store, 9)
+                self.assertEqual(["input" in body["variables"] for body in self.http.graphql],
+                                 [False, True, False] if action == "timeout_after" else [False, True, False, True])
                 self.assertEqual(len(self.http.mutations), 1 if action == "timeout_after" else 2)
+                self.assertFalse(hasattr(store, "_checkpoint_write_batch"))
+                self.assertIn(name, self.http.files)
+                if action == "timeout_before":
+                    self.assertEqual(self.http.mutations[0]["variables"]["input"]["fileChanges"],
+                                     self.http.mutations[1]["variables"]["input"]["fileChanges"])
                 self.assertTrue(any(event[0] == "verified-read" and event[1] == name for event in self.http.events))
                 self.assertFalse(self.http.put_paths)
 
@@ -3120,6 +3197,168 @@ class BatchCheckpointTests(unittest.TestCase):
                 store._checkpoint_batch_graphql(body)
         self.assertFalse(self.http.mutations)
         self.assertFalse(self.http.put_paths)
+
+
+    def test_temporary_service_failures_reconcile_before_reusing_identical_payloads(self):
+        failures = ("http500", "http500_internal", "http502", "http503", "http504", "connection", "internal_type", "service_code", "service_both")
+        for failure in failures:
+            for timing in ("before", "after"):
+                with self.subTest(failure=failure, timing=timing):
+                    self.http = self.GitHub(); store = self.page_store(); self.http.behaviors = [failure+"_"+timing]
+                    with self.transport(store), store._checkpoint_object_batch(self.snapshot()):
+                        names = [self.queue(store, number)[0] for number in range(2)]
+                    mutations = ["input" in body["variables"] for body in self.http.graphql]
+                    self.assertEqual(mutations, [False, True, False] if timing == "after" else [False, True, False, True])
+                    self.assertEqual(len(self.http.mutations), 1 if timing == "after" else 2)
+                    self.assertTrue(all(name in self.http.files for name in names))
+                    if timing == "before":
+                        self.assertEqual(self.http.mutations[0]["variables"]["input"]["fileChanges"],
+                                         self.http.mutations[1]["variables"]["input"]["fileChanges"])
+                    self.assertCountEqual([event[1] for event in self.http.events if event[0] == "verified-read"], names*(2 if timing == "after" else 1))
+                    self.assertFalse(self.http.put_paths)
+
+    def test_head_service_failures_are_bounded_and_cannot_trigger_blind_mutations(self):
+        store = self.page_store(); self.http.query_behaviors = ["http503_before", "connection_before"]
+        with self.transport(store), store._checkpoint_object_batch(self.snapshot()): self.queue(store, 1)
+        self.assertEqual(["input" in body["variables"] for body in self.http.graphql], [False, False, False, True])
+        self.assertEqual(len(self.http.mutations), 1)
+        self.http = self.GitHub(); store = self.page_store(); self.http.query_behaviors = ["http503_before"]*5
+        with self.transport(store), self.assertRaises(BackgroundError):
+            with store._checkpoint_object_batch(self.snapshot()): self.queue(store, 1)
+        self.assertEqual(len(self.http.graphql), 5)
+        self.assertFalse(self.http.mutations)
+        self.assertFalse(self.http.put_paths)
+
+    def test_final_read_only_round_recovers_fourth_applied_lost_response_without_fifth_write(self):
+        store = self.page_store(); self.http.behaviors = ["http500_before"]*3+["timeout_after"]
+        with self.transport(store), store._checkpoint_object_batch(self.snapshot()): name, _ = self.queue(store, 1)
+        self.assertEqual(len(self.http.mutations), 4)
+        self.assertEqual(["input" in body["variables"] for body in self.http.graphql], [False, True]*4+[False])
+        self.assertIn(name, self.http.files)
+        self.assertEqual(sum(event[0] == "verified-read" for event in self.http.events), 2)
+        self.assertTrue(all(body["variables"]["input"]["fileChanges"] == self.http.mutations[0]["variables"]["input"]["fileChanges"] for body in self.http.mutations))
+
+
+    def test_uncertain_partial_commit_stops_without_replacing_saved_pointer_or_local_work(self):
+        store, saved, job, _ = self.page_source(); self.advance_captured(job)
+        state = store._page_checkpoint_state; old_map = self.digest(state.path); expected = self.oracle(job)
+        self.http.behaviors = ["partial_before"]; puts = len(self.http.put_paths)
+        with self.transport(store), patch("src.pop_lab_background._CHECKPOINT_PAGE_RAW_BYTES", 4200), \
+             patch("src.pop_lab_background._CHECKPOINT_BATCH_FILES", 2), self.assertRaisesRegex(BackgroundError, "missing an original immutable object"):
+            store.checkpoint(saved, job, "uncertain atomic write cannot be partially proved")
+        self.assertEqual(len(self.http.mutations), 1)
+        additions = self.http.mutations[0]["variables"]["input"]["fileChanges"]["additions"]
+        self.assertEqual(len(additions), 2)
+        self.assertIn(additions[0]["path"], self.http.files)
+        self.assertNotIn(additions[1]["path"], self.http.files)
+        self.assertIs(store._page_checkpoint_state, state)
+        self.assertEqual(self.digest(state.path), old_map)
+        self.assertEqual(self.oracle(job), expected)
+        self.assertEqual(store.get_manifest(saved["job_id"])["checkpoint"], saved["checkpoint"])
+        self.assertEqual(len(self.http.put_paths), puts)
+
+    def test_service_recovery_and_stale_head_share_one_bounded_write_budget(self):
+        store = self.page_store(); self.http.behaviors = ["http500_before", "stale", "http503_before"]
+        with self.transport(store), store._checkpoint_object_batch(self.snapshot()): self.queue(store, 1)
+        self.assertEqual(len(self.http.mutations), 4)
+        self.assertEqual(["input" in body["variables"] for body in self.http.graphql], [False, True]*4)
+        self.assertIn("unrelated.txt", self.http.files)
+        self.assertFalse(self.http.put_paths)
+
+    def test_fatal_policy_auth_rate_unknown_and_tls_errors_never_retry_or_switch_writers(self):
+        failures = ("ssl", "http400", "http401", "http403", "http404", "http409", "http422", "http429",
+                    "http500_forbidden", "http500_rate", "http500_policy",
+                    "http500_errors_empty", "http500_errors_null", "http500_errors_string",
+                    "conflicting_labels", "mixed_forbidden", "mixed_rate", "unknown_type", "untyped")
+        for failure in failures:
+            with self.subTest(failure=failure):
+                self.http = self.GitHub(); store = self.page_store(); self.http.behaviors = [failure+"_before"]
+                with self.transport(store), self.assertRaises(BackgroundError) as error:
+                    with store._checkpoint_object_batch(self.snapshot()): self.queue(store, 1)
+                self.assertNotIn("private transport details", str(error.exception))
+                self.assertEqual(len(self.http.mutations), 1)
+                self.assertEqual(["input" in body["variables"] for body in self.http.graphql], [False, True])
+                self.assertFalse(self.http.put_paths)
+                self.assertFalse(hasattr(store, "_checkpoint_write_batch"))
+
+
+    def test_persistent_service_failure_preserves_every_row_cursor_cache_and_remote_pointer(self):
+        store, saved, job, _ = self.page_source(); self.advance_captured(job)
+        state = store._page_checkpoint_state; previous_map = self.digest(state.path); expected = self.oracle(job)
+        puts = len(self.http.put_paths); self.http.behaviors = ["http500_before"]*4
+        with self.transport(store), self.assertRaises(BackgroundError) as error:
+            store.checkpoint(saved, job, "persistent service failure cannot move pointer")
+        self.assertEqual(len(self.http.mutations), 4)
+        self.assertEqual(sum("input" not in body["variables"] for body in self.http.graphql), 5)
+        self.assertNotIn("private transport details", str(error.exception))
+        self.assertIs(store._page_checkpoint_state, state)
+        self.assertEqual(self.digest(state.path), previous_map)
+        self.assertEqual(self.oracle(job), expected)
+        self.assertEqual(store.get_manifest(saved["job_id"])["checkpoint"], saved["checkpoint"])
+        self.assertEqual(len(self.http.put_paths), puts)
+        self.assertFalse(hasattr(store, "_checkpoint_write_batch"))
+
+    def test_recovered_full_checkpoint_preserves_exact_results_cursors_summary_and_children_order(self):
+        for failure in ("http500_before", "http500_after"):
+            with self.subTest(failure=failure):
+                self.http = self.GitHub(); self.store = BackgroundStore(self.store.config, self.http)
+                store, saved, job, _ = self.page_source(); self.advance_captured(job); expected = self.oracle(job)
+                self.http.behaviors = [failure]
+                with self.transport(store): updated, descriptor = self.page_save(store, saved, job)
+                self.assert_restored_exact(BackgroundStore(store.config, self.http), updated, expected, descriptor)
+                parent = store._job_path(updated["job_id"], updated["checkpoint"])
+                position = next(i for i, event in enumerate(self.http.events) if event[:2] == ("put", parent))
+                self.assertTrue(any(event[0] == "verified-read" for event in self.http.events[:position]))
+                self.assertFalse(any(event[0] in {"batch", "verified-read"} for event in self.http.events[position:]))
+
+    def test_recovery_diagnostic_is_bounded_and_checks_denials_beyond_display_limit(self):
+        store = self.page_store()
+        errors = [{"type": "INTERNAL", "path": ["private transport details"]*12, "message": "private transport details"} for _ in range(8)]
+        errors.append({"type": "FORBIDDEN", "extensions": {"code": "private transport details"}})
+        diagnostic, service = store._checkpoint_batch_diagnostic({"query": "private transport details"}, errors)
+        self.assertFalse(service)
+        self.assertEqual(diagnostic["category"], "permission")
+        self.assertEqual(diagnostic["graphql_error_count"], 9)
+        self.assertEqual(len(diagnostic["graphql_errors"]), 8)
+        self.assertTrue(all(len(row["path"]) <= 8 for row in diagnostic["graphql_errors"]))
+        self.assertNotIn("private transport details", json.dumps(diagnostic))
+        with self.transport(store), store._checkpoint_object_batch(self.snapshot()):
+            self.assertEqual(store._checkpoint_write_batch["limit"], 20*1024*1024)
+
+
+    def test_recovered_commit_requires_signed_matching_ancestry_tree_oid_and_cipher(self):
+        for fault in ("unsigned", "wrong_parent", "wrong_tree", "wrong_oid", "wrong_cipher"):
+            with self.subTest(fault=fault):
+                self.http = self.GitHub(); self.store = BackgroundStore(self.store.config, self.http)
+                store, saved, job, _ = self.page_source(); self.advance_captured(job)
+                state = store._page_checkpoint_state; old_map = self.digest(state.path); expected = self.oracle(job)
+                self.http.proof_fault = fault; self.http.behaviors = ["timeout_after"]
+                puts = len(self.http.put_paths)
+                with self.transport(store), self.assertRaises(BackgroundError):
+                    store.checkpoint(saved, job, "invalid signed recovery proof")
+                self.assertEqual(len(self.http.mutations), 1)
+                self.assertTrue(self.http.proof_reads)
+                self.assertIs(store._page_checkpoint_state, state)
+                self.assertEqual(self.digest(state.path), old_map)
+                self.assertEqual(self.oracle(job), expected)
+                self.assertEqual(store.get_manifest(saved["job_id"])["checkpoint"], saved["checkpoint"])
+                self.assertEqual(len(self.http.put_paths), puts)
+
+    def test_signed_recovery_walks_bounded_heartbeat_descendants_without_another_write(self):
+        for descendants in (1, 7, 8):
+            with self.subTest(descendants=descendants):
+                self.http = self.GitHub(); store = self.page_store()
+                self.http.descendant_count = descendants; self.http.behaviors = ["timeout_descendant_after"]
+                if descendants < 8:
+                    with self.transport(store), store._checkpoint_object_batch(self.snapshot()): name, _ = self.queue(store, 1)
+                    self.assertEqual(len(self.http.proof_reads), descendants+1)
+                    self.assertIn(name, self.http.files)
+                else:
+                    with self.transport(store), self.assertRaisesRegex(BackgroundError, "signed ancestry"):
+                        with store._checkpoint_object_batch(self.snapshot()): self.queue(store, 1)
+                    self.assertEqual(len(self.http.proof_reads), 8)
+                self.assertEqual(len(self.http.mutations), 1)
+                self.assertFalse(self.http.put_paths)
 
 
 if __name__ == "__main__":
