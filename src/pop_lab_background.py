@@ -55,6 +55,9 @@ _CHECKPOINT_PAGE_INDEX_PREFIX = _PREFIX + "checkpoints/page-indexes/"
 _CHECKPOINT_PAGE_MAGIC = b"POPPGv1\0"
 _CHECKPOINT_PAGE_HEADER = struct.Struct(">IIQ")
 _CHECKPOINT_PAGE_RECORD = struct.Struct(">Q32s")
+_CHECKPOINT_BATCH_FILES = 8
+_CHECKPOINT_BATCH_BODY_BYTES = 24 * 1024 * 1024
+_CHECKPOINT_BATCH_BODY_MAX_BYTES = 24 * 1024 * 1024
 ENGINE_SCHEMA = 2
 MODEL_VERSION = "atm-lognormal-act365-zero-carry-v1"
 
@@ -102,6 +105,21 @@ class _PageCheckpointState:
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _checkpoint_page_digest(raw):
+    # Small updates avoid a GIL handoff for every 4KiB SQLite page while
+    # retaining exactly the same standard SHA256 digest and byte ordering.
+    digest = hashlib.sha256()
+    for offset in range(0, len(raw), 2047):
+        digest.update(raw[offset:offset+2047])
+    return digest.digest()
+
+
+def _checkpoint_buffered_pages(source):
+    while block := source.read(_CHECKPOINT_CHUNK_BYTES):
+        for offset in range(0, len(block), _CHECKPOINT_PAGE_BYTES):
+            yield block[offset:offset+_CHECKPOINT_PAGE_BYTES]
 
 
 def _canonical(value) -> bytes:
@@ -187,12 +205,13 @@ class BackgroundConfig:
 
 class BackgroundStore:
     def __init__(self, config: BackgroundConfig, session=None, *, rate_wait=False, bulk_checkpoint_reads=False,
-                 page_checkpoint_writes=False):
+                 page_checkpoint_writes=False, batch_checkpoint_writes=False):
         self.config = config
         self.http = session or requests.Session()
         self.rate_wait = bool(rate_wait)
         self.bulk_checkpoint_reads = bool(bulk_checkpoint_reads)
         self.page_checkpoint_writes = bool(page_checkpoint_writes)
+        self.batch_checkpoint_writes = bool(batch_checkpoint_writes)
         self.cipher = Fernet(config.runner_key.encode("ascii"))
         self._cache: dict[str, tuple[float, dict]] = {}
         self._conditional_reads = {}
@@ -202,7 +221,8 @@ class BackgroundStore:
         """Give the publisher its own HTTP session and verified-object caches."""
         other = BackgroundStore(self.config, session, rate_wait=self.rate_wait,
                                 bulk_checkpoint_reads=self.bulk_checkpoint_reads,
-                                page_checkpoint_writes=self.page_checkpoint_writes)
+                                page_checkpoint_writes=self.page_checkpoint_writes,
+                                batch_checkpoint_writes=self.batch_checkpoint_writes)
         other._verified_checkpoint_chunks = set(getattr(self, "_verified_checkpoint_chunks", ()))
         other._verified_checkpoint_bundles = set(getattr(self, "_verified_checkpoint_bundles", ()))
         other._checkpoint_bundle_pointers = dict(getattr(self, "_checkpoint_bundle_pointers", {}))
@@ -1311,7 +1331,7 @@ class BackgroundStore:
                 whole.update(raw)
                 if collect:
                     for offset in range(0, len(raw), _CHECKPOINT_PAGE_BYTES):
-                        hashes.extend(hashlib.sha256(raw[offset:offset+_CHECKPOINT_PAGE_BYTES]).digest())
+                        hashes.extend(_checkpoint_page_digest(raw[offset:offset+_CHECKPOINT_PAGE_BYTES]))
         if total != size or path.stat().st_size != size:
             raise BackgroundError("SQLite checkpoint changed during publication; saved checkpoints are preserved.")
         return size, whole.hexdigest(), bytes(hashes)
@@ -1386,6 +1406,204 @@ class BackgroundStore:
             raise ValueError
         return raw
 
+    @contextmanager
+    def _checkpoint_object_batch(self, path, *, max_body_bytes=None):
+        """Bound immutable writes; mutable parent publication stays separate."""
+        if getattr(self, "_checkpoint_write_batch", None) is not None:
+            raise BackgroundError("Checkpoint publication batches cannot overlap.")
+        limit = _CHECKPOINT_BATCH_BODY_BYTES if max_body_bytes is None else max_body_bytes
+        if type(limit) is not int or not 0 < limit <= _CHECKPOINT_BATCH_BODY_MAX_BYTES:
+            raise BackgroundError("Invalid checkpoint publication batch size.")
+        if self._checkpoint_git() is None:
+            raise BackgroundError("Verified checkpoint batches require the supported Git reader.")
+        if 3*limit+_CHECKPOINT_READ_RESERVE > shutil.disk_usage(Path(path).parent).free:
+            raise BackgroundError("Insufficient temporary disk space for checkpoint publication batches; saved checkpoints are preserved.")
+        self._checkpoint_write_batch = dict(path=Path(path), limit=limit, entries={}, batches=0,
+                                            started=time.monotonic())
+        try:
+            yield
+            self._flush_checkpoint_object_batch()
+        finally:
+            self.__dict__.pop("_checkpoint_write_batch", None)
+
+    @staticmethod
+    def _checkpoint_batch_selection(entries):
+        definitions = ",".join(f"$p{i}:String!" for i in range(len(entries)))
+        selection = " ".join(f"f{i}:file(path:$p{i}){{mode path object{{oid ...on Blob{{byteSize}}}}}}" for i in range(len(entries)))
+        variables = {f"p{i}": entry["path"] for i, entry in enumerate(entries)}
+        return definitions, selection, variables
+
+    def _checkpoint_batch_body(self, entries, head=None):
+        definitions, selection, variables = self._checkpoint_batch_selection(entries)
+        if head is None:
+            owner, name = self.config.repository.split("/", 1)
+            query = (f"query($owner:String!,$name:String!,$ref:String!,{definitions}){{repository(owner:$owner,name:$name)"
+                     f"{{ref(qualifiedName:$ref){{target{{...on Commit{{oid tree{{oid}} {selection}}}}}}}}}}}")
+            variables.update(owner=owner, name=name, ref="refs/heads/"+self.config.branch)
+        else:
+            query = (f"mutation($input:CreateCommitOnBranchInput!,{definitions}){{createCommitOnBranch(input:$input)"
+                     f"{{commit{{oid tree{{oid}} parents(first:2){{nodes{{oid}}}} signature{{isValid state}} {selection}}}}}}}")
+            variables["input"] = dict(branch=dict(repositoryNameWithOwner=self.config.repository, branchName=self.config.branch),
+                expectedHeadOid=head, message=dict(headline="Publish encrypted P.O.P checkpoint objects"),
+                fileChanges=dict(additions=[dict(path=entry["path"], contents=base64.b64encode(entry["payload"]).decode("ascii")) for entry in entries]))
+        return dict(query=query, variables=variables)
+
+    def _checkpoint_batch_absent_files(self, body, errors, data):
+        # Only exact HEAD-query NOT_FOUND/null pairs mean absent immutable files.
+        variables = body.get("variables") if isinstance(body, dict) else None
+        if not isinstance(variables, dict) or not isinstance(errors, list) or not errors:
+            return False
+        names = [key for key in variables if isinstance(key, str) and re.fullmatch(r"p[0-7]", key)]
+        if not 1 <= len(names) <= _CHECKPOINT_BATCH_FILES or set(names) != {f"p{i}" for i in range(len(names))}:
+            return False
+        entries = [{"path": variables[f"p{i}"]} for i in range(len(names))]
+        allowed = "(?:"+re.escape(_CHECKPOINT_PAGE_PACK_PREFIX)+"|"+re.escape(_CHECKPOINT_PAGE_INDEX_PREFIX)+r")[a-f0-9]{64}\.enc"
+        if (any(not isinstance(entry["path"], str) or re.fullmatch(allowed, entry["path"]) is None for entry in entries)
+                or self._checkpoint_batch_body(entries) != body or not isinstance(data, dict)):
+            return False
+        repository = data.get("repository")
+        ref = repository.get("ref") if isinstance(repository, dict) else None
+        head = ref.get("target") if isinstance(ref, dict) else None
+        try:
+            self._checkpoint_batch_commit(head, entries)
+        except BackgroundError:
+            return False
+        aliases = {f"f{i}" for i in range(len(entries))}
+        return all(isinstance(error, dict) and error.get("type") == "NOT_FOUND"
+                   and isinstance(error.get("path"), list) and len(error["path"]) == 4
+                   and error["path"][:3] == ["repository", "ref", "target"]
+                   and isinstance(error["path"][3], str) and error["path"][3] in aliases
+                   and head[error["path"][3]] is None for error in errors)
+
+    def _checkpoint_batch_graphql(self, body, *, allow_stale=False):
+        """Never replay an ambiguous mutation or switch writers after denial."""
+        headers = {"Authorization": "Bearer "+self.config.github_token, "Accept": "application/vnd.github+json",
+                   "X-GitHub-Api-Version": "2026-03-10"}
+        try:
+            with self._http_gate:
+                response = self.http.request("POST", "https://api.github.com/graphql", headers=headers,
+                    json=body, timeout=(5, 45), allow_redirects=False)
+        except requests.RequestException:
+            raise BackgroundError("Checkpoint batch confirmation is unavailable; saved checkpoints are preserved. Resume to verify immutable objects.") from None
+        if response.status_code != 200:
+            diagnostic = self._api_diagnostic(response, "POST", "/graphql", {"json": body})
+            diagnostic["operation"] = "checkpoint_batch"
+            raise BackgroundError("GitHub checkpoint batch request failed; saved checkpoints are preserved. Diagnostic: "+json.dumps(diagnostic, sort_keys=True), diagnostic=diagnostic)
+        value = self._json(response)
+        errors, data = value.get("errors"), value.get("data")
+        if errors is not None and (not isinstance(errors, list) or errors):
+            if (allow_stale and isinstance(errors, list) and errors
+                    and all(isinstance(error, dict) and error.get("type") == "STALE_DATA"
+                            and error.get("path") == ["createCommitOnBranch"] for error in errors)
+                    and isinstance(data, dict) and data.get("createCommitOnBranch") is None):
+                return None
+            if not allow_stale and self._checkpoint_batch_absent_files(body, errors, data):
+                return data
+            # GraphQL can return denials with HTTP200. Error text can contain inputs.
+            raise BackgroundError("GitHub checkpoint batch was rejected; saved checkpoints are preserved.",
+                diagnostic={"category": "graphql_denied", "method": "POST", "operation": "checkpoint_batch"})
+        if not isinstance(data, dict):
+            raise BackgroundError("GitHub returned an invalid checkpoint batch response.")
+        return data
+
+    @staticmethod
+    def _checkpoint_batch_commit(commit, entries, *, expected=None, parent=None):
+        if (not isinstance(commit, dict) or not isinstance(commit.get("oid"), str)
+                or not re.fullmatch(r"[a-f0-9]{40}", commit["oid"])
+                or not isinstance(commit.get("tree"), dict)
+                or not isinstance(commit["tree"].get("oid"), str)
+                or not re.fullmatch(r"[a-f0-9]{40}", commit["tree"]["oid"])):
+            raise BackgroundError("GitHub did not verify the checkpoint batch commit.")
+        if parent is not None and (commit.get("parents") != {"nodes": [{"oid": parent}]}
+                or not isinstance(commit.get("signature"), dict)
+                or commit["signature"].get("isValid") is not True or commit["signature"].get("state") != "VALID"):
+            raise BackgroundError("GitHub did not verify the signed checkpoint batch ancestry.")
+        objects = {}
+        for i, entry in enumerate(entries):
+            if f"f{i}" not in commit:
+                raise BackgroundError("Checkpoint batch returned incomplete path metadata.")
+            item = commit.get(f"f{i}")
+            if item is None and expected is None:
+                continue
+            obj = item.get("object") if isinstance(item, dict) else None
+            if (not isinstance(item, dict) or item.get("path") != entry["path"] or type(item.get("mode")) is not int
+                    or item["mode"] != 0o100644 or not isinstance(obj, dict)
+                    or not isinstance(obj.get("oid"), str) or not re.fullmatch(r"[a-f0-9]{40}", obj["oid"])
+                    or type(obj.get("byteSize")) is not int or not 0 < obj["byteSize"] <= _MAX_DOCUMENT):
+                raise BackgroundError("Checkpoint batch file identity failed verification.")
+            identity = (obj["oid"], obj["byteSize"])
+            if expected is not None and identity != expected[entry["path"]]:
+                raise BackgroundError("Checkpoint batch ciphertext failed identity verification.")
+            objects[entry["path"]] = identity
+        return objects
+
+    def _checkpoint_batch_readback(self, commit, entries, path, *, expected=None):
+        objects = self._checkpoint_batch_commit(commit, entries, expected=expected)
+        if not objects:
+            return
+        git = self._checkpoint_git()
+        if git is None:
+            raise BackgroundError("Verified checkpoint batches require the supported Git reader.")
+        plan = dict(git=git, commit=commit["oid"], tree=commit["tree"]["oid"], objects=objects, bytes=path.stat().st_size)
+        selected = [entry["path"] for entry in entries if entry["path"] in objects]
+        with self._checkpoint_bulk_batch(plan, selected, path) as read:
+            for entry in entries:
+                if entry["path"] in objects:
+                    encrypted, _ = read(entry["path"])
+                    self._checkpoint_batch_verify(entry, self._decrypt_document(entry["path"], encrypted))
+
+    def _checkpoint_batch_verify(self, entry, current):
+        try:
+            raw = self._decode_page_object(current, entry["digest"], entry["raw_bytes"], entry["format"])
+            expected = self._decode_page_object(entry["data"], entry["digest"], entry["raw_bytes"], entry["format"])
+        except (ValueError, TypeError, KeyError, zlib.error):
+            raise BackgroundError("Immutable checkpoint object failed raw hash verification.") from None
+        if (raw != expected or any(type(current.get(key)) is not type(value) or current.get(key) != value
+                                   for key, value in entry["fields"].items())):
+            raise BackgroundError("Immutable checkpoint object does not match its content address.")
+
+    def _flush_checkpoint_object_batch(self):
+        state = getattr(self, "_checkpoint_write_batch", None)
+        if not state or not state["entries"]:
+            return
+        entries = list(state["entries"].values())
+        started = time.monotonic()
+        count = len(entries); size = sum(len(entry["payload"]) for entry in entries)
+        print(f"Checkpoint publish batch {state['batches']+1} start: objects={count} ciphertext_bytes={size} total_elapsed={started-state['started']:.2f}s", flush=True)
+        for attempt in range(4):
+            data = self._checkpoint_batch_graphql(self._checkpoint_batch_body(entries))
+            repository = data.get("repository")
+            ref = repository.get("ref") if isinstance(repository, dict) else None
+            head = ref.get("target") if isinstance(ref, dict) else None
+            present = self._checkpoint_batch_commit(head, entries)
+            if present:
+                self._checkpoint_batch_readback(head, entries, state["path"])
+            missing = [entry for entry in entries if entry["path"] not in present]
+            if not missing:
+                break
+            body = self._checkpoint_batch_body(missing, head["oid"])
+            if len(json.dumps(body, allow_nan=False).encode()) > state["limit"]:
+                raise BackgroundError("Checkpoint batch exceeds its bounded request size; saved checkpoints are preserved.")
+            with self._http_gate:
+                wait = 1-(time.monotonic()-getattr(self, "_checkpoint_batch_mutated_at", 0))
+                if wait > 0:
+                    time.sleep(wait)
+                self._checkpoint_batch_mutated_at = time.monotonic()
+                result = self._checkpoint_batch_graphql(body, allow_stale=True)
+            if result is None:
+                continue
+            payload = result.get("createCommitOnBranch")
+            commit = payload.get("commit") if isinstance(payload, dict) else None
+            expected = {entry["path"]: (hashlib.sha1(b"blob "+str(len(entry["payload"])).encode()+b"\0"+entry["payload"]).hexdigest(), len(entry["payload"])) for entry in missing}
+            self._checkpoint_batch_commit(commit, missing, expected=expected, parent=head["oid"])
+            self._checkpoint_batch_readback(commit, missing, state["path"], expected=expected)
+            break
+        else:
+            raise BackgroundError("Checkpoint batch head changed repeatedly; saved checkpoints are preserved.")
+        state["batches"] += 1
+        state["entries"].clear()
+        print(f"Checkpoint publish batch {state['batches']}: objects={count} ciphertext_bytes={size} elapsed={time.monotonic()-started:.2f}s total_elapsed={time.monotonic()-state['started']:.2f}s", flush=True)
+
     def _ensure_page_object(self, raw, prefix, format, **fields):
         if not 0 < len(raw) <= _CHECKPOINT_PAGE_RAW_BYTES:
             raise ValueError
@@ -1393,6 +1611,24 @@ class BackgroundStore:
         data = dict(format=format, encoding="base64+zlib", bytes=len(raw), sha256=digest,
                     content=base64.b64encode(zlib.compress(raw, 3)).decode(), **fields)
         path = prefix+digest+".enc"
+        state = getattr(self, "_checkpoint_write_batch", None)
+        if state is not None:
+            if prefix not in {_CHECKPOINT_PAGE_PACK_PREFIX, _CHECKPOINT_PAGE_INDEX_PREFIX}:
+                raise BackgroundError("Only immutable page objects can enter checkpoint batches.")
+            payload = self.cipher.encrypt(_canonical({"format": "pop-lab-fernet-v1", "path": path, "data": data}))
+            entry = dict(path=path, data=data, payload=payload, digest=digest, raw_bytes=len(raw), format=format, fields=fields)
+            existing = state["entries"].get(path)
+            if existing is not None:
+                self._checkpoint_batch_verify(existing, data)
+                return digest
+            candidate = [*state["entries"].values(), entry]
+            if state["entries"] and (len(candidate) > _CHECKPOINT_BATCH_FILES or
+                    len(json.dumps(self._checkpoint_batch_body(candidate, "0"*40), allow_nan=False).encode()) > state["limit"]):
+                self._flush_checkpoint_object_batch()
+            if len(json.dumps(self._checkpoint_batch_body([entry], "0"*40), allow_nan=False).encode()) > state["limit"]:
+                raise BackgroundError("Checkpoint object exceeds the bounded batch request size; saved checkpoints are preserved.")
+            state["entries"][path] = entry
+            return digest
         for _ in range(4):
             existing, identity = self._read(path)
             if existing is not None:
@@ -1405,13 +1641,29 @@ class BackgroundStore:
         raise BackgroundError("SQLite page publication conflicted; retain the last verified checkpoint.")
 
     def _publish_sqlite_pages(self, path, state, checkpoint):
+        if not self.batch_checkpoint_writes:
+            return self._publish_sqlite_pages_impl(path, state, checkpoint)
+        result = None
+        try:
+            with self._checkpoint_object_batch(path):
+                result = self._publish_sqlite_pages_impl(path, state, checkpoint)
+            return result
+        except BaseException:
+            if result is not None:
+                result[1].close()
+            raise
+
+    def _publish_sqlite_pages_impl(self, path, state, checkpoint):
         pending = self._copy_page_checkpoint_state(state)
+        phase_started = time.monotonic()
         try:
             captured_stat = self._page_snapshot_stat(path)
             size, digest, hashes = self._page_fingerprint(path)
             if self._page_snapshot_stat(path) != captured_stat:
                 raise BackgroundError("SQLite checkpoint changed during publication; saved checkpoints are preserved.")
             previous = json.loads(state.descriptor)
+            if getattr(self, "_checkpoint_write_batch", None) is not None:
+                print(f"Checkpoint publish fingerprint complete: elapsed={time.monotonic()-phase_started:.2f}s", flush=True)
             previous_hash = previous.get("sha256") if isinstance(previous, dict) else json.loads(state.base)["sha256"]
             if digest == previous_hash and size == len(state.hashes)//32*_CHECKPOINT_PAGE_BYTES:
                 return previous, replace(pending, checkpoint=checkpoint)
@@ -1437,11 +1689,11 @@ class BackgroundStore:
                                            ((number, pack, slot) for slot, (number, _, _) in enumerate(batch)))
                     batch.clear()
                 number = total = 0
-                while raw := source.read(_CHECKPOINT_PAGE_BYTES):
+                for raw in _checkpoint_buffered_pages(source):
                     offset = number*32; page_hash = hashes[offset:offset+32]
                     total += len(raw)
                     if (len(raw) != _CHECKPOINT_PAGE_BYTES or len(page_hash) != 32
-                            or hashlib.sha256(raw).digest() != page_hash):
+                            or _checkpoint_page_digest(raw) != page_hash):
                         raise BackgroundError("SQLite checkpoint changed during publication; saved checkpoints are preserved.")
                     if offset >= len(state.hashes) or page_hash != state.hashes[offset:offset+32]:
                         batch.append((number, page_hash, raw))
@@ -1451,10 +1703,13 @@ class BackgroundStore:
                 flush()
                 if total != size or self._page_snapshot_stat(path) != captured_stat:
                     raise BackgroundError("SQLite checkpoint changed during publication; saved checkpoints are preserved.")
+                self._flush_checkpoint_object_batch()
                 connection.execute("DELETE FROM overlay WHERE page>=?", (pages,))
                 connection.execute("DELETE FROM packs WHERE digest NOT IN (SELECT pack FROM overlay)")
                 connection.execute("CREATE TEMP TABLE ordinals(number INTEGER PRIMARY KEY,digest TEXT UNIQUE)")
                 connection.execute("INSERT INTO ordinals(digest) SELECT digest FROM packs ORDER BY digest")
+                if getattr(self, "_checkpoint_write_batch", None) is not None:
+                    print(f"Checkpoint publish pack/map pass complete: elapsed={time.monotonic()-phase_started:.2f}s", flush=True)
                 old_indexes = {item["sha256"] for item in previous.get("indexes", [])} if isinstance(previous, dict) else set()
                 indexes, items, length = [], [], 2
                 def index_flush():
@@ -1477,6 +1732,9 @@ class BackgroundStore:
                 for row in connection.execute("SELECT p.page,o.number-1,p.slot FROM overlay p JOIN ordinals o ON o.digest=p.pack ORDER BY p.page"):
                     index_item([1, *row])
                 index_flush()
+                self._flush_checkpoint_object_batch()
+                if getattr(self, "_checkpoint_write_batch", None) is not None:
+                    print(f"Checkpoint publish index pass complete: elapsed={time.monotonic()-phase_started:.2f}s", flush=True)
                 count = connection.execute("SELECT COUNT(*) FROM overlay").fetchone()[0]
                 packs = connection.execute("SELECT COUNT(*) FROM packs").fetchone()[0]
             value = dict(zip(("job_id", "scope", "signature", "scan_signature", "generation"), state.identity))

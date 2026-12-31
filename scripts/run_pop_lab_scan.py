@@ -146,15 +146,23 @@ class CheckpointPipeline:
     def start(self, manifest, job, log_text, **updates):
         if self.future is not None:
             raise BackgroundError("A verified checkpoint publication is already pending.")
+        capture_started = time.monotonic()
         capture = self.store.capture_checkpoint(manifest, job)
+        print(f"P.O.P checkpoint: capture verified // {time.monotonic()-capture_started:.2f}s", flush=True)
         def publish():
+            publication_started = time.monotonic()
+            outcome = "failed"
             try:
                 with capture:
-                    return self.publisher.publish_checkpoint(manifest, capture, log_text, **updates)
+                    result = self.publisher.publish_checkpoint(manifest, capture, log_text, **updates)
+                    outcome = "verified"
+                    return result
             except BackgroundError:
                 raise
             except Exception as exc:
                 raise BackgroundError("Checkpoint publisher failed ("+type(exc).__name__+"); the last verified checkpoint remains saved.") from None
+            finally:
+                print(f"P.O.P checkpoint: publication {outcome} // {time.monotonic()-publication_started:.2f}s", flush=True)
         try:
             self.future = self.executor.submit(publish)
         except BaseException:
@@ -472,7 +480,7 @@ def main():
         if config is None:
             raise BackgroundError("Configure the dedicated P.O.P Actions secrets first.")
         manifest = run_continuous_job(BackgroundStore(config, rate_wait=True, bulk_checkpoint_reads=True,
-            page_checkpoint_writes=True), args.job_id)
+            page_checkpoint_writes=True, batch_checkpoint_writes=True), args.job_id)
         print("P.O.P background scan: " + manifest["status"] + ". See sanitized scan.log.txt artifact.")
         return 1 if manifest["status"] == "failed" or manifest.get("publication_failed") else 0
     except Exception as exc:

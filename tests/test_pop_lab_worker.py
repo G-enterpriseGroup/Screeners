@@ -537,10 +537,12 @@ class WorkerTests(unittest.TestCase):
              patch("scripts.run_pop_lab_scan.run_job", return_value={"status": "complete"}), \
              patch("sys.argv", ["run_pop_lab_scan.py", "--job-id", "a"*32]):
             self.assertEqual(main(), 0)
-        constructor.assert_called_once_with(store.config, rate_wait=True, bulk_checkpoint_reads=True, page_checkpoint_writes=True)
+        constructor.assert_called_once_with(store.config, rate_wait=True, bulk_checkpoint_reads=True,
+                                            page_checkpoint_writes=True, batch_checkpoint_writes=True)
         self.assertFalse(store.rate_wait)
         self.assertFalse(store.bulk_checkpoint_reads)
         self.assertFalse(store.page_checkpoint_writes)
+        self.assertFalse(store.batch_checkpoint_writes)
 
     def test_market_wrapper_only_reads_and_paces_calls(self):
         class Raw:
