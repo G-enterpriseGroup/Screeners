@@ -56,7 +56,7 @@ _CHECKPOINT_PAGE_MAGIC = b"POPPGv1\0"
 _CHECKPOINT_PAGE_HEADER = struct.Struct(">IIQ")
 _CHECKPOINT_PAGE_RECORD = struct.Struct(">Q32s")
 _CHECKPOINT_BATCH_FILES = 8
-_CHECKPOINT_BATCH_BODY_BYTES = 24 * 1024 * 1024
+_CHECKPOINT_BATCH_BODY_BYTES = 20 * 1024 * 1024
 _CHECKPOINT_BATCH_BODY_MAX_BYTES = 24 * 1024 * 1024
 ENGINE_SCHEMA = 2
 MODEL_VERSION = "atm-lognormal-act365-zero-carry-v1"
@@ -68,6 +68,10 @@ class BackgroundError(RuntimeError):
     def __init__(self, message, *, diagnostic=None):
         self.diagnostic = diagnostic or {}
         super().__init__(message)
+
+
+class _CheckpointBatchServiceError(BackgroundError):
+    """A same-writer retry requires a fresh authenticated branch read first."""
 
 
 @dataclass(frozen=True)
@@ -1475,6 +1479,37 @@ class BackgroundStore:
                    and isinstance(error["path"][3], str) and error["path"][3] in aliases
                    and head[error["path"][3]] is None for error in errors)
 
+    @staticmethod
+    def _checkpoint_batch_diagnostic(body, errors):
+        known = {"INTERNAL", "SERVICE_UNAVAILABLE", "FORBIDDEN", "UNAUTHORIZED", "INSUFFICIENT_SCOPES",
+                 "RATE_LIMITED", "NOT_FOUND", "STALE_DATA", "UNPROCESSABLE", "GRAPHQL_VALIDATION_FAILED",
+                 "RESOURCE_LIMITS_EXCEEDED", "MAX_NODE_LIMIT_EXCEEDED", "PAYLOAD_TOO_LARGE"}
+        fields = {"repository", "ref", "target", "createCommitOnBranch", "commit", "tree", "oid",
+                  "parents", "nodes", "signature", "isValid", "state", *{f"f{i}" for i in range(8)}}
+        labels, records = [], []
+        values = errors if isinstance(errors, list) else [None]
+        for error in values:
+            codes = []
+            if isinstance(error, dict):
+                extensions = error.get("extensions")
+                for value in (error.get("type"), extensions.get("code") if isinstance(extensions, dict) else None):
+                    if value is not None:
+                        codes.append(value if isinstance(value, str) and value in known else "UNKNOWN")
+            codes = codes or ["UNKNOWN"]
+            labels.extend(codes)
+            if len(records) < 8:
+                path = error.get("path") if isinstance(error, dict) else None
+                records.append({"codes": codes, "path": [part if isinstance(part, str) and part in fields else "UNKNOWN"
+                    for part in path[:8]] if isinstance(path, list) else ["UNKNOWN"]})
+        service = bool(labels) and all(code in {"INTERNAL", "SERVICE_UNAVAILABLE"} for code in labels)
+        category = ("service" if service else "permission" if any(code in {"FORBIDDEN", "UNAUTHORIZED", "INSUFFICIENT_SCOPES"} for code in labels)
+                    else "rate" if "RATE_LIMITED" in labels else "payload_policy" if any(code in {
+                        "RESOURCE_LIMITS_EXCEEDED", "MAX_NODE_LIMIT_EXCEEDED", "PAYLOAD_TOO_LARGE"} for code in labels)
+                    else "graphql_denied")
+        return {"category": category, "method": "POST", "operation": "checkpoint_batch",
+                "request_bytes": len(json.dumps(body, allow_nan=False).encode()),
+                "graphql_error_count": len(values), "graphql_errors": records}, service
+
     def _checkpoint_batch_graphql(self, body, *, allow_stale=False):
         """Never replay an ambiguous mutation or switch writers after denial."""
         headers = {"Authorization": "Bearer "+self.config.github_token, "Accept": "application/vnd.github+json",
@@ -1483,12 +1518,28 @@ class BackgroundStore:
             with self._http_gate:
                 response = self.http.request("POST", "https://api.github.com/graphql", headers=headers,
                     json=body, timeout=(5, 45), allow_redirects=False)
-        except requests.RequestException:
-            raise BackgroundError("Checkpoint batch confirmation is unavailable; saved checkpoints are preserved. Resume to verify immutable objects.") from None
+        except requests.RequestException as error:
+            service = isinstance(error, (requests.ConnectionError, requests.Timeout)) and not isinstance(error, requests.exceptions.SSLError)
+            kind = _CheckpointBatchServiceError if service else BackgroundError
+            raise kind("Checkpoint batch confirmation is unavailable; saved checkpoints are preserved. Resume to verify immutable objects.",
+                       diagnostic={"category": "service" if service else "request", "method": "POST", "operation": "checkpoint_batch"}) from None
         if response.status_code != 200:
             diagnostic = self._api_diagnostic(response, "POST", "/graphql", {"json": body})
             diagnostic["operation"] = "checkpoint_batch"
-            raise BackgroundError("GitHub checkpoint batch request failed; saved checkpoints are preserved. Diagnostic: "+json.dumps(diagnostic, sort_keys=True), diagnostic=diagnostic)
+            service = response.status_code in {500, 502, 503, 504}
+            if service:
+                try:
+                    failure = response.json()
+                    errors = failure.get("errors") if isinstance(failure, dict) else None
+                    typed_response = isinstance(failure, dict) and "errors" in failure
+                except (ValueError, TypeError):
+                    errors = None
+                    typed_response = False
+                if typed_response:
+                    typed, service = self._checkpoint_batch_diagnostic(body, errors)
+                    diagnostic.update(typed)
+            kind = _CheckpointBatchServiceError if service else BackgroundError
+            raise kind("GitHub checkpoint batch request failed; saved checkpoints are preserved. Diagnostic: "+json.dumps(diagnostic, sort_keys=True), diagnostic=diagnostic)
         value = self._json(response)
         errors, data = value.get("errors"), value.get("data")
         if errors is not None and (not isinstance(errors, list) or errors):
@@ -1500,8 +1551,9 @@ class BackgroundStore:
             if not allow_stale and self._checkpoint_batch_absent_files(body, errors, data):
                 return data
             # GraphQL can return denials with HTTP200. Error text can contain inputs.
-            raise BackgroundError("GitHub checkpoint batch was rejected; saved checkpoints are preserved.",
-                diagnostic={"category": "graphql_denied", "method": "POST", "operation": "checkpoint_batch"})
+            diagnostic, service = self._checkpoint_batch_diagnostic(body, errors)
+            kind = _CheckpointBatchServiceError if service else BackgroundError
+            raise kind("GitHub checkpoint batch was rejected; saved checkpoints are preserved. Diagnostic: "+json.dumps(diagnostic, sort_keys=True), diagnostic=diagnostic)
         if not isinstance(data, dict):
             raise BackgroundError("GitHub returned an invalid checkpoint batch response.")
         return data
@@ -1562,6 +1614,48 @@ class BackgroundStore:
                                    for key, value in entry["fields"].items())):
             raise BackgroundError("Immutable checkpoint object does not match its content address.")
 
+    def _checkpoint_batch_recover(self, head, attempt, path):
+        identity, expected_tree = head["oid"], head["tree"]["oid"]
+        visited = set()
+        for _ in range(8):
+            if identity in visited:
+                break
+            visited.add(identity)
+            response = self._api("GET", "/git/commits/"+identity)
+            if response.status_code != 200:
+                break
+            value = self._json(response)
+            tree, parents, signature = value.get("tree"), value.get("parents"), value.get("verification")
+            if (value.get("sha") != identity or not isinstance(tree, dict)
+                    or not isinstance(tree.get("sha"), str) or not re.fullmatch(r"[a-f0-9]{40}", tree["sha"])
+                    or expected_tree is not None and tree["sha"] != expected_tree
+                    or not isinstance(parents, list) or len(parents) != 1 or not isinstance(parents[0], dict)
+                    or not isinstance(parents[0].get("sha"), str) or not re.fullmatch(r"[a-f0-9]{40}", parents[0]["sha"])
+                    or not isinstance(signature, dict) or signature.get("verified") is not True
+                    or signature.get("reason") != "valid" or not isinstance(signature.get("signature"), str)
+                    or not signature["signature"]):
+                break
+            parent = parents[0]["sha"]
+            if parent == attempt["parent"]:
+                commit = dict(oid=identity, tree={"oid": tree["sha"]}, parents={"nodes": [{"oid": parent}]},
+                              signature={"isValid": True, "state": "VALID"})
+                for number, entry in enumerate(attempt["entries"]):
+                    response = self._api("GET", "/contents/"+entry["path"], params={"ref": identity})
+                    if response.status_code != 200:
+                        raise BackgroundError("Recovered checkpoint is missing an original immutable object; saved checkpoints are preserved.")
+                    item = self._json(response)
+                    expected = attempt["expected"][entry["path"]]
+                    if (item.get("path") != entry["path"] or item.get("type") != "file"
+                            or item.get("sha") != expected[0] or type(item.get("size")) is not int or item["size"] != expected[1]):
+                        raise BackgroundError("Recovered checkpoint ciphertext identity failed verification; saved checkpoints are preserved.")
+                    commit[f"f{number}"] = {"path": entry["path"], "mode": 0o100644,
+                                           "object": {"oid": expected[0], "byteSize": expected[1]}}
+                self._checkpoint_batch_commit(commit, attempt["entries"], expected=attempt["expected"], parent=attempt["parent"])
+                self._checkpoint_batch_readback(commit, attempt["entries"], path, expected=attempt["expected"])
+                return
+            identity, expected_tree = parent, None
+        raise BackgroundError("Recovered checkpoint signed ancestry could not be verified; saved checkpoints are preserved.")
+
     def _flush_checkpoint_object_batch(self):
         state = getattr(self, "_checkpoint_write_batch", None)
         if not state or not state["entries"]:
@@ -1570,33 +1664,64 @@ class BackgroundStore:
         started = time.monotonic()
         count = len(entries); size = sum(len(entry["payload"]) for entry in entries)
         print(f"Checkpoint publish batch {state['batches']+1} start: objects={count} ciphertext_bytes={size} total_elapsed={started-state['started']:.2f}s", flush=True)
-        for attempt in range(4):
-            data = self._checkpoint_batch_graphql(self._checkpoint_batch_body(entries))
+        service_error = None
+        uncertain = []
+        def reconcile_service(error, attempt):
+            if attempt == 4:
+                raise error
+            print(f"Checkpoint publish service recovery {attempt+1}/4: verifying authenticated branch state before retry", flush=True)
+            time.sleep(.5*2**attempt)
+        for attempt in range(5):
+            try:
+                data = self._checkpoint_batch_graphql(self._checkpoint_batch_body(entries))
+            except _CheckpointBatchServiceError as error:
+                reconcile_service(error, attempt)
+                continue
             repository = data.get("repository")
             ref = repository.get("ref") if isinstance(repository, dict) else None
             head = ref.get("target") if isinstance(ref, dict) else None
             present = self._checkpoint_batch_commit(head, entries)
+            for pending in reversed(tuple(uncertain)):
+                if pending not in uncertain:
+                    continue
+                if any(entry["path"] in present for entry in pending["entries"]):
+                    self._checkpoint_batch_recover(head, pending, state["path"])
+                    verified = set(pending["expected"])
+                    uncertain = [item for item in uncertain if not set(item["expected"]) <= verified]
             if present:
                 self._checkpoint_batch_readback(head, entries, state["path"])
             missing = [entry for entry in entries if entry["path"] not in present]
             if not missing:
                 break
+            if attempt == 4:
+                if service_error is not None:
+                    raise service_error
+                raise BackgroundError("Checkpoint batch head changed repeatedly; saved checkpoints are preserved.")
+            service_error = None
             body = self._checkpoint_batch_body(missing, head["oid"])
             if len(json.dumps(body, allow_nan=False).encode()) > state["limit"]:
                 raise BackgroundError("Checkpoint batch exceeds its bounded request size; saved checkpoints are preserved.")
-            with self._http_gate:
-                wait = 1-(time.monotonic()-getattr(self, "_checkpoint_batch_mutated_at", 0))
-                if wait > 0:
-                    time.sleep(wait)
-                self._checkpoint_batch_mutated_at = time.monotonic()
-                result = self._checkpoint_batch_graphql(body, allow_stale=True)
+            expected = {entry["path"]: (hashlib.sha1(b"blob "+str(len(entry["payload"])).encode()+b"\0"+entry["payload"]).hexdigest(), len(entry["payload"])) for entry in missing}
+            try:
+                with self._http_gate:
+                    wait = 1-(time.monotonic()-getattr(self, "_checkpoint_batch_mutated_at", 0))
+                    if wait > 0:
+                        time.sleep(wait)
+                    self._checkpoint_batch_mutated_at = time.monotonic()
+                    result = self._checkpoint_batch_graphql(body, allow_stale=True)
+            except _CheckpointBatchServiceError as error:
+                service_error = error
+                uncertain.append(dict(parent=head["oid"], entries=tuple(missing), expected=expected))
+                reconcile_service(error, attempt)
+                continue
             if result is None:
                 continue
             payload = result.get("createCommitOnBranch")
             commit = payload.get("commit") if isinstance(payload, dict) else None
-            expected = {entry["path"]: (hashlib.sha1(b"blob "+str(len(entry["payload"])).encode()+b"\0"+entry["payload"]).hexdigest(), len(entry["payload"])) for entry in missing}
             self._checkpoint_batch_commit(commit, missing, expected=expected, parent=head["oid"])
             self._checkpoint_batch_readback(commit, missing, state["path"], expected=expected)
+            if any(not set(item["expected"]) <= set(expected) for item in uncertain):
+                raise BackgroundError("An earlier checkpoint write remains unverified; saved checkpoints are preserved.")
             break
         else:
             raise BackgroundError("Checkpoint batch head changed repeatedly; saved checkpoints are preserved.")

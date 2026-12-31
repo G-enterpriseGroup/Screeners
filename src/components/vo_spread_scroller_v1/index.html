@@ -779,7 +779,7 @@ window.addEventListener("pagehide",clearQuoteTimer);
 window.addEventListener("beforeunload",()=>{if(quoteChannel)quoteChannel.close();});
 window.addEventListener("pageshow",wakeQuotes);
 if(typeof IntersectionObserver!=="undefined")new IntersectionObserver(entries=>{
- const entry=entries[0];quoteIntersecting=Boolean(entry&&entry.isIntersecting);
+ const entry=entries[entries.length-1];quoteIntersecting=Boolean(entry&&entry.isIntersecting);
  quoteIntersection=entry?.intersectionRect||null;wakeQuotes();
 }).observe(scroll);
 new ResizeObserver(()=>syncHeight()).observe(document.getElementById("table"));

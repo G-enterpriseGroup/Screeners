@@ -1504,7 +1504,7 @@ for(const fixture of fixtures){
  const main=environment(),bridge=environment();
  let script=fixture.main.split('<script>')[1].split('</script>')[0];
  const at=script.lastIndexOf('})();');
- script=script.slice(0,at)+`globalThis.api={changeFilters,closePanel,visibleQuoteIDs,state:()=>({pendingTypedFilter,filterRevision,pendingFilters,quoteInFlight,quoteRevision}),setPendingSelection:value=>{pendingSelection=value?new Set(['row-0']):null;},setPendingViewport:value=>{pendingViewport=value;}};`+script.slice(at);
+ script=script.slice(0,at)+`globalThis.api={changeFilters,closePanel,visibleQuoteIDs,state:()=>({pendingTypedFilter,filterRevision,pendingFilters,quoteInFlight,quoteRevision,quoteTimer,quoteIntersecting}),setPendingSelection:value=>{pendingSelection=value?new Set(['row-0']):null;},setPendingViewport:value=>{pendingViewport=value;}};`+script.slice(at);
  vm.runInContext(script,main.context);
  vm.runInContext(fixture.bridge.split('<script>')[1].split('</script>')[0],bridge.context);
  const api=main.context.api,rows=Array.from({length:30},(_,index)=>({id:'row-'+index,values:['SPY','CALL','Jan-15-29','100','105','1.20','.20','$200','$102','1:2','$400','MID'],fill_market:{bid:1,mid:2,ask:3,debit:2,estimate:50}}));
@@ -1599,12 +1599,36 @@ for(const fixture of fixtures){
  // Unsupported BroadcastChannel leaves ordinary snapshot rendering available.
  const unsupported=environment();delete unsupported.context.BroadcastChannel;vm.runInContext(fixture.main.split('<script>')[1].split('</script>')[0],unsupported.context);unsupported.dispatch('message',{data:{type:'streamlit:render',args}});
  assert(unsupported.ids.visible.children[0].querySelector('.fill-scale').textContent.includes('SNAP'));
+ if(fixture.prefix==='vo'){
+  const batchMain=environment(),batchBridge=environment();
+  vm.runInContext(script,batchMain.context);
+  vm.runInContext(fixture.bridge.split('<script>')[1].split('</script>')[0],batchBridge.context);
+  const batchArgs={...args,scope:'coalesced',sort_key:'coalesced-view',live_quote_channel:'coalesced-test'};
+  batchMain.dispatch('message',{data:{type:'streamlit:render',args:batchArgs}});
+  const batchTicks=()=>batchBridge.posts.filter(message=>message.type==='streamlit:setComponentValue').map(message=>message.value);
+  function batchReply(revision){batchBridge.dispatch('message',{data:{type:'streamlit:render',args:{channel:'coalesced-test',scope:batchArgs.scope,sort_key:batchArgs.sort_key,live_quotes_enabled:true,live_quote_update:{revision,markets:{},retry_seconds:10}}}});}
+  function coalesced(states){
+   batchMain.intersect(states.at(-1),null,false);
+   batchMain.observers[0].callback(states.map((yes,index)=>({target:batchMain.ids.scroll,time:index,isIntersecting:yes,intersectionRect:batchMain.ids.scroll.getBoundingClientRect()})));
+  }
+  batchReply(0);coalesced([false,true]);advance(0);
+  assert.equal(batchTicks().length,1,'Coalesced hidden-to-visible delivery starts live polling');
+  assert.equal(batchMain.context.api.state().quoteIntersecting,true);
+  assert.notEqual(batchMain.context.api.state().quoteTimer,null);
+  batchReply(batchTicks()[0].quote_revision);advance(0);
+  coalesced([true,false]);
+  assert.equal(batchMain.context.api.state().quoteIntersecting,false);
+  assert.equal(batchMain.context.api.state().quoteTimer,null,'Coalesced visible-to-hidden delivery cancels the pending timer');
+  advance(10000);assert.equal(batchTicks().length,1,'Hidden delivery prevents the next due quote request');
+  coalesced([false,true]);advance(0);
+  assert.equal(batchTicks().length,2,'A later coalesced visible delivery resumes polling');
+ }
 }
 console.log('PASS both live quote bridges, visible polling, pending edits and in-place quote cells');
 '''
         root = Path(__file__).resolve().parents[1]
         bridge = (root / "src/components/vertical_quote_bridge_v1/index.html").read_text()
-        fixtures = [{"main": (root / "src/components" / f"{prefix}_spread_scroller_v1/index.html").read_text(),
+        fixtures = [{"prefix": prefix, "main": (root / "src/components" / f"{prefix}_spread_scroller_v1/index.html").read_text(),
                      "bridge": bridge} for prefix in ("vo", "vp")]
         result = subprocess.run([node, "-e", harness], input=json.dumps(fixtures),
                                 capture_output=True, text=True)

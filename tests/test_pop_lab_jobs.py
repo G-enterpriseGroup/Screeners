@@ -1281,11 +1281,18 @@ class PopLabJobTests(unittest.TestCase):
         settings = {**SETTINGS, "min_pop": 60}
         target = start_job([], settings)
         original_pack = pop_lab_jobs._pack
-        with target._connect() as connection, patch.object(pop_lab_jobs, "_pack", wraps=original_pack) as pack:
+        original_result_pack = pop_lab_jobs._ResultCodec.pack
+        result_candidates = []
+        def observe_result_pack(codec, candidate, *, encode_memo=None):
+            result_candidates.append(candidate)
+            return original_result_pack(codec, candidate, encode_memo=encode_memo)
+        with target._connect() as connection, patch.object(pop_lab_jobs, "_pack", wraps=original_pack) as pack, \
+                patch.object(pop_lab_jobs._ResultCodec, "pack", observe_result_pack):
             target._store_candidates(connection, candidates, settings)
         packed_candidates = [call.args[0] for call in pack.call_args_list
                              if isinstance(call.args[0], pop_lab_jobs.Candidate)]
-        self.assertEqual(len(packed_candidates), 110)
+        self.assertEqual((len(result_candidates), len(packed_candidates)), (10, 100))
+        self.assertEqual({identity(c) for c in result_candidates}, {identity(c) for c in candidates[:10]})
         self.assertEqual((target.result_count(), len(target.query(qualified=False))), (10, 100))
         expected_near = sorted(candidates[10:], key=lambda c: (1, -c.score,
             pop_lab_jobs._key((c.symbol, c.strategy, str(c.expiry),
@@ -1363,13 +1370,15 @@ class PopLabJobTests(unittest.TestCase):
         candidate=source.query()[0]
         first=start_job([],dict(SETTINGS))
         second=start_job([],dict(SETTINGS))
-        pack=pop_lab_jobs._pack
-        with patch.object(pop_lab_jobs,"_pack",wraps=pack) as observed:
+        pack=pop_lab_jobs._ResultCodec.pack
+        memos=[]
+        def observe_result_pack(codec,candidate,*,encode_memo=None):
+            memos.append(encode_memo)
+            return pack(codec,candidate,encode_memo=encode_memo)
+        with patch.object(pop_lab_jobs._ResultCodec,"pack",observe_result_pack):
             for job in (first,second,first):
                 with job._connect() as connection:
                     job._store_candidates(connection,(candidate,),SETTINGS)
-        memos=[call.kwargs["encode_memo"] for call in observed.call_args_list
-               if isinstance(call.args[0],pop_lab_jobs.Candidate)]
         self.assertEqual(len(memos),3)
         self.assertEqual(len({id(memo) for memo in memos}),3)
         for memo in memos:
@@ -1421,6 +1430,216 @@ class PopLabJobTests(unittest.TestCase):
                     self.assertFalse(candidate.research_only)
                     self.assertTrue(all(q.quote_time <= candidate.analysis.valuation_time for q in candidate.quotes))
                     self.assertTrue(all(q.chain_time <= candidate.analysis.valuation_time for q in candidate.quotes))
+
+
+class ResultCodecTests(unittest.TestCase):
+    setUp = PopLabJobTests.setUp
+    complete = PopLabJobTests.complete
+    logical_database = staticmethod(PopLabJobTests.logical_database)
+
+    @staticmethod
+    def result_id(candidate):
+        return pop_lab_jobs._key((candidate.symbol, candidate.strategy, str(candidate.expiry),
+            [(q.root_symbol, q.kind, q.strike, leg.action, leg.quantity)
+             for q, leg in zip(candidate.quotes, candidate.legs)]))
+
+    def fixture(self, settings=None):
+        settings = {**SETTINGS, "scan_depth": "Deep", **(settings or {})}
+        original = ScanJob._store_candidates
+        expected = {}
+        def observe(job, connection, candidates, criteria):
+            for candidate in candidates:
+                expected[self.result_id(candidate)] = candidate
+            return original(job, connection, candidates, criteria)
+        with patch.object(ScanJob, "_store_candidates", observe):
+            job = start_job(["XSP", "MRUT"], settings)
+            self.complete(job, BatchClosingClient(dense=True), max_models=64)
+        return job, expected
+
+    def legacy_reference(self, job, expected):
+        number = getattr(self, "reference_number", 0); self.reference_number = number+1
+        path = Path(self.directory.name)/f"legacy-reference-{number}.sqlite"
+        source, target = job._connect(), sqlite3.connect(path)
+        try: source.backup(target)
+        finally: source.close(); target.close()
+        reference = ScanJob(str(path), job.generation)
+        with reference._connect() as connection:
+            for row in connection.execute("SELECT id FROM results").fetchall():
+                connection.execute("UPDATE results SET payload=? WHERE id=?", (legacy_pack(expected[row[0]]), row[0]))
+            connection.execute("DROP TABLE IF EXISTS result_dictionaries")
+            connection.execute("DELETE FROM meta WHERE key LIKE 'result_codec_%'")
+        return reference
+
+    def all_results(self, job, **kwargs):
+        return [candidate for offset in range(0, job.result_count()+100, 100)
+                for candidate in job.query(offset=offset, **kwargs)]
+
+    def test_original_json_ids_columns_queries_rankings_and_exports_are_exact(self):
+        import zlib
+        job, expected = self.fixture()
+        reference = self.legacy_reference(job, expected)
+        with job._connect() as connection, reference._connect() as old:
+            codec = pop_lab_jobs._ResultCodec(job, connection)
+            rows = connection.execute("SELECT * FROM results ORDER BY id").fetchall()
+            original = old.execute("SELECT * FROM results ORDER BY id").fetchall()
+            self.assertGreater(len(rows), 100)
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM result_dictionaries").fetchone()[0], 4)
+            for row, legacy in zip(rows, original):
+                self.assertEqual(tuple(row)[:10]+tuple(row)[11:], tuple(legacy)[:10]+tuple(legacy)[11:])
+                self.assertTrue(row["payload"].startswith(pop_lab_jobs._RESULT_CODEC_MAGIC))
+                raw = codec.json(row["payload"], (row["symbol"], row["expiry"]))
+                self.assertEqual(raw, zlib.decompress(legacy_pack(expected[row["id"]])))
+                self.assertEqual(codec.unpack(row["payload"], (row["symbol"], row["expiry"])), expected[row["id"]])
+            for table, order in (("units", "symbol,expiry"), ("diagnostics", "symbol,expiry,reason"), ("symbols", "symbol")):
+                self.assertEqual([tuple(row) for row in connection.execute(f"SELECT * FROM {table} ORDER BY {order}")],
+                                 [tuple(row) for row in old.execute(f"SELECT * FROM {table} ORDER BY {order}")])
+        self.assertEqual(job.summary(), reference.summary())
+        self.assertEqual(job.result_options(), reference.result_options())
+        for grouped in (False, True):
+            for filters in ({}, {"symbol": "XSP"}, {"symbol": "MRUT", "strategy": "Long straddle"}):
+                self.assertEqual(job.result_count(grouped=grouped, **filters), reference.result_count(grouped=grouped, **filters))
+                for offset in (0, 31, 100):
+                    self.assertEqual(job.query(grouped=grouped, limit=31, offset=offset, **filters), reference.query(grouped=grouped, limit=31, offset=offset, **filters))
+        self.assertEqual(list(job.iter_candidate_json()), list(reference.iter_candidate_json()))
+
+
+    def test_mixed_legacy_new_rows_and_legacy_near_matches_keep_original_exports(self):
+        job, expected = self.fixture()
+        original_export = list(job.iter_candidate_json())
+        with job._connect() as connection:
+            rows = connection.execute("SELECT id FROM results ORDER BY id").fetchall()
+            for row in rows[::2]:
+                connection.execute("UPDATE results SET payload=? WHERE id=?", (legacy_pack(expected[row[0]]), row[0]))
+            marked = sum(row[0].startswith(pop_lab_jobs._RESULT_CODEC_MAGIC) for row in connection.execute("SELECT payload FROM results"))
+            self.assertGreater(marked, 0); self.assertLess(marked, len(rows))
+        self.assertEqual(list(job.iter_candidate_json()), original_export)
+        self.assertEqual({identity(candidate) for candidate in self.all_results(job)}, {identity(candidate) for candidate in expected.values()})
+        near, _ = self.fixture({"min_pop": 99})
+        with near._connect() as connection:
+            rows = connection.execute("SELECT payload FROM results WHERE qualified=0").fetchall()
+            self.assertTrue(rows)
+            self.assertTrue(all(not row[0].startswith(pop_lab_jobs._RESULT_CODEC_MAGIC) for row in rows))
+            self.assertEqual(len(near.query(qualified=False)), len(rows))
+
+    def test_quick_to_deep_preserves_dictionary_origin_payloads_and_original_models(self):
+        quick, _ = self.fixture({"scan_depth": "Quick"})
+        with quick._connect() as connection:
+            payloads = {row["id"]: row["payload"] for row in connection.execute("SELECT id,payload FROM results")}
+            dictionaries = [tuple(row) for row in connection.execute("SELECT * FROM result_dictionaries ORDER BY symbol,expiry")]
+        expected = self.all_results(quick)
+        deep = start_job(["XSP", "MRUT"], {**SETTINGS, "scan_depth": "Deep"}, previous=quick)
+        self.assertNotEqual(deep.generation, quick.generation)
+        self.assertEqual(self.all_results(deep), expected)
+        self.complete(deep, BatchClosingClient(dense=True), max_models=64)
+        with deep._connect() as connection:
+            current = {row["id"]: row["payload"] for row in connection.execute("SELECT id,payload FROM results")}
+            for key, value in payloads.items(): self.assertEqual(current[key], value)
+            stored = [tuple(row) for row in connection.execute("SELECT * FROM result_dictionaries ORDER BY symbol,expiry")]
+            self.assertTrue(all(row in stored for row in dictionaries))
+        self.assertTrue(set(map(identity, expected)) <= set(map(identity, self.all_results(deep))))
+
+
+    def test_result_reset_and_transaction_failure_clear_only_pending_codec_state(self):
+        job, _ = self.fixture()
+        settings = {**SETTINGS, "scan_depth": "Deep"}
+        replay = start_job(["XSP", "MRUT"], settings, previous=job)
+        with replay._connect() as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM result_dictionaries").fetchone()[0], 0)
+            self.assertFalse(connection.execute("SELECT key FROM meta WHERE key LIKE 'result_codec_%'").fetchall())
+            connection.execute("CREATE TRIGGER codec_abort BEFORE INSERT ON results BEGIN SELECT RAISE(ABORT,'forced codec rollback');END")
+        before = self.logical_database(replay)
+        class Forbidden:
+            def __getattr__(self, name): raise AssertionError("Cached codec replay must not read a broker")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "forced codec rollback"):
+            replay.advance(Forbidden(), max_reads=0, max_models=64, now=NOW)
+        self.assertEqual(self.logical_database(replay), before)
+        with replay._connect() as connection:
+            connection.execute("DROP TRIGGER codec_abort")
+        self.complete(replay, Forbidden(), max_reads=0, max_models=64)
+        self.assertGreater(replay.result_count(), 100)
+        refreshed = start_job(["XSP", "MRUT"], settings, previous=replay, refresh=True)
+        with refreshed._connect() as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM result_dictionaries").fetchone()[0], 0)
+            self.assertFalse(connection.execute("SELECT key FROM meta WHERE key LIKE 'result_codec_%'").fetchall())
+
+
+    def test_missing_malformed_and_changed_dictionary_metadata_fail_closed(self):
+        import zlib
+        cases = ("missing_table", "missing_row", "origin", "signature", "source", "valuation", "dictionary_bytes", "dictionary_truncated", "extra_context")
+        for fault in cases:
+            with self.subTest(fault=fault):
+                job, _ = self.fixture()
+                candidate = job.query()[0]; row_id = self.result_id(candidate)
+                with job._connect() as connection:
+                    row = connection.execute("SELECT * FROM result_dictionaries WHERE symbol=? AND expiry=?", (candidate.symbol, candidate.expiry.isoformat())).fetchone()
+                    if fault == "missing_table": connection.execute("DROP TABLE result_dictionaries")
+                    elif fault == "missing_row": connection.execute("DELETE FROM result_dictionaries WHERE identity=?", (row["identity"],))
+                    elif fault == "origin": job._set(connection, "result_codec_generation", "f"*32)
+                    elif fault == "signature": job._set(connection, "result_codec_signature", "f"*64)
+                    elif fault == "source":
+                        unit = candidate.symbol, candidate.expiry.isoformat()
+                        original = connection.execute("SELECT source FROM units WHERE symbol=? AND expiry=?", unit).fetchone()[0]
+                        connection.execute("UPDATE units SET source=? WHERE symbol=? AND expiry=?", (original+b"\0", *unit))
+                    elif fault == "valuation": connection.execute("UPDATE units SET valuation=? WHERE symbol=? AND expiry=?", ((NOW+timedelta(seconds=1)).isoformat(), candidate.symbol, candidate.expiry.isoformat()))
+                    elif fault == "dictionary_bytes":
+                        raw = zlib.decompress(row["payload"]); raw = bytes([raw[0]^1])+raw[1:]
+                        connection.execute("UPDATE result_dictionaries SET payload=? WHERE identity=?", (zlib.compress(raw,3), row["identity"]))
+                    elif fault == "dictionary_truncated": connection.execute("UPDATE result_dictionaries SET payload=? WHERE identity=?", (row["payload"][:-1], row["identity"]))
+                    else:
+                        context = json.loads(row["context"]); context["unexpected"] = True
+                        connection.execute("UPDATE result_dictionaries SET context=? WHERE identity=?", (json.dumps(context).encode(), row["identity"]))
+                for operation in (lambda: job.query(), lambda: list(job.iter_candidate_json())):
+                    with self.assertRaises((ValueError, zlib.error)): operation()
+
+    def test_dictionary_from_another_job_or_unit_is_never_reused(self):
+        first, _ = self.fixture(); second, _ = self.fixture()
+        candidate = first.query()[0]; unit = candidate.symbol, candidate.expiry.isoformat()
+        with first._connect() as connection, second._connect() as other:
+            payload = connection.execute("SELECT payload FROM results WHERE id=?", (self.result_id(candidate),)).fetchone()[0]
+            codec = pop_lab_jobs._ResultCodec(first, connection)
+            self.assertEqual(codec.unpack(payload, unit), candidate)
+            with self.assertRaises(ValueError): codec.json(payload, ("FOREIGN", unit[1]))
+            foreign = other.execute("SELECT * FROM result_dictionaries WHERE symbol=? AND expiry=?", unit).fetchone()
+            foreign_payload = other.execute("SELECT payload FROM results WHERE id=?", (self.result_id(candidate),)).fetchone()[0]
+            connection.execute("DELETE FROM result_dictionaries WHERE symbol=? AND expiry=?", unit)
+            connection.execute("INSERT INTO result_dictionaries VALUES (?,?,?,?,?)", tuple(foreign))
+            with self.assertRaises(ValueError): pop_lab_jobs._ResultCodec(first, connection).json(foreign_payload, unit)
+
+
+    def test_malformed_result_headers_streams_and_declared_lengths_fail_closed(self):
+        import zlib
+        job, _ = self.fixture(); candidate = job.query()[0]
+        with job._connect() as connection:
+            payload = connection.execute("SELECT payload FROM results WHERE id=?", (self.result_id(candidate),)).fetchone()[0]
+            prefix = len(pop_lab_jobs._RESULT_CODEC_MAGIC)+32
+            body = prefix+pop_lab_jobs._RESULT_CODEC_HEADER.size
+            size, digest = pop_lab_jobs._RESULT_CODEC_HEADER.unpack_from(payload, prefix)
+            variants = (payload[:body-1], payload[:8]+bytes(32)+payload[prefix:],
+                payload[:prefix]+pop_lab_jobs._RESULT_CODEC_HEADER.pack(0,digest)+payload[body:],
+                payload[:prefix]+pop_lab_jobs._RESULT_CODEC_HEADER.pack(2,digest)+payload[body:],
+                payload[:prefix]+pop_lab_jobs._RESULT_CODEC_HEADER.pack(size,bytes(32))+payload[body:],
+                payload[:-1], payload+b"trailing", payload[:-1]+bytes([payload[-1]^1]))
+            codec = pop_lab_jobs._ResultCodec(job, connection)
+            for malformed in variants:
+                with self.assertRaises((ValueError, zlib.error)): codec.json(malformed, (candidate.symbol,candidate.expiry.isoformat()))
+                self.assertEqual(codec.unpack(payload,(candidate.symbol,candidate.expiry.isoformat())), candidate)
+        limits = []
+        class Decoder:
+            def __init__(self, decoder): self.decoder = decoder
+            def copy(self): return Decoder(self.decoder.copy())
+            def decompress(self, packed, maximum):
+                limits.append(maximum)
+                value = self.decoder.decompress(packed, maximum)
+                return value
+            @property
+            def eof(self): return self.decoder.eof
+            @property
+            def unused_data(self): return self.decoder.unused_data
+            @property
+            def unconsumed_tail(self): return self.decoder.unconsumed_tail
+        with self.assertRaises(ValueError):
+            pop_lab_jobs._ResultCodec._inflate(zlib.compress(b"large expansion"*100000), 1, Decoder(zlib.decompressobj()))
+        self.assertEqual(limits, [2])
 
 
 if __name__ == "__main__":
