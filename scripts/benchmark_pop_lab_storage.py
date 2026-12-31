@@ -36,6 +36,10 @@ def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
 
+def provider_base64(value):
+    return base64.b64decode(value.translate(str.maketrans("", "", " \t\r\n")), validate=True)
+
+
 def identity():
     if (os.environ.get("GITHUB_ACTIONS") != "true"
             or os.environ.get("GITHUB_REPOSITORY") != REPOSITORY
@@ -223,7 +227,7 @@ def verify(store, transport, paths):
         if entry.get("sha") != written["oid"]:
             raise RuntimeError("Pinned synthetic path identity mismatch")
         blob = store._json(store._api("GET", "/git/blobs/" + written["oid"]))
-        encrypted = base64.b64decode(blob["content"], validate=True)
+        encrypted = provider_base64(blob["content"])
         if (blob.get("sha") != written["oid"] or len(encrypted) != written["bytes"]
                 or hashlib.sha256(encrypted).hexdigest() != written["cipher_sha"]
                 or hashlib.sha1(b"blob " + str(len(encrypted)).encode() + b"\0" + encrypted).hexdigest() != written["oid"]):
@@ -234,11 +238,12 @@ def verify(store, transport, paths):
             raise RuntimeError("Synthetic raw document mismatch")
 
 
-def benchmark(store, transport, scratch, results):
+def benchmark(store, transport, scratch, metrics):
     cases = [("contents-small", 65536, None), ("batch-small", 65536, 16),
              ("contents-before", 4 * 1024 * 1024, None), ("batch-16", 4 * 1024 * 1024, 16),
              ("batch-24", 4 * 1024 * 1024, 24), ("contents-after", 4 * 1024 * 1024, None)]
     for name, size, cap in cases:
+        metrics["phase"] = name + ":generation"
         started = time.monotonic()
         objects, paths = [], []
         for _ in range(2):
@@ -252,12 +257,14 @@ def benchmark(store, transport, scratch, results):
             objects.append((raw, fields)); paths.append(path)
         generated = time.monotonic()
         first = len(transport.calls)
+        metrics["phase"] = name + ":publication"
         context = store._checkpoint_object_batch(scratch, max_body_bytes=cap * 1024 * 1024) if cap else nullcontext()
         with context:
             for raw, fields in objects:
                 store._ensure_page_object(raw, PREFIX, FORMAT, **fields)
         published = time.monotonic()
         publication_calls = transport.calls[first:]
+        metrics["phase"] = name + ":independent_verification"
         verify(store, transport, paths)
         finished = time.monotonic()
         row = {"case": name, "body_cap_mib": cap, "objects": 2,
@@ -268,7 +275,7 @@ def benchmark(store, transport, scratch, results):
                "verified_seconds": finished - generated, "http_calls": publication_calls,
                "branch_commits": sum(item.get("commit_confirmed", False) for item in publication_calls),
                "exact_ciphertext_git_path_raw_checks": True}
-        results.append(row)
+        metrics["cases"].append(row)
         print(json.dumps({key: value for key, value in row.items() if key != "http_calls"}), flush=True)
 
 
@@ -296,7 +303,7 @@ def main():
         metrics_path.write_text(json.dumps(metrics, indent=2) + "\n")
         session.close()
         return int(not metrics["cleanup_verified"])
-    metrics = {"synthetic": True, "live_data_writes": False, "source_commit": os.environ["GITHUB_SHA"],
+    metrics = {"synthetic": True, "live_data_writes": False, "source_commit": os.environ["GITHUB_SHA"], "phase": "branch_preflight",
                "http_counts_exclude_git_protocol_readback": True, "cases": []}
     failed = False
     try:
@@ -307,6 +314,7 @@ def main():
             raise RuntimeError("Live data head was not pinned")
         marker = folder / "owner.json"
         owner_marker(folder, branch, base, "intent")
+        metrics["phase"] = "temporary_ref_creation"
         created = store._api("POST", "/git/refs", json={"ref": "refs/heads/" + branch, "sha": base})
         if created.status_code != 201:
             marker.unlink()
@@ -314,12 +322,13 @@ def main():
         owner_marker(folder, branch, base, "created")
         with tempfile.TemporaryDirectory(prefix="pop-storage-synthetic-") as temporary:
             scratch = Path(temporary) / "snapshot.sqlite"; scratch.touch()
-            benchmark(store, transport, scratch, metrics["cases"])
+            benchmark(store, transport, scratch, metrics)
         metrics["status"] = "passed"
+        metrics["phase"] = "complete"
     except Exception as exc:
         failed = True
         metrics.update(status="failed", error_type=type(exc).__name__)
-        print("Synthetic storage benchmark failed (" + type(exc).__name__ + ")", flush=True)
+        print("Synthetic storage benchmark failed (" + type(exc).__name__ + ") // phase=" + metrics["phase"], flush=True)
     finally:
         try:
             metrics["cleanup_verified"] = cleanup(store, branch, folder)

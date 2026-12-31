@@ -3,6 +3,10 @@ name: Isolated P.O.P storage benchmark
 on:
   push:
     branches: [codex/pop-batch-checkpoints-20261231]
+    paths:
+      - src/pop_lab_background.py
+      - scripts/benchmark_pop_lab_storage.py
+      - .github/workflows/pop-lab-storage-benchmark.yml
   workflow_dispatch:
 
 permissions:
