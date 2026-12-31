@@ -15,6 +15,7 @@ import math
 from heapq import nsmallest
 from pathlib import Path
 import sqlite3
+import struct
 import shutil
 import tempfile
 import threading
@@ -38,6 +39,9 @@ _LOCKS: dict[str, threading.RLock] = {}
 _LOCKS_GUARD = threading.Lock()
 _NEAR_LIMIT = 100
 _QUICK_ATTEMPTS = 128
+_RESULT_CODEC_MAGIC = b"POPRZD1\0"
+_RESULT_CODEC_HEADER = struct.Struct(">Q32s")
+_RESULT_DICTIONARY_BYTES = 32768
 _PRESENTATION_SETTINGS = frozenset({"auto_refresh", "refresh_seconds", "credit_target",
                                     "debit_target", "max_contracts"})
 
@@ -117,6 +121,164 @@ def _unpack(value: bytes) -> Any:
 def _key(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
                                      default=str).encode()).hexdigest()
+
+
+class _ResultCodec:
+    """Lossless result-only streams; dictionaries belong to this job's frozen units."""
+
+    def __init__(self, job, connection):
+        self.job, self.connection = job, connection
+        self.context = None
+        self.dictionaries, self.units, self.sources = {}, {}, {}
+        self.table = None
+
+    def _table(self, write=False):
+        if self.table is None:
+            self.table = self.connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='result_dictionaries'").fetchone() is not None
+        if not self.table and write:
+            if not self.connection.in_transaction:
+                self.connection.execute("BEGIN")
+            self.connection.execute("""CREATE TABLE result_dictionaries(
+                symbol TEXT NOT NULL,expiry TEXT NOT NULL,identity TEXT NOT NULL UNIQUE,
+                context BLOB NOT NULL,payload BLOB NOT NULL,PRIMARY KEY(symbol,expiry))""")
+            self.table = True
+        return self.table
+
+    def _context(self, write=False):
+        if self.context is None:
+            if self.job._meta(self.connection, "generation") != self.job.generation:
+                raise ValueError("Scan has been replaced")
+            origin = self.job._meta(self.connection, "result_codec_generation")
+            if origin is None and write:
+                origin = self.job.generation
+                self.job._set(self.connection, "result_codec_generation", origin)
+            signature = self.job._meta(self.connection, "signature")
+            origin_signature = self.job._meta(self.connection, "result_codec_signature")
+            if origin_signature is None and write:
+                origin_signature = signature
+                self.job._set(self.connection, "result_codec_signature", origin_signature)
+            if (not isinstance(origin, str) or len(origin) != 32 or any(c not in "0123456789abcdef" for c in origin)
+                    or not isinstance(signature, str) or len(signature) != 64 or any(c not in "0123456789abcdef" for c in signature)
+                    or not isinstance(origin_signature, str) or len(origin_signature) != 64
+                    or any(c not in "0123456789abcdef" for c in origin_signature)):
+                raise ValueError("Result dictionary job identity is invalid")
+            if origin_signature != signature:
+                settings = self.job._meta(self.connection, "settings")
+                symbols = [row[0] for row in self.connection.execute("SELECT symbol FROM symbols ORDER BY rank")]
+                if (not isinstance(settings, dict) or self.job._meta(self.connection, "depth") != "Deep"
+                        or origin_signature != job_signature(symbols, {**settings, "scan_depth": "Quick"})
+                        or signature != job_signature(symbols, {**settings, "scan_depth": "Deep"})):
+                    raise ValueError("Result dictionary criteria have changed")
+            self.context = origin, origin_signature
+        return self.context
+
+    def _source(self, unit):
+        if unit in self.sources:
+            return self.sources[unit], None
+        row = self.connection.execute("SELECT source,valuation FROM units WHERE symbol=? AND expiry=?", unit).fetchone()
+        if row is None or not isinstance(row[0], bytes) or not isinstance(row[1], str):
+            return None
+        identity = _key((hashlib.sha256(row[0]).hexdigest(), row[1]))
+        self.sources[unit] = identity
+        return identity, row[0]
+
+    @staticmethod
+    def _inflate(payload, size, prepared=None):
+        if not isinstance(payload, bytes):
+            raise ValueError("Result compressed data is invalid")
+        decoder = prepared.copy() if prepared is not None else zlib.decompressobj()
+        raw = decoder.decompress(payload, size+1)
+        if len(raw) != size or not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
+            raise ValueError("Result compressed data failed integrity validation")
+        return raw
+
+    def _load(self, row, unit):
+        identity = row["identity"]
+        if identity not in self.dictionaries:
+            encoded = row["context"]
+            if not isinstance(encoded, bytes):
+                raise ValueError("Result dictionary identity is invalid")
+            value = json.loads(encoded)
+            origin, signature = self._context()
+            source = self._source(unit)
+            if (not isinstance(value, dict) or set(value) != {"version", "generation", "signature", "symbol", "expiry", "source", "dictionary", "bytes"}
+                    or type(value["version"]) is not int or value["version"] != 1 or value["generation"] != origin
+                    or value["signature"] != signature or (value["symbol"], value["expiry"]) != unit
+                    or (row["symbol"], row["expiry"]) != unit or source is None or value["source"] != source[0]
+                    or type(value["bytes"]) is not int or not 0 < value["bytes"] <= _RESULT_DICTIONARY_BYTES
+                    or not isinstance(value["dictionary"], str) or len(value["dictionary"]) != 64
+                    or _key(value) != identity):
+                raise ValueError("Result dictionary identity does not match this frozen unit")
+            raw = self._inflate(row["payload"], value["bytes"])
+            if hashlib.sha256(raw).hexdigest() != value["dictionary"]:
+                raise ValueError("Result dictionary failed integrity validation")
+            self.dictionaries[identity] = [value, raw, None, None]
+        value = self.dictionaries[identity]
+        if (value[0]["symbol"], value[0]["expiry"]) != unit:
+            raise ValueError("Result dictionary belongs to another unit")
+        self.units[unit] = identity
+        return identity, value
+
+    def pack(self, candidate, *, encode_memo=None):
+        raw = json.dumps(_encode(candidate, encode_memo), separators=(",", ":"), allow_nan=False).encode()
+        unit = candidate.symbol, candidate.expiry.isoformat()
+        identity = self.units.get(unit)
+        if identity is not None:
+            value = self.dictionaries[identity]
+        else:
+            row = (self.connection.execute("SELECT * FROM result_dictionaries WHERE symbol=? AND expiry=?", unit).fetchone()
+                   if self._table() else None)
+            if row is None:
+                source = self._source(unit)
+                if source is None:
+                    return zlib.compress(raw, 3)
+                self._table(write=True)
+                origin, signature = self._context(write=True)
+                dictionary = (zlib.decompress(source[1])+raw)[-_RESULT_DICTIONARY_BYTES:]
+                context = dict(version=1, generation=origin, signature=signature, symbol=unit[0], expiry=unit[1],
+                               source=source[0], dictionary=hashlib.sha256(dictionary).hexdigest(), bytes=len(dictionary))
+                identity = _key(context)
+                encoded = json.dumps(context, sort_keys=True, separators=(",", ":")).encode()
+                self.connection.execute("INSERT INTO result_dictionaries VALUES (?,?,?,?,?)",
+                                        (*unit, identity, encoded, zlib.compress(dictionary, 3)))
+                self.units[unit] = identity
+                value = self.dictionaries[identity] = [context, dictionary, None, None]
+            else:
+                identity, value = self._load(row, unit)
+        if value[2] is None:
+            value[2] = zlib.compressobj(level=3, zdict=value[1])
+        compressor = value[2].copy()
+        packed = compressor.compress(raw)+compressor.flush()
+        return (_RESULT_CODEC_MAGIC+bytes.fromhex(identity)+_RESULT_CODEC_HEADER.pack(len(raw), hashlib.sha256(raw).digest())+packed)
+
+    def json(self, payload, unit):
+        if not payload.startswith(_RESULT_CODEC_MAGIC):
+            return zlib.decompress(payload)
+        offset = len(_RESULT_CODEC_MAGIC)
+        if len(payload) <= offset+32+_RESULT_CODEC_HEADER.size or not self._table():
+            raise ValueError("Result dictionary record is invalid")
+        identity = payload[offset:offset+32].hex()
+        if identity in self.dictionaries:
+            value = self.dictionaries[identity]
+            if (value[0]["symbol"], value[0]["expiry"]) != unit:
+                raise ValueError("Result dictionary belongs to another unit")
+        else:
+            row = self.connection.execute("SELECT * FROM result_dictionaries WHERE identity=?", (identity,)).fetchone()
+            if row is None:
+                raise ValueError("Result dictionary is missing")
+            _, value = self._load(row, unit)
+        size, digest = _RESULT_CODEC_HEADER.unpack_from(payload, offset+32)
+        if size == 0:
+            raise ValueError("Result JSON size is invalid")
+        if value[3] is None:
+            value[3] = zlib.decompressobj(zdict=value[1])
+        raw = self._inflate(payload[offset+32+_RESULT_CODEC_HEADER.size:], size, value[3])
+        if hashlib.sha256(raw).digest() != digest:
+            raise ValueError("Result JSON failed integrity validation")
+        return raw
+
+    def unpack(self, payload, unit):
+        return _decode(json.loads(self.json(payload, unit)))
 
 
 def _lock(path: str) -> threading.RLock:
@@ -229,6 +391,9 @@ def _clear_results(connection: sqlite3.Connection) -> None:
     # DELETE without row triggers retains SQLite's fast whole-table reset.
     _drop_result_totals(connection)
     connection.execute("DELETE FROM results")
+    if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='result_dictionaries'").fetchone():
+        connection.execute("DELETE FROM result_dictionaries")
+    connection.execute("DELETE FROM meta WHERE key IN ('result_codec_generation','result_codec_signature')")
     _ensure_result_totals(connection)
 
 
@@ -368,12 +533,13 @@ class ScanJob:
                     FROM results WHERE {where}), page AS (
                     SELECT id,score,failure_count FROM ranked WHERE position=1
                     ORDER BY {order} LIMIT ? OFFSET ?)
-                    SELECT results.payload FROM page JOIN results ON results.id=page.id
+                    SELECT results.payload,results.symbol,results.expiry FROM page JOIN results ON results.id=page.id
                     ORDER BY {page_order}"""
             else:
-                sql = f"SELECT payload FROM results WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?"
+                sql = f"SELECT payload,symbol,expiry FROM results WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?"
             rows = connection.execute(sql, (*parameters, limit, max(0, int(offset)))).fetchall()
-            return [_unpack(row[0]) for row in rows]
+            codec = _ResultCodec(self, connection)
+            return [codec.unpack(row[0], (row[1], row[2])) for row in rows]
 
     @staticmethod
     def _result_filter(qualified: bool, symbol: str, strategy: str):
@@ -390,10 +556,11 @@ class ScanJob:
             if self._meta(connection, "generation") != self.generation:
                 return
             connection.execute("CREATE INDEX IF NOT EXISTS result_export_order ON results(qualified,score DESC,id)")
-            cursor = connection.execute("SELECT payload FROM results WHERE qualified=1 ORDER BY score DESC,id")
+            cursor = connection.execute("SELECT payload,symbol,expiry FROM results WHERE qualified=1 ORDER BY score DESC,id")
+            codec = _ResultCodec(self, connection)
             while rows := cursor.fetchmany(100):
                 for row in rows:
-                    yield zlib.decompress(row[0]).decode("utf-8")
+                    yield codec.json(row[0], (row[1], row[2])).decode("utf-8")
 
     def result_count(self, *, grouped: bool = False, symbol: str = "", strategy: str = "") -> int:
         with self._connect() as connection:
@@ -438,6 +605,7 @@ class ScanJob:
 
     def _store_candidates(self, connection: sqlite3.Connection, candidates, settings) -> None:
         records = []
+        codec = _ResultCodec(self, connection)
         # Share only immutable encoded leaves, and only for this work quantum.
         encode_memo = {}
         near = {row["id"]: (row["failure_count"], -row["score"], row["id"])
@@ -459,7 +627,8 @@ class ScanJob:
                 (identity, candidate.symbol, candidate.expiry.isoformat(), int(not reasons), candidate.score,
                  candidate.analysis.pop*100, rr if rr is not None and math.isfinite(rr) else None,
                  int(rr is not None and math.isinf(rr)), int(candidate.research_only), len(reasons),
-                 _pack(candidate, encode_memo=encode_memo), candidate.strategy, _pack(reasons)))
+                 codec.pack(candidate, encode_memo=encode_memo) if not reasons else _pack(candidate, encode_memo=encode_memo),
+                 candidate.strategy, _pack(reasons)))
         connection.execute("""DELETE FROM results WHERE id IN
             (SELECT id FROM results WHERE qualified=0 ORDER BY failure_count,score DESC,id LIMIT -1 OFFSET ?)""",
             (_NEAR_LIMIT,))
@@ -700,6 +869,8 @@ def start_job(symbols: list[str], settings: dict[str, Any], *, vault_key: str = 
             _drop_result_totals(connection)
             for table in ("symbols", "units", "results", "diagnostics", "meta"):
                 connection.execute(f"DELETE FROM {table}")
+            if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='result_dictionaries'").fetchone():
+                connection.execute("DELETE FROM result_dictionaries")
             _ensure_result_totals(connection)
             connection.executemany("INSERT INTO symbols(symbol,rank,status) VALUES (?,?,'PENDING')", enumerate_symbols(symbols))
         if depth == "Quick":
