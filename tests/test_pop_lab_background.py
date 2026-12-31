@@ -2689,5 +2689,438 @@ class PageCheckpointTests(unittest.TestCase):
         self.assertEqual(store.get_manifest(saved["job_id"])["checkpoint"], saved["checkpoint"])
 
 
+class BatchMemoryGitHub(MemoryGitHub):
+    """Atomic commits retain full snapshots and real Git ciphertext identities."""
+    def __init__(self):
+        super().__init__()
+        self.head = "0"*40
+        self.commits[self.head] = {}
+        self.graphql, self.mutations, self.events, self.behaviors = [], [], [], []
+        self.put_paths, self.put_sizes, self.get_paths = [], [], []
+        self.transform = None
+
+    @staticmethod
+    def blob(raw):
+        return hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw).hexdigest()
+
+    def view(self, identity, variables):
+        import base64
+        files = self.commits[identity]
+        value = {"oid": identity, "tree": {"oid": hashlib.sha1(_canonical(files)).hexdigest()}}
+        for key, name in variables.items():
+            if key.startswith("p") and key[1:].isdigit():
+                record = files.get(name)
+                raw = base64.b64decode(record["content"]) if record else None
+                value["f"+key[1:]] = None if raw is None else {
+                    "mode": 0o100644, "path": name, "object": {"oid": self.blob(raw), "byteSize": len(raw)}}
+        return value
+
+    def advance_head(self, files):
+        self.files = deepcopy(files)
+        self.head = hashlib.sha1(_canonical([self.head, len(self.events), len(self.graphql), self.files])).hexdigest()
+        self.commits[self.head] = deepcopy(self.files)
+        return self.head
+
+    def request(self, method, url, **kwargs):
+        import base64
+        if url == "https://api.github.com/graphql":
+            return self.graphql_request(kwargs["json"])
+        response = super().request(method, url, **kwargs)
+        suffix = url.split("/Screeners", 1)[1]
+        if suffix.startswith("/contents/"):
+            path = suffix[len("/contents/"):]
+            if method == "PUT" and response.status_code == 201:
+                self.head = response.payload["commit"]["sha"]
+                self.events.append(("put", path)); self.put_paths.append(path)
+                self.put_sizes.append(len(_canonical(kwargs["json"])))
+            elif method == "GET": self.get_paths.append(path)
+        return response
+
+    def graphql_request(self, body):
+        import base64
+        self.graphql.append(deepcopy(body)); variables = body["variables"]
+        if "input" not in variables:
+            response = {"data": {"repository": {"ref": {"target": self.view(self.head, variables)}}}}
+        else:
+            self.mutations.append(deepcopy(body))
+            action = self.behaviors.pop(0) if self.behaviors else None
+            if action == "timeout_before": raise requests.Timeout("private transport details")
+            if action == "denied_http": return Response(403, {"message": "Resource not accessible by integration"})
+            if action == "denied_graphql":
+                return Response(200, {"errors": [{"type": "FORBIDDEN", "message": "private transport details"}], "data": {"createCommitOnBranch": None}})
+            if action == "stale":
+                self.advance_head({**self.files, "unrelated.txt": {"content": base64.b64encode(b"concurrent").decode(), "encoding": "base64"}})
+            data = variables["input"]
+            assert data["branch"] == {"repositoryNameWithOwner": "G-enterpriseGroup/Screeners", "branchName": "pop-lab-data"}
+            if data["expectedHeadOid"] != self.head:
+                return Response(200, {"errors": [{"type": "STALE_DATA", "path": ["createCommitOnBranch"]}], "data": {"createCommitOnBranch": None}})
+            parent, files = self.head, deepcopy(self.files)
+            additions = data["fileChanges"]["additions"]
+            assert len({item["path"] for item in additions}) == len(additions)
+            for item in additions:
+                assert item["path"] not in files, "Immutable paths must never be overwritten"
+                raw = base64.b64decode(item["contents"], validate=True)
+                files[item["path"]] = {"encoding": "base64", "content": item["contents"], "sha": self.blob(raw)}
+            identity = self.advance_head(files)
+            self.events.append(("batch", tuple(item["path"] for item in additions)))
+            commit = {**self.view(identity, variables), "parents": {"nodes": [{"oid": parent}]}, "signature": {"isValid": True, "state": "VALID"}}
+            response = {"data": {"createCommitOnBranch": {"commit": commit}}}
+            if action == "timeout_after": raise requests.Timeout("private transport details")
+        if self.transform: response = self.transform(deepcopy(response), body)
+        return Response(200, response)
+
+
+class BatchCheckpointTests(unittest.TestCase):
+    GitHub = BatchMemoryGitHub
+    setUp = CheckpointStorageTests.setUp
+    track = CheckpointStorageTests.track
+    digest = staticmethod(CheckpointStorageTests.digest)
+    PACK_PREFIX = PageCheckpointTests.PACK_PREFIX
+    INDEX_PREFIX = PageCheckpointTests.INDEX_PREFIX
+    keep_state = PageCheckpointTests.keep_state
+    legacy_source = PageCheckpointTests.legacy_source
+    page_source = PageCheckpointTests.page_source
+    page_save = PageCheckpointTests.page_save
+    page_descriptor = staticmethod(PageCheckpointTests.page_descriptor)
+    oracle = PageCheckpointTests.oracle
+    assert_restored_exact = PageCheckpointTests.assert_restored_exact
+    advance_captured = staticmethod(PageCheckpointTests.advance_captured)
+
+    def page_store(self):
+        return BackgroundStore(self.store.config, self.http, page_checkpoint_writes=True, batch_checkpoint_writes=True)
+
+    @contextmanager
+    def transport(self, store, *, corrupt=False):
+        import base64
+        @contextmanager
+        def batch(plan, names, path):
+            snapshot = self.http.commits[plan["commit"]]
+            self.assertEqual(plan["tree"], self.http.view(plan["commit"], {})["tree"]["oid"])
+            def read(name):
+                self.assertIn(name, names)
+                raw = base64.b64decode(snapshot[name]["content"], validate=True)
+                self.assertEqual(plan["objects"][name], (self.http.blob(raw), len(raw)))
+                self.http.events.append(("verified-read", name, plan["commit"]))
+                return (raw[:-1]+bytes([raw[-1]^1]) if corrupt else raw), plan["objects"][name][0]
+            yield read
+        with patch.object(store, "_checkpoint_git", return_value="synthetic-git"), patch.object(store, "_checkpoint_bulk_batch", side_effect=batch), patch("src.pop_lab_background.time.sleep"):
+            yield
+
+    def snapshot(self):
+        path = Path(self.directory.name)/"capture.sqlite"
+        path.write_bytes(b"synthetic immutable capture")
+        return path
+
+    def queue(self, store, number):
+        raw = _canonical([[1, number, 0, 0]])
+        digest = store._ensure_page_object(raw, self.INDEX_PREFIX, "pop-lab-sqlite-page-index-v1", items=1)
+        return self.INDEX_PREFIX+digest+".enc", raw
+
+    def test_default_constructor_and_fork_preserve_batch_opt_in(self):
+        self.assertFalse(self.store.batch_checkpoint_writes)
+        store = self.page_store(); other = store.fork_for_checkpoint(session=self.http)
+        self.assertTrue(other.batch_checkpoint_writes)
+        self.assertTrue(other.page_checkpoint_writes)
+        self.assertIs(other._http_gate, store._http_gate)
+        self.assertFalse(hasattr(other, "_checkpoint_write_batch"))
+
+    def test_multiple_bounded_commits_preserve_exact_legacy_ciphertext_and_readback(self):
+        import base64
+        store, expected = self.page_store(), {}
+        with self.transport(store), patch("src.pop_lab_background._CHECKPOINT_BATCH_FILES", 2):
+            with store._checkpoint_object_batch(self.snapshot(), max_body_bytes=100_000):
+                for number in range(7):
+                    name, raw = self.queue(store, number); expected[name] = raw
+                    self.queue(store, number)
+        self.assertEqual(len(self.http.mutations), 4)
+        self.assertEqual(sorted(len(body["variables"]["input"]["fileChanges"]["additions"]) for body in self.http.mutations), [1, 2, 2, 2])
+        for body in self.http.mutations:
+            self.assertLessEqual(len(json.dumps(body, allow_nan=False).encode()), 100_000)
+            for item in body["variables"]["input"]["fileChanges"]["additions"]:
+                encrypted = base64.b64decode(item["contents"], validate=True)
+                document = store._decrypt_document(item["path"], encrypted)
+                self.assertEqual(store._decode_page_object(document, document["sha256"], document["bytes"], document["format"]), expected[item["path"]])
+                self.assertEqual(store.load_document(item["path"]), document)
+        self.assertCountEqual([event[1] for event in self.http.events if event[0] == "verified-read"], expected)
+        self.assertFalse(self.http.put_paths)
+        self.assertFalse(hasattr(store, "_checkpoint_write_batch"))
+
+    def test_page_digest_and_buffered_reader_keep_all_standard_hash_bytes(self):
+        import io
+        from src.pop_lab_background import _checkpoint_buffered_pages, _checkpoint_page_digest
+        for length in (0, 1, 2047, 2048, 4095, 4096, 4097, 8192):
+            for raw in (b"\0"*length, os.urandom(length)):
+                self.assertEqual(_checkpoint_page_digest(raw), hashlib.sha256(raw).digest())
+        raw = os.urandom(4*1024*1024+4096+37)
+        pages = list(_checkpoint_buffered_pages(io.BytesIO(raw)))
+        self.assertEqual(b"".join(pages), raw)
+        self.assertTrue(all(len(page) == 4096 for page in pages[:-1]))
+        self.assertEqual(len(pages[-1]), 37)
+
+    def test_wire_body_limit_splits_every_object_without_total_coverage_limit(self):
+        store, path = self.page_store(), self.snapshot()
+        with self.transport(store):
+            with store._checkpoint_object_batch(path):
+                self.queue(store, 0); self.queue(store, 1)
+                limit = len(json.dumps(store._checkpoint_batch_body(list(store._checkpoint_write_batch["entries"].values()), "0"*40), allow_nan=False).encode())-1
+        self.http.advance_head({}); self.http.mutations.clear()
+        with self.transport(store), store._checkpoint_object_batch(path, max_body_bytes=limit):
+            for number in range(5): self.queue(store, number)
+        self.assertEqual(len(self.http.mutations), 5)
+        self.assertTrue(all(len(json.dumps(body, allow_nan=False).encode()) <= limit for body in self.http.mutations))
+
+    def test_stale_expected_head_rebases_without_overwriting_concurrent_content(self):
+        store = self.page_store(); self.http.behaviors = ["stale"]
+        with self.transport(store), store._checkpoint_object_batch(self.snapshot()):
+            expected = [self.queue(store, number)[0] for number in range(3)]
+        self.assertEqual(len(self.http.mutations), 2)
+        heads = [body["variables"]["input"]["expectedHeadOid"] for body in self.http.mutations]
+        self.assertNotEqual(*heads)
+        self.assertIn("unrelated.txt", self.http.files)
+        self.assertTrue(all(name in self.http.files for name in expected))
+        self.assertFalse(self.http.put_paths)
+
+    def test_ambiguous_mutation_is_not_replayed_and_resume_reconciles_exact_objects(self):
+        for action in ("timeout_before", "timeout_after"):
+            with self.subTest(action=action):
+                self.http = self.GitHub(); store = self.page_store(); self.http.behaviors = [action]
+                with self.transport(store), self.assertRaisesRegex(BackgroundError, "confirmation is unavailable") as error:
+                    with store._checkpoint_object_batch(self.snapshot()): name, _ = self.queue(store, 9)
+                self.assertNotIn("private transport details", str(error.exception))
+                self.assertEqual(len(self.http.mutations), 1)
+                self.assertFalse(hasattr(store, "_checkpoint_write_batch"))
+                self.assertEqual(name in self.http.files, action == "timeout_after")
+                with self.transport(store), store._checkpoint_object_batch(self.snapshot()): self.queue(store, 9)
+                self.assertEqual(len(self.http.mutations), 1 if action == "timeout_after" else 2)
+                self.assertTrue(any(event[0] == "verified-read" and event[1] == name for event in self.http.events))
+                self.assertFalse(self.http.put_paths)
+
+    def test_existing_objects_require_semantic_identity_and_allow_recompression(self):
+        import base64
+        import zlib
+        store, path = self.page_store(), self.snapshot()
+        with self.transport(store), store._checkpoint_object_batch(path): name, raw = self.queue(store, 4)
+        document = store.load_document(name); document["content"] = base64.b64encode(zlib.compress(raw, 9)).decode()
+        store.save_document(name, document); count = len(self.http.mutations)
+        with self.transport(store), store._checkpoint_object_batch(path): self.queue(store, 4)
+        self.assertEqual(len(self.http.mutations), count)
+        store.save_document(name, {**document, "items": 2})
+        with self.transport(store), self.assertRaisesRegex(BackgroundError, "content address"):
+            with store._checkpoint_object_batch(path): self.queue(store, 4)
+        self.assertEqual(len(self.http.mutations), count)
+
+    def test_full_page_checkpoints_keep_exact_rows_cursors_summary_and_parent_order(self):
+        store, saved, job, _ = self.page_source()
+        for _ in range(2):
+            self.advance_captured(job); expected = self.oracle(job); begin = len(self.http.events)
+            with self.transport(store), patch("src.pop_lab_background._CHECKPOINT_PAGE_RAW_BYTES", 4200), patch("src.pop_lab_background._CHECKPOINT_BATCH_FILES", 3):
+                saved, descriptor = self.page_save(store, saved, job)
+            events = self.http.events[begin:]; parent = store._job_path(saved["job_id"], saved["checkpoint"])
+            position = next(i for i, event in enumerate(events) if event[:2] == ("put", parent))
+            self.assertTrue(any(event[0] == "batch" for event in events[:position]))
+            self.assertTrue(all(event[0] not in {"batch", "verified-read"} for event in events[position:]))
+            self.assert_restored_exact(BackgroundStore(store.config, self.http), saved, expected, descriptor)
+        puts, mutations, queries = len(self.http.put_paths), len(self.http.mutations), len(self.http.graphql)
+        with self.transport(store): saved, _ = self.page_save(store, saved, job, "unchanged exact capture")
+        self.assertEqual(len(self.http.mutations), mutations)
+        self.assertEqual(len(self.http.put_paths)-puts, 3)
+        self.assertEqual(len(self.http.graphql), queries)
+
+    def test_denials_and_bad_readback_preserve_parent_cache_and_full_local_job(self):
+        for behavior in ("denied_http", "denied_graphql", "bad_readback"):
+            with self.subTest(behavior=behavior):
+                self.http = self.GitHub(); self.store = BackgroundStore(self.store.config, self.http)
+                store, saved, job, _ = self.page_source(); self.advance_captured(job)
+                state = store._page_checkpoint_state; previous_map = self.digest(state.path); expected = self.oracle(job)
+                before = len(self.http.put_paths)
+                if behavior != "bad_readback": self.http.behaviors = [behavior]
+                with self.transport(store, corrupt=behavior == "bad_readback"), self.assertRaises(BackgroundError) as error:
+                    store.checkpoint(saved, job, "must remain uncommitted")
+                self.assertNotIn("private transport details", str(error.exception))
+                self.assertIs(store._page_checkpoint_state, state)
+                self.assertEqual(self.digest(state.path), previous_map)
+                self.assertEqual(self.oracle(job), expected)
+                self.assertEqual(store.get_manifest(saved["job_id"])["checkpoint"], saved["checkpoint"])
+                self.assertEqual(len(self.http.put_paths), before)
+                self.assertFalse(hasattr(store, "_checkpoint_write_batch"))
+
+
+    def test_stale_exhaustion_and_malformed_metadata_stop_before_fallback(self):
+        for behavior in ("stale", "missing_alias", "wrong_mode", "wrong_oid", "wrong_size", "wrong_path", "wrong_parent", "unsigned", "mixed_stale"):
+            with self.subTest(behavior=behavior):
+                self.http = self.GitHub(); store = self.page_store()
+                if behavior == "stale": self.http.behaviors = ["stale"]*4
+                else:
+                    def transform(value, body):
+                        if "input" in body["variables"]:
+                            commit = value["data"]["createCommitOnBranch"]["commit"]
+                            if behavior == "missing_alias": commit.pop("f0")
+                            elif behavior == "wrong_mode": commit["f0"]["mode"] = "100644"
+                            elif behavior == "wrong_oid": commit["f0"]["object"]["oid"] = "f"*40
+                            elif behavior == "wrong_size": commit["f0"]["object"]["byteSize"] += 1
+                            elif behavior == "wrong_path": commit["f0"]["path"] = "unrelated.txt"
+                            elif behavior == "wrong_parent": commit["parents"]["nodes"] = []
+                            elif behavior == "mixed_stale":
+                                return {"data": {"createCommitOnBranch": None}, "errors": [
+                                    {"type": "STALE_DATA", "path": ["createCommitOnBranch"]},
+                                    {"type": "FORBIDDEN", "path": ["createCommitOnBranch"]}]}
+                            else: commit["signature"]["isValid"] = False
+                        return value
+                    self.http.transform = transform
+                with self.transport(store), self.assertRaises(BackgroundError):
+                    with store._checkpoint_object_batch(self.snapshot()): self.queue(store, 3)
+                self.assertEqual(len(self.http.mutations), 4 if behavior == "stale" else 1)
+                self.assertFalse(self.http.put_paths)
+
+    def test_batch_preconditions_fail_before_network_and_nested_state_is_cleaned(self):
+        store, path = self.page_store(), self.snapshot()
+        for limit in (0, -1, True, 24*1024*1024+1):
+            with self.subTest(limit=limit), self.assertRaises(BackgroundError):
+                with store._checkpoint_object_batch(path, max_body_bytes=limit): self.fail("invalid limit entered")
+        with patch.object(store, "_checkpoint_git", return_value=None), self.assertRaises(BackgroundError):
+            with store._checkpoint_object_batch(path): self.fail("missing reader entered")
+        with self.transport(store), patch("src.pop_lab_background.shutil.disk_usage", return_value=SimpleNamespace(free=0)), self.assertRaises(BackgroundError):
+            with store._checkpoint_object_batch(path): self.fail("insufficient disk entered")
+        with self.transport(store), self.assertRaisesRegex(BackgroundError, "overlap"):
+            with store._checkpoint_object_batch(path):
+                with store._checkpoint_object_batch(path): self.fail("nested batch entered")
+        self.assertFalse(self.http.graphql)
+        self.assertFalse(hasattr(store, "_checkpoint_write_batch"))
+
+
+    def test_parent_conflict_keeps_prior_pointer_and_map_after_verified_child_batches(self):
+        store, saved, job, _ = self.page_source(); self.advance_captured(job)
+        state = store._page_checkpoint_state; old_map = self.digest(state.path); expected = self.oracle(job)
+        mutate = store._mutate_manifest
+        def replace_owner(job_id, transition):
+            mutate(job_id, lambda current: {**current, "lease": "another-owner"})
+            return mutate(job_id, transition)
+        with self.transport(store), patch.object(store, "_mutate_manifest", side_effect=replace_owner):
+            with self.assertRaisesRegex(BackgroundError, "generation was replaced"):
+                store.checkpoint(saved, job, "verified children cannot move pointer")
+        self.assertTrue(self.http.mutations)
+        self.assertTrue(any(event[0] == "verified-read" for event in self.http.events))
+        self.assertIs(store._page_checkpoint_state, state)
+        self.assertEqual(self.digest(state.path), old_map)
+        self.assertEqual(self.oracle(job), expected)
+        self.assertEqual(store.get_manifest(saved["job_id"])["checkpoint"], saved["checkpoint"])
+        mutate(saved["job_id"], lambda current: {**current, "lease": saved.get("lease")})
+        with self.transport(store): updated, descriptor = self.page_save(store, saved, job, "resume verified immutable children")
+        self.assert_restored_exact(BackgroundStore(store.config, self.http), updated, expected, descriptor)
+
+    def test_mixed_existing_objects_are_verified_before_only_missing_objects_commit(self):
+        store, path = self.page_store(), self.snapshot()
+        with self.transport(store), store._checkpoint_object_batch(path):
+            existing = [self.queue(store, number)[0] for number in range(2)]
+        begin = len(self.http.events)
+        with self.transport(store), store._checkpoint_object_batch(path):
+            for number in range(3): self.queue(store, number)
+        self.assertEqual(len(self.http.mutations), 2)
+        additions = self.http.mutations[-1]["variables"]["input"]["fileChanges"]["additions"]
+        self.assertEqual(len(additions), 1)
+        self.assertNotIn(additions[0]["path"], existing)
+        events = self.http.events[begin:]
+        position = next(i for i, event in enumerate(events) if event[0] == "batch")
+        self.assertCountEqual([event[1] for event in events[:position] if event[0] == "verified-read"], existing)
+
+
+    def test_head_missing_file_errors_allow_only_requested_explicit_null_aliases(self):
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                self.http = self.GitHub(); store = self.page_store(); path = self.snapshot()
+                if existing:
+                    with self.transport(store), store._checkpoint_object_batch(path): self.queue(store, 0)
+                before = len(self.http.mutations)
+                def missing_files(value, body):
+                    if "input" not in body["variables"]:
+                        head = value["data"]["repository"]["ref"]["target"]
+                        value["errors"] = [{"type": "NOT_FOUND", "path": ["repository", "ref", "target", alias],
+                                            "message": "Could not resolve requested file"}
+                                           for alias, item in head.items() if alias.startswith("f") and item is None]
+                    return value
+                self.http.transform = missing_files
+                with self.transport(store), store._checkpoint_object_batch(path):
+                    expected = [self.queue(store, number)[0] for number in range(3)]
+                self.assertEqual(len(self.http.mutations)-before, 1)
+                additions = self.http.mutations[-1]["variables"]["input"]["fileChanges"]["additions"]
+                self.assertEqual(len(additions), 2 if existing else 3)
+                self.assertTrue(all(name in self.http.files for name in expected))
+                self.assertFalse(self.http.put_paths)
+                self.assertFalse(hasattr(store, "_checkpoint_write_batch"))
+
+    def test_head_missing_file_errors_reject_other_scopes_auth_and_incomplete_metadata(self):
+        cases = ("repository", "ref", "target", "null_repository", "null_ref", "null_target",
+                 "unrequested_alias", "missing_alias", "nonnull_alias", "invalid_head", "invalid_tree",
+                 "mixed_auth", "mixed_rate", "wrong_type", "extra_path", "unhashable_alias")
+        for behavior in cases:
+            with self.subTest(behavior=behavior):
+                self.http = self.GitHub(); store = self.page_store()
+                def reject_absence(value, body):
+                    if "input" in body["variables"]: return value
+                    head = value["data"]["repository"]["ref"]["target"]
+                    error = {"type": "NOT_FOUND", "path": ["repository", "ref", "target", "f0"],
+                             "message": "private provider response details"}
+                    errors = [error]
+                    if behavior in {"repository", "ref", "target"}:
+                        error["path"] = ["repository", "ref", "target"][:{"repository": 1, "ref": 2, "target": 3}[behavior]]
+                    elif behavior == "null_repository": value["data"]["repository"] = None
+                    elif behavior == "null_ref": value["data"]["repository"]["ref"] = None
+                    elif behavior == "null_target": value["data"]["repository"]["ref"]["target"] = None
+                    elif behavior == "unrequested_alias": error["path"][-1] = "f7"; head["f7"] = None
+                    elif behavior == "missing_alias": head.pop("f0")
+                    elif behavior == "nonnull_alias":
+                        head["f0"] = {"mode": 0o100644, "path": body["variables"]["p0"], "object": {"oid": "f"*40, "byteSize": 1}}
+                    elif behavior == "invalid_head": head["oid"] = "invalid"
+                    elif behavior == "invalid_tree": head["tree"] = {"oid": "invalid"}
+                    elif behavior == "mixed_auth": errors.append({"type": "FORBIDDEN", "path": error["path"]})
+                    elif behavior == "mixed_rate": errors.append({"type": "RATE_LIMITED", "path": error["path"]})
+                    elif behavior == "wrong_type": error["type"] = "OTHER"
+                    elif behavior == "unhashable_alias": error["path"][-1] = []
+                    else: error["path"].append("object")
+                    value["errors"] = errors
+                    return value
+                self.http.transform = reject_absence
+                with self.transport(store), self.assertRaises(BackgroundError) as error:
+                    with store._checkpoint_object_batch(self.snapshot()): self.queue(store, 1)
+                self.assertNotIn("private provider response details", str(error.exception))
+                self.assertFalse(self.http.mutations)
+                self.assertFalse(self.http.put_paths)
+                self.assertFalse(hasattr(store, "_checkpoint_write_batch"))
+
+
+    def test_mutation_not_found_is_never_reclassified_as_expected_file_absence(self):
+        for error_path in (["createCommitOnBranch", "commit", "f0"], ["repository", "ref", "target", "f0"]):
+            with self.subTest(error_path=error_path):
+                self.http = self.GitHub(); store = self.page_store()
+                def rejected_mutation(value, body):
+                    if "input" in body["variables"]:
+                        return {"data": {"createCommitOnBranch": None}, "errors": [
+                            {"type": "NOT_FOUND", "path": error_path, "message": "private mutation details"}]}
+                    return value
+                self.http.transform = rejected_mutation
+                with self.transport(store), self.assertRaises(BackgroundError) as error:
+                    with store._checkpoint_object_batch(self.snapshot()): self.queue(store, 1)
+                self.assertNotIn("private mutation details", str(error.exception))
+                self.assertEqual(len(self.http.mutations), 1)
+                self.assertFalse(any(event[0] == "verified-read" for event in self.http.events))
+                self.assertFalse(self.http.put_paths)
+
+    def test_expected_file_absence_requires_the_exact_validated_head_query(self):
+        store = self.page_store()
+        def missing_files(value, body):
+            value["errors"] = [{"type": "NOT_FOUND", "path": ["repository", "ref", "target", "f0"]}]
+            return value
+        self.http.transform = missing_files
+        with self.transport(store), self.assertRaises(BackgroundError):
+            with store._checkpoint_object_batch(self.snapshot()):
+                self.queue(store, 1)
+                entries = list(store._checkpoint_write_batch["entries"].values())
+                body = store._checkpoint_batch_body(entries)
+                body["query"] += " "
+                store._checkpoint_batch_graphql(body)
+        self.assertFalse(self.http.mutations)
+        self.assertFalse(self.http.put_paths)
+
+
 if __name__ == "__main__":
     unittest.main()
