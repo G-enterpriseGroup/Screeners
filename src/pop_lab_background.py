@@ -1448,6 +1448,33 @@ class BackgroundStore:
                 fileChanges=dict(additions=[dict(path=entry["path"], contents=base64.b64encode(entry["payload"]).decode("ascii")) for entry in entries]))
         return dict(query=query, variables=variables)
 
+    def _checkpoint_batch_absent_files(self, body, errors, data):
+        # Only exact HEAD-query NOT_FOUND/null pairs mean absent immutable files.
+        variables = body.get("variables") if isinstance(body, dict) else None
+        if not isinstance(variables, dict) or not isinstance(errors, list) or not errors:
+            return False
+        names = [key for key in variables if isinstance(key, str) and re.fullmatch(r"p[0-7]", key)]
+        if not 1 <= len(names) <= _CHECKPOINT_BATCH_FILES or set(names) != {f"p{i}" for i in range(len(names))}:
+            return False
+        entries = [{"path": variables[f"p{i}"]} for i in range(len(names))]
+        allowed = "(?:"+re.escape(_CHECKPOINT_PAGE_PACK_PREFIX)+"|"+re.escape(_CHECKPOINT_PAGE_INDEX_PREFIX)+r")[a-f0-9]{64}\.enc"
+        if (any(not isinstance(entry["path"], str) or re.fullmatch(allowed, entry["path"]) is None for entry in entries)
+                or self._checkpoint_batch_body(entries) != body or not isinstance(data, dict)):
+            return False
+        repository = data.get("repository")
+        ref = repository.get("ref") if isinstance(repository, dict) else None
+        head = ref.get("target") if isinstance(ref, dict) else None
+        try:
+            self._checkpoint_batch_commit(head, entries)
+        except BackgroundError:
+            return False
+        aliases = {f"f{i}" for i in range(len(entries))}
+        return all(isinstance(error, dict) and error.get("type") == "NOT_FOUND"
+                   and isinstance(error.get("path"), list) and len(error["path"]) == 4
+                   and error["path"][:3] == ["repository", "ref", "target"]
+                   and isinstance(error["path"][3], str) and error["path"][3] in aliases
+                   and head[error["path"][3]] is None for error in errors)
+
     def _checkpoint_batch_graphql(self, body, *, allow_stale=False):
         """Never replay an ambiguous mutation or switch writers after denial."""
         headers = {"Authorization": "Bearer "+self.config.github_token, "Accept": "application/vnd.github+json",
@@ -1470,6 +1497,8 @@ class BackgroundStore:
                             and error.get("path") == ["createCommitOnBranch"] for error in errors)
                     and isinstance(data, dict) and data.get("createCommitOnBranch") is None):
                 return None
+            if not allow_stale and self._checkpoint_batch_absent_files(body, errors, data):
+                return data
             # GraphQL can return denials with HTTP200. Error text can contain inputs.
             raise BackgroundError("GitHub checkpoint batch was rejected; saved checkpoints are preserved.",
                 diagnostic={"category": "graphql_denied", "method": "POST", "operation": "checkpoint_batch"})

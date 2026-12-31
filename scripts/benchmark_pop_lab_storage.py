@@ -30,6 +30,7 @@ OID = re.compile(r"[a-f0-9]{40}\Z")
 ERROR_TYPES = {"FORBIDDEN", "INSUFFICIENT_SCOPES", "NOT_FOUND", "STALE_DATA", "RATE_LIMITED",
                "GRAPHQL_VALIDATION_FAILED", "UNPROCESSABLE", "INTERNAL", "SERVICE_UNAVAILABLE",
                "MAX_NODE_LIMIT_EXCEEDED", "RESOURCE_LIMITS_EXCEEDED"}
+ERROR_PATH_FIELDS = {"repository", "ref", "target", "createCommitOnBranch", "commit", *(f"f{i}" for i in range(8))}
 
 
 def canonical(value):
@@ -158,6 +159,9 @@ class GuardedSession:
                 event["graphql_error_operations"] = sorted({item["path"][0] for item in errors
                     if isinstance(item, dict) and isinstance(item.get("path"), list) and item["path"]
                     and item["path"][0] in {"createCommitOnBranch", "repository"}})
+                event["graphql_error_paths"] = [path if isinstance(path, list) and 0 < len(path) <= 8
+                    and all(isinstance(part, str) and part in ERROR_PATH_FIELDS for part in path) else "UNKNOWN"
+                    for item in errors[:8] if isinstance(item, dict) for path in [item.get("path")]]
             except (ValueError, TypeError, AttributeError):
                 event["graphql_invalid_response"] = True
         if mutating:
