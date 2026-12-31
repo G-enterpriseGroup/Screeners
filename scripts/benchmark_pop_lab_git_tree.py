@@ -87,15 +87,16 @@ class TreeSession(GuardedSession):
         mutating = False
         if method == "POST" and url == REPO_API + "/git/trees":
             rows = body.get("tree") or []
-            if (set(body) != {"base_tree", "tree"} or body["base_tree"] != self.base_tree
+            if (set(body) != {"base_tree", "tree"} or body["base_tree"] != (self.tree or self.base_tree)
                     or not OID.fullmatch(self.base_tree or "") or not 1 <= len(rows) <= 8
-                    or len({row.get("path") for row in rows}) != len(rows)):
+                    or len({row.get("path") for row in rows}) != len(rows)
+                    or len(self.pending) + len(rows) > 64 or any(row.get("path") in self.pending for row in rows)):
                 raise RuntimeError("Unexpected tree scope")
             for row in rows:
                 if set(row) != {"path", "mode", "type", "content"} or row["mode"] != "100644" or row["type"] != "blob":
                     raise RuntimeError("Unexpected tree entry")
                 self.register(row["path"], row["content"].encode("ascii"))
-            self.pending = [row["path"] for row in rows]
+            self.pending.extend(row["path"] for row in rows)
             custom, mutating = "tree", True
         elif method == "POST" and url == REPO_API + "/git/commits":
             if body != {"message": MESSAGE, "tree": self.tree, "parents": [self.head]} or not OID.fullmatch(self.tree or ""):
@@ -194,18 +195,26 @@ def verify_bytes(store, transport, entries):
 
 
 def rest_publish(store, transport, entries, scratch, metrics):
-    metrics["phase"] = "tree_head"
-    data = store._checkpoint_batch_graphql(store._checkpoint_batch_body(entries))
-    head = ((data.get("repository") or {}).get("ref") or {}).get("target")
-    if store._checkpoint_batch_commit(head, entries): raise RuntimeError("Fresh synthetic path unexpectedly exists")
-    transport.head, transport.base_tree = head["oid"], head["tree"]["oid"]
-    for item in entries:
-        data = {**item["data"], "content": base64.b64encode(zlib.compress(item["raw"], 3)).decode()}
-        item["payload"] = store.cipher.encrypt(canonical({"format": "pop-lab-fernet-v1", "path": item["path"], "data": data}))
-    metrics["phase"] = "tree_create"
-    tree = store._json(store._api("POST", "/git/trees", json={"base_tree": transport.base_tree,
-        "tree": [{"path": item["path"], "mode": "100644", "type": "blob", "content": item["payload"].decode("ascii")} for item in entries]}))
-    if not OID.fullmatch(tree.get("sha", "")): raise RuntimeError("Missing staged tree identity")
+    if not 1 <= len(entries) <= 64: raise RuntimeError("Invalid staged object count")
+    transport.head = transport.base_tree = transport.tree = transport.commit = transport.verified_commit = None
+    transport.pending = []
+    for start in range(0, len(entries), 8):
+        group = entries[start:start + 8]
+        metrics["phase"] = "tree_head_group_" + str(start // 8 + 1)
+        data = store._checkpoint_batch_graphql(store._checkpoint_batch_body(group))
+        head = ((data.get("repository") or {}).get("ref") or {}).get("target")
+        if store._checkpoint_batch_commit(head, group): raise RuntimeError("Fresh synthetic path unexpectedly exists")
+        if transport.head is None:
+            transport.head, transport.base_tree = head["oid"], head["tree"]["oid"]
+        elif (head["oid"], head["tree"]["oid"]) != (transport.head, transport.base_tree):
+            raise RuntimeError("Captured benchmark head changed during staging")
+        for item in group:
+            data = {**item["data"], "content": base64.b64encode(zlib.compress(item["raw"], 3)).decode()}
+            item["payload"] = store.cipher.encrypt(canonical({"format": "pop-lab-fernet-v1", "path": item["path"], "data": data}))
+        metrics["phase"] = "tree_stage_group_" + str(start // 8 + 1)
+        tree = store._json(store._api("POST", "/git/trees", json={"base_tree": transport.tree or transport.base_tree,
+            "tree": [{"path": item["path"], "mode": "100644", "type": "blob", "content": item["payload"].decode("ascii")} for item in group]}))
+        if not OID.fullmatch(tree.get("sha", "")): raise RuntimeError("Missing staged tree identity")
     metrics["phase"] = "commit_create"
     commit = store._json(store._api("POST", "/git/commits", json={"message": MESSAGE, "tree": tree["sha"], "parents": [transport.head]}))
     metrics["phase"] = "commit_signature"
@@ -265,7 +274,7 @@ def main():
             transport.repository_id = store._checkpoint_batch_graphql({"query": REPO_QUERY, "variables": {"owner": "G-enterpriseGroup", "name": "Screeners"}})["repository"]["id"]
             with tempfile.TemporaryDirectory(prefix="pop-tree-synthetic-") as temporary:
                 scratch = Path(temporary) / "snapshot.sqlite"; scratch.touch()
-                for name, packs, size in (("rest-small-signing", 2, 65536), ("rest-eight", 7, 1024*1024), ("graphql-eight", 7, 1024*1024)):
+                for name, packs, size in (("rest-small-signing", 2, 65536), ("rest-sixty-four", 63, 128*1024), ("graphql-sixty-four", 63, 128*1024)):
                     metrics["phase"] = name + ":generation"
                     entries = objects(packs, size)
                     for item in entries: transport.expected[item["path"]] = {"document_sha": hashlib.sha256(canonical(item["data"])).hexdigest()}
@@ -283,6 +292,7 @@ def main():
                         "publication_seconds": published-started, "verified_seconds": time.monotonic()-started,
                         "branch_commits": sum(call.get("commit_confirmed", False) or call["kind"] == "commit" and call["status"] == 201
                                               for call in transport.calls[first:]),
+                        "staged_tree_groups": sum(call["kind"] == "tree" and call["status"] == 201 for call in transport.calls[first:]),
                         "exact_cipher_git_path_raw_checks": True, "http_calls": transport.calls[first:]}
                     if name.startswith("rest"):
                         row.update(rest_signature_verified_before_cas=True, github_signed_before_cas=True, exact_before_oid_cas=True)
