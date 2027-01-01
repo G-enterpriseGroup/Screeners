@@ -1991,6 +1991,7 @@ class BulkCheckpointReadTests(unittest.TestCase):
                 return SimpleNamespace(free=10*1024**3 if len(calls) <= 3 else 0)
             with self.transport(reader, metadata) as state, \
                  patch("src.pop_lab_background._CHECKPOINT_READ_BATCH_OBJECTS", 2), \
+                 patch("src.pop_lab_background._CHECKPOINT_READ_PREFETCH", 1), \
                  patch("src.pop_lab_background.shutil.disk_usage", side_effect=space):
                 with self.assertRaisesRegex(BackgroundError, "Insufficient temporary disk space"):
                     reader.restore_job(saved)

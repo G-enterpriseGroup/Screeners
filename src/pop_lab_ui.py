@@ -33,6 +33,7 @@ from src.pop_lab_filters import expiry_bounds, filter_enabled, is_modern, numeri
 from src.pop_lab_universe import SCAN_UNIVERSE_MODES, resolve_scan_universe, universe_metadata, universe_watchlists
 from src.theme import install_native_switch_theme
 from src.watchlist_sources import gex_tickers
+from src.vertical_fragment_delivery import install_vertical_fragment_delivery
 
 
 # ==============================
@@ -1378,6 +1379,7 @@ def _render_job_results(client: Any, state: dict[str, Any], current: ScanJob,
 
 def render_pop_lab(client: Any, *, vault_key: str = "") -> None:
     """Render the independent, preview-only P.O.P Lab top-level tab."""
+    install_vertical_fragment_delivery()
     _style()
     with st.container(key="pop_lab"):
         state, ready = _load(vault_key)

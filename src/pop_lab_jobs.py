@@ -126,11 +126,34 @@ def _key(value: Any) -> str:
 class _ResultCodec:
     """Lossless result-only streams; dictionaries belong to this job's frozen units."""
 
-    def __init__(self, job, connection):
+    def __init__(self, job, connection, *, source=None, numeric=False):
         self.job, self.connection = job, connection
         self.context = None
         self.dictionaries, self.units, self.sources = {}, {}, {}
         self.table = None
+        self.numeric = bool(numeric)
+        self.record_source = source
+        self.record_codecs = {}
+
+    def _record_codec(self, unit, *, write=False):
+        from src.pop_lab_records import RecordCodec
+        if unit not in self.record_codecs:
+            source_identity = self._source(unit)
+            if source_identity is None:
+                if write:
+                    return None
+                raise ValueError("Numeric result frozen source is missing")
+            source = self.record_source
+            if (not isinstance(source, LoadedSymbol) or source.symbol != unit[0]
+                    or any(q.expiration.isoformat() != unit[1] for q in source.quote_rows)):
+                row = self.connection.execute("SELECT source FROM units WHERE symbol=? AND expiry=?", unit).fetchone()
+                if row is None or not isinstance(row[0], bytes):
+                    raise ValueError("Numeric result frozen source is missing")
+                source = _unpack(row[0])
+            self.record_codecs[unit] = RecordCodec(self.connection, source=source, unit=unit,
+                origin=self._context(write=write), source_identity=source_identity[0],
+                encode=_encode, decode=_decode)
+        return self.record_codecs[unit]
 
     def _table(self, write=False):
         if self.table is None:
@@ -220,6 +243,12 @@ class _ResultCodec:
         return identity, value
 
     def pack(self, candidate, *, encode_memo=None):
+        if self.numeric:
+            unit = candidate.symbol, candidate.expiry.isoformat()
+            codec = self._record_codec(unit, write=True)
+            packed = codec.pack(candidate) if codec is not None else None
+            if packed is not None:
+                return packed
         raw = json.dumps(_encode(candidate, encode_memo), separators=(",", ":"), allow_nan=False).encode()
         unit = candidate.symbol, candidate.expiry.isoformat()
         identity = self.units.get(unit)
@@ -252,6 +281,9 @@ class _ResultCodec:
         return (_RESULT_CODEC_MAGIC+bytes.fromhex(identity)+_RESULT_CODEC_HEADER.pack(len(raw), hashlib.sha256(raw).digest())+packed)
 
     def json(self, payload, unit):
+        from src.pop_lab_records import MAGIC
+        if payload.startswith(MAGIC):
+            return self._record_codec(unit).json(payload)
         if not payload.startswith(_RESULT_CODEC_MAGIC):
             return zlib.decompress(payload)
         offset = len(_RESULT_CODEC_MAGIC)
@@ -278,6 +310,9 @@ class _ResultCodec:
         return raw
 
     def unpack(self, payload, unit):
+        from src.pop_lab_records import MAGIC
+        if payload.startswith(MAGIC):
+            return self._record_codec(unit).unpack(payload)
         return _decode(json.loads(self.json(payload, unit)))
 
 
@@ -393,6 +428,8 @@ def _clear_results(connection: sqlite3.Connection) -> None:
     connection.execute("DELETE FROM results")
     if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='result_dictionaries'").fetchone():
         connection.execute("DELETE FROM result_dictionaries")
+    if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='result_record_contexts'").fetchone():
+        connection.execute("DELETE FROM result_record_contexts")
     connection.execute("DELETE FROM meta WHERE key IN ('result_codec_generation','result_codec_signature')")
     _ensure_result_totals(connection)
 
@@ -603,9 +640,10 @@ class ScanJob:
                     FROM symbols WHERE status='FAILED')
                 ORDER BY status='FAILED' DESC,symbol,expiry LIMIT ?""", (limit,))]
 
-    def _store_candidates(self, connection: sqlite3.Connection, candidates, settings) -> None:
+    def _store_candidates(self, connection: sqlite3.Connection, candidates, settings, *, source=None,
+                          numeric_records=False) -> None:
         records = []
-        codec = _ResultCodec(self, connection)
+        codec = _ResultCodec(self, connection, source=source, numeric=numeric_records)
         # Share only immutable encoded leaves, and only for this work quantum.
         encode_memo = {}
         near = {row["id"]: (row["failure_count"], -row["score"], row["id"])
@@ -633,7 +671,7 @@ class ScanJob:
             (SELECT id FROM results WHERE qualified=0 ORDER BY failure_count,score DESC,id LIMIT -1 OFFSET ?)""",
             (_NEAR_LIMIT,))
 
-    def _quick_spot(self, connection, client, symbol, settings, now, remaining):
+    def _quick_spot(self, connection, client, symbol, settings, now, remaining, *, refresh_expirations=False):
         prefetched = self._meta(connection, "prefetched") or {}
         reads = 0
         if symbol not in prefetched and not self._meta(connection, "batch_disabled") and remaining:
@@ -666,14 +704,19 @@ class ScanJob:
             return header, reads, True
         header = prepare_symbol(client, symbol, *expiry_bounds(settings),
             now=now, force_refresh=True, allow_closing=bool(settings.get("allow_closing")),
-            prepared_spot=spot, refresh_expirations=False)
+            prepared_spot=spot, refresh_expirations=refresh_expirations)
         return header, reads + needed, True
 
     def advance(self, client: Any, *, max_reads: int = 2, max_models: int = 500,
-                seconds: float = 1.5, now: datetime | None = None) -> dict[str, Any]:
+                seconds: float = 1.5, now: datetime | None = None,
+                batch_models: bool = False, source_only: bool = False) -> dict[str, Any]:
         """Advance a short quantum. Repeated calls eventually cover every unit."""
-        if max_reads == 1 or max_reads < 0 or max_models < 1 or seconds <= 0:
+        if max_reads == 1 or max_reads < 0 or max_models < (0 if source_only else 1) or seconds <= 0:
             raise ValueError("Use zero or at least two read slots and a positive calculation quantum")
+        if type(batch_models) is not bool:
+            raise ValueError("batch_models must be boolean")
+        if type(source_only) is not bool:
+            raise ValueError("source_only must be boolean")
         if not _lock(self.path).acquire(blocking=False):
             return self.summary()
         try:
@@ -687,6 +730,8 @@ class ScanJob:
                 if self._meta(connection, "source_frozen"):
                     max_reads = 0  # Frozen comparisons never consult a market client.
                 quick = self._meta(connection, "depth") == "Quick"
+                if source_only and quick:
+                    raise ValueError("Source-only advancement requires a Deep scan")
                 started = time.monotonic()
                 reads = models = 0
                 while time.monotonic()-started < seconds:
@@ -699,16 +744,16 @@ class ScanJob:
                         JOIN symbols ON symbols.symbol=units.symbol
                         WHERE units.status='PENDING' AND symbols.header IS NOT NULL
                         ORDER BY units.turn,units.symbol,units.expiry LIMIT 1""").fetchone()
-                    do_read = reads < max_reads and (not unit if quick else not unit or turn % 2 == 0)
+                    do_read = reads < max_reads and (source_only or (not unit if quick else not unit or turn % 2 == 0))
                     discover = (not pending_unit if quick else reads+2 <= max_reads and
                                 (not pending_unit or turn % 4 == 0))
                     if do_read and pending_symbol and discover:
                         symbol = pending_symbol["symbol"]
                         self._set(connection, "activity", f"{symbol} // discovering dates")
                         try:
-                            if quick:
+                            if quick or source_only:
                                 header, used, ready = self._quick_spot(connection, client, symbol, settings,
-                                                                       now, max_reads-reads)
+                                    now, max_reads-reads, refresh_expirations=source_only)
                                 reads += used
                                 if not ready:
                                     connection.commit()
@@ -735,7 +780,7 @@ class ScanJob:
                             connection.execute("UPDATE symbols SET status='FAILED',reason=? WHERE symbol=?", (str(exc), symbol))
                             connection.execute("UPDATE units SET status='FAILED',reason=? WHERE symbol=? AND status='PENDING'",
                                                (str(exc), symbol))
-                        if not quick:
+                        if not quick and not source_only:
                             reads += 2
                     elif do_read and pending_unit:
                         symbol, expiry = pending_unit["symbol"], pending_unit["expiry"]
@@ -762,19 +807,29 @@ class ScanJob:
                         except Exception as exc:
                             connection.execute("UPDATE units SET status='FAILED',reason=? WHERE symbol=? AND expiry=?", (str(exc), symbol, expiry))
                         reads += 1
-                    elif unit and models < max_models:
+                    elif unit and not source_only and models < max_models:
                         symbol, expiry = unit["symbol"], unit["expiry"]
                         loaded = _unpack(unit["source"])
                         symbol_settings = {**settings,
                             "earnings_date": loaded.spot_quote.earnings_date if loaded.spot_quote else None,
                             "is_index": symbol in {"XSP", "SPX", "RUT", "NDX", "XND", "MRUT"}}
                         self._set(connection, "activity", f"{symbol} // testing {expiry}")
-                        page = scan_page(symbol, loaded.spot, loaded.quote_rows,
-                            datetime.fromisoformat(unit["valuation"]), symbol_settings,
-                            cursor=_unpack(unit["cursor"]) if unit["cursor"] else None,
-                            max_attempts=max(1, min(max_models-models,
-                                _QUICK_ATTEMPTS-int(unit["attempted"]) if quick else max_models-models)))
-                        self._store_candidates(connection, page.candidates, settings)
+                        if batch_models and not quick and symbol_settings.get("search_mode", "Deep") == "Deep":
+                            from src.pop_lab_scan_batch import scan_page_batch
+                            page = scan_page_batch(symbol, loaded.spot, loaded.quote_rows,
+                                datetime.fromisoformat(unit["valuation"]), symbol_settings,
+                                cursor=_unpack(unit["cursor"]) if unit["cursor"] else None,
+                                max_attempts=(1 << 63)-1, max_evaluated=max(1, max_models-models),
+                                seconds=max(.001, seconds-(time.monotonic()-started)))
+                            self._store_candidates(connection, page.candidates, settings,
+                                source=loaded, numeric_records=True)
+                        else:
+                            page = scan_page(symbol, loaded.spot, loaded.quote_rows,
+                                datetime.fromisoformat(unit["valuation"]), symbol_settings,
+                                cursor=_unpack(unit["cursor"]) if unit["cursor"] else None,
+                                max_attempts=max(1, min(max_models-models,
+                                    _QUICK_ATTEMPTS-int(unit["attempted"]) if quick else max_models-models)))
+                            self._store_candidates(connection, page.candidates, settings)
                         for reason, count in page.rejection_counts:
                             connection.execute("""INSERT INTO diagnostics VALUES (?,?,?,?)
                                 ON CONFLICT(symbol,expiry,reason) DO UPDATE SET n=n+excluded.n""", (symbol, expiry, reason, count))
@@ -871,6 +926,8 @@ def start_job(symbols: list[str], settings: dict[str, Any], *, vault_key: str = 
                 connection.execute(f"DELETE FROM {table}")
             if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='result_dictionaries'").fetchone():
                 connection.execute("DELETE FROM result_dictionaries")
+            if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='result_record_contexts'").fetchone():
+                connection.execute("DELETE FROM result_record_contexts")
             _ensure_result_totals(connection)
             connection.executemany("INSERT INTO symbols(symbol,rank,status) VALUES (?,?,'PENDING')", enumerate_symbols(symbols))
         if depth == "Quick":

@@ -6,6 +6,7 @@ This module does not import Streamlit until configuration is requested.
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -48,6 +49,7 @@ _CHECKPOINT_BUNDLE_CHUNKS = 2
 _CHECKPOINT_READ_BATCH_OBJECTS = 128
 _CHECKPOINT_READ_BATCH_BYTES = 512 * 1024 * 1024
 _CHECKPOINT_READ_RESERVE = 128 * 1024 * 1024
+_CHECKPOINT_READ_PREFETCH = 4
 _CHECKPOINT_PAGE_BYTES = 4096
 _CHECKPOINT_PAGE_RAW_BYTES = 4 * 1024 * 1024
 _CHECKPOINT_PAGE_PACK_PREFIX = _PREFIX + "checkpoints/pages/"
@@ -615,11 +617,109 @@ class BackgroundStore:
                         raise BackgroundError("Bulk encrypted checkpoint reader failed; saved checkpoints are preserved.")
 
     @contextmanager
+    def _checkpoint_bulk_prefetch(self, plan, path, window):
+        """Fetch bounded immutable batches ahead; only the caller reads their pipes."""
+        batches, objects = plan["batches"], plan["objects"]
+        sizes = [sum(objects[name][1] for name in set(batch)) for batch in batches]
+        executor = ThreadPoolExecutor(max_workers=window, thread_name_prefix="pop-bulk-read")
+        pending, submitted, offset, consumed, current, next_batch = {}, 0, 0, 0, None, 0
+        started = {}
+        completed = False
+        def enter(index):
+            manager = self._checkpoint_bulk_batch(plan, batches[index], path)
+            reader = manager.__enter__()
+            return manager, reader
+        def failures():
+            for future in pending.values():
+                if future.done() and not future.cancelled():
+                    error = future.exception()
+                    if error is not None:
+                        raise error
+        def launch():
+            nonlocal submitted
+            failures()
+            while submitted < len(batches) and len(pending) < window:
+                remaining = max(0, plan["bytes"]-(path.stat().st_size if path.exists() else 0))
+                reserved = sum(sizes[index] for index in pending)+sizes[submitted]
+                if remaining+3*reserved+_CHECKPOINT_READ_RESERVE > shutil.disk_usage(path.parent).free:
+                    raise BackgroundError("Insufficient temporary disk space for prefetched checkpoint restoration; saved checkpoints are preserved.")
+                index = submitted
+                started[index] = time.monotonic()
+                print(f"P.O.P bulk checkpoint prefetch {index+1}/{len(batches)} start // {len(set(batches[index]))} objects // {sizes[index]} encrypted bytes", flush=True)
+                pending[index] = executor.submit(enter, index)
+                submitted += 1
+                failures()
+        def close_current():
+            nonlocal current
+            if current is not None:
+                index, manager, _ = current
+                current = None
+                pending.pop(index)
+                manager.__exit__(None, None, None)
+                print(f"P.O.P bulk checkpoint batch {index+1}/{len(batches)} complete // {len(set(batches[index]))} objects // {sizes[index]} encrypted bytes // {time.monotonic()-started[index]:.2f}s", flush=True)
+        def read(name):
+            nonlocal current, offset, consumed, next_batch
+            if offset >= len(plan["paths"]) or plan["paths"][offset] != name:
+                raise BackgroundError("Bulk checkpoint object order failed validation.")
+            failures()
+            if current is None or consumed == len(batches[current[0]]):
+                close_current()
+                launch()
+                index = next_batch
+                manager, reader = pending[index].result()
+                failures()
+                current, consumed = (index, manager, reader), 0
+                next_batch += 1
+            value = current[2](name)
+            offset += 1; consumed += 1
+            return value
+        cleanup_error = None
+        try:
+            launch()
+            yield read
+            close_current()
+            completed = True
+        finally:
+            for future in pending.values():
+                future.cancel()
+            executor.shutdown(wait=True, cancel_futures=True)
+            for future in pending.values():
+                if future.cancelled():
+                    continue
+                try:
+                    manager, _ = future.result()
+                    manager.__exit__(None, None, None)
+                except BaseException as error:
+                    if cleanup_error is None:
+                        cleanup_error = error
+            if completed and cleanup_error is not None:
+                raise cleanup_error
+
+    @contextmanager
     def _checkpoint_bulk_source(self, value, path, *, paths=None):
         git = self._checkpoint_git() if self.bulk_checkpoint_reads else None
         plan = (self._checkpoint_bulk_plan(value, path, git) if paths is None else
                 self._checkpoint_bulk_plan(value, path, git, paths=paths)) if git else None
         previous = getattr(self, "_checkpoint_bulk_read", None)
+        if plan is not None and len(plan["batches"]) > 1:
+            window = min(_CHECKPOINT_READ_PREFETCH, len(plan["batches"]))
+            sizes = [sum(plan["objects"][name][1] for name in set(batch)) for batch in plan["batches"]]
+            largest = max(sum(sizes[i:i+window]) for i in range(len(sizes)))
+            remaining = max(0, plan["bytes"]-(path.stat().st_size if path.exists() else 0))
+            # Leave another full envelope for already allocated active packs;
+            # each later launch still checks the complete active reservation
+            # against actual free space without crediting unknown disk usage.
+            if window > 1 and remaining+6*largest+_CHECKPOINT_READ_RESERVE <= shutil.disk_usage(path.parent).free:
+                try:
+                    with self._checkpoint_bulk_prefetch(plan, path, window) as reader:
+                        self._checkpoint_bulk_read = set(plan["paths"]), reader
+                        yield
+                finally:
+                    if previous is None:
+                        self.__dict__.pop("_checkpoint_bulk_read", None)
+                    else:
+                        self._checkpoint_bulk_read = previous
+                return
         active = None
         if plan is not None:
             batch_number, batch_end, offset, batch_reader = -1, 0, 0, None
