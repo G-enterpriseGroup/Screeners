@@ -88,6 +88,17 @@ def record(event, **details):
     with LOG.open("a", encoding="utf-8") as output:
         output.write(json.dumps({"event": event, **details}) + "\n")
 
+original_ticker_batch = getattr(vo, "_fixture_original_ticker_batch", vo._advance_ticker_batch)
+vo._fixture_original_ticker_batch = original_ticker_batch
+def observed_ticker_batch():
+    record("fixture-render", pid=os.getpid(),
+           batch_trigger=bool(st.session_state.get("vo_batch_scan", False)),
+           batch_pending=list(st.session_state.get("_vo_batch_pending") or []),
+           batch_active=st.session_state.get("_vo_batch_active"),
+           batch_selection=st.session_state.get("vo_list_selection"))
+    return original_ticker_batch()
+vo._advance_ticker_batch = observed_ticker_batch
+
 class StubETrade:
     is_offline = False
     _namespace = session_namespace({"oauth_token": "DUMMY-SCANNER-TEST-TOKEN"})
@@ -189,7 +200,6 @@ class StubETrade:
         record("place")
         raise AssertionError("Checkbox selection must never place an order")
 
-record("fixture-render", pid=os.getpid())
 st.set_page_config(page_title="Vertical scanner browser regression", layout="wide")
 # Match the real shared production CSS without executing broker/auth code.
 import ast
@@ -2606,17 +2616,24 @@ def test() -> None:
             """)
             assert ink == {"color": "rgb(251, 139, 30)", "background": "rgb(5, 5, 5)",
                            "count": 3}, ink
+            batch_settled = {"button": None, "since": 0.0}
             def loaded_batch_ready(_):
-                if not ready_scanner_form(_):
-                    return False
                 try:
-                    if active_ticker(driver).get_attribute("value") != "MSFT":
+                    if (not ready_scanner_form(_)
+                            or active_ticker(driver).get_attribute("value") != "MSFT"):
+                        batch_settled.update(button=None, since=0.0)
                         return False
-                    return next((button for button in driver.find_elements(
-                        By.CSS_SELECTOR, ".st-key-vo_batch_scan button"
-                    ) if button.is_displayed() and button.is_enabled()), False)
+                    for button in driver.find_elements(By.CSS_SELECTOR, ".st-key-vo_batch_scan button"):
+                        if button.is_displayed() and button.is_enabled():
+                            if batch_settled["button"] != button.id:
+                                batch_settled.update(button=button.id, since=time.monotonic())
+                            elif time.monotonic() - batch_settled["since"] >= 0.5:
+                                return button
+                            return False
                 except (StaleElementReferenceException, NoSuchElementException):
-                    return False
+                    pass
+                batch_settled.update(button=None, since=0.0)
+                return False
             wait.until(loaded_batch_ready).click()
             wait.until(lambda _: "BATCH COMPLETE // 3 SCANNED // 0 FAILED" in
                        driver.find_element(By.TAG_NAME, "body").text)

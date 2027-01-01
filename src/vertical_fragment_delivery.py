@@ -1,6 +1,6 @@
 """Temporary, session-local delivery guard for Streamlit issue 18180.
 
-Only the Vertical Options owner requests installation. Queue methods and state
+P.O.P Lab and Vertical Options owners request installation. Queue methods and state
 are changed on that session's event loop, never on Streamlit classes or st.*.
 """
 
