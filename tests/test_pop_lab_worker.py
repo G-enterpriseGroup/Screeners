@@ -1,6 +1,6 @@
 """Headless P.O.P worker tests with genuine broker-shaped synthetic quotes."""
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
 import gzip
 from datetime import datetime, timedelta, timezone
 import tempfile
@@ -10,11 +10,76 @@ from unittest.mock import patch
 from scripts.run_pop_lab_scan import CheckpointPipeline, MarketOnlyClient, ScanLog, WorkerStop, _failure_frames, run_job, run_continuous_job
 from src.etrade_client import ETradeError
 from src.pop_lab_background import BackgroundError
-from tests.test_pop_lab_background import fixture, credentials
+from tests.test_pop_lab_background import Response, fixture, credentials
 from tests.test_pop_lab_jobs import BatchClosingClient, SETTINGS
 
 
 class WorkerTests(unittest.TestCase):
+    def test_checkpoint_http_does_not_block_parent_controls_on_separate_session(self):
+        from src.pop_lab_jobs import start_job
+        store, http = fixture()
+        settings = {**SETTINGS, "scan_depth": "Deep"}
+        manifest = store.submit(["XSP"], settings, credentials(), "owner")
+        job = start_job(["XSP"], settings)
+        entered, release, controls_done = Event(), Event(), Event()
+        failures = []
+
+        class PublisherSession:
+            def request(self, method, url, **kwargs):
+                if method == "POST" and url.endswith("/graphql"):
+                    entered.set()
+                    if not release.wait(5):
+                        raise AssertionError("Publisher HTTP was not released")
+                    return Response(200)
+                return http.request(method, url, **kwargs)
+
+        with patch("src.pop_lab_background.requests.Session", return_value=PublisherSession()):
+            publisher = store.fork_for_checkpoint()
+        publish = publisher.publish_checkpoint
+        working = {"generation": manifest["generation"], "summary": {"evaluated": 23, "qualified": 17}}
+
+        def blocked(*args, **kwargs):
+            publisher._api("POST", "/graphql", json={})
+            return publish(*args, **kwargs)
+
+        def controls():
+            try:
+                self.assertEqual(store.get_manifest(manifest["job_id"], revalidate=True)["generation"], manifest["generation"])
+                store._mutate_manifest(manifest["job_id"], lambda m: {**m, "raw_cache_count": 7, "live_progress": working})
+                store.cancel(manifest)
+            except BaseException as exc:
+                failures.append(exc)
+            finally:
+                controls_done.set()
+
+        with patch.object(store, "fork_for_checkpoint", return_value=publisher), \
+                patch.object(publisher, "publish_checkpoint", side_effect=blocked):
+            pipeline = CheckpointPipeline(store)
+            parent = Thread(target=controls)
+            try:
+                pipeline.start(manifest, job, "safe log", status="running")
+                self.assertTrue(entered.wait(3))
+                parent.start()
+                self.assertTrue(controls_done.wait(1), "Parent GET/heartbeat/cancel waited for publisher HTTP")
+                self.assertFalse(release.is_set())
+                if failures:
+                    raise failures[0]
+                self.assertIsNone(pipeline.collect())
+                release.set()
+                saved = pipeline.collect(wait=True)
+                self.assertEqual(saved["raw_cache_count"], 7)
+                self.assertEqual(saved["live_progress"], working)
+                self.assertTrue(saved["cancel_requested"])
+                self.assertEqual(saved["summary"]["evaluated"], 0)
+                self.assertEqual(store.get_manifest(manifest["job_id"]), saved)
+                self.assertIsNot(publisher.http, store.http)
+                self.assertIsNot(publisher._http_gate, store._http_gate)
+            finally:
+                release.set()
+                if parent.ident is not None:
+                    parent.join(5)
+                pipeline.close()
+
     def test_modeling_advances_while_immutable_checkpoint_upload_is_blocked(self):
         from src.pop_lab_background import _canonical
         from src.pop_lab_jobs import start_job

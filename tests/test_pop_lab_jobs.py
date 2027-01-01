@@ -1177,6 +1177,46 @@ class PopLabJobTests(unittest.TestCase):
         self.assertFalse(any(call[0] == "quote" for call in client.calls))
         self.assertTrue(any("missing from batch response" in row["reason"] for row in partial.audit()))
 
+    def test_deep_source_batch_omission_uses_budgeted_individual_quote(self):
+        settings = {**SETTINGS, "scan_depth": "Deep"}
+        symbols = ["MRUT", "XSP"]
+        client = BatchClosingClient(missing={"MRUT"})
+        job = start_job(symbols, settings)
+        first = job.advance(client, max_reads=2, max_models=0, seconds=2,
+                            now=NOW, source_only=True)
+        self.assertEqual(first["prepared"], 0)
+        self.assertEqual([call[0] for call in client.calls], ["batch"])
+        for _ in range(20):
+            before = len(client.calls)
+            status = job.advance(client, max_reads=3, max_models=0, seconds=2,
+                                 now=NOW, source_only=True)
+            self.assertLessEqual(len(client.calls)-before, 3)
+            if status["prepared"] == 2 and not status["pending"]:
+                break
+        self.assertEqual((status["prepared"], status["tickers_failed"], status["active"]), (2, 0, 4))
+        self.assertEqual([call[1] for call in client.calls if call[0] == "quote"], ["MRUT"])
+        reads = list(client.calls)
+        done = self.complete(job, client, max_reads=0)
+        self.assertEqual(client.calls, reads)
+        reference = start_job(symbols, settings)
+        expected = self.complete(reference, RecordedClosingClient())
+        self.assertEqual((done["state"], done["evaluated"], done["qualified"]),
+                         (expected["state"], expected["evaluated"], expected["qualified"]))
+        self.assertEqual(list(job.iter_candidate_json()), list(reference.iter_candidate_json()))
+
+    def test_deep_source_individual_failure_remains_explicit_without_retries(self):
+        client = BatchClosingClient(missing={"MRUT"}, fail_symbols={"MRUT"})
+        job = start_job(["MRUT", "XSP"], {**SETTINGS, "scan_depth": "Deep"})
+        for _ in range(20):
+            status = job.advance(client, max_reads=3, max_models=0, seconds=2,
+                                 now=NOW, source_only=True)
+            if status["prepared"] == 2 and not status["pending"]:
+                break
+        self.assertEqual(status["tickers_failed"], 1)
+        self.assertEqual([call[1] for call in client.calls if call[0] == "quote"], ["MRUT"])
+        self.assertFalse(any(call[0] == "chain" and call[1] == "MRUT" for call in client.calls))
+        self.assertTrue(any("recorded underlying unavailable" in row["reason"] for row in job.audit()))
+
     def test_deep_to_quick_replays_only_earliest_cached_dates_without_reads(self):
         settings = {**SETTINGS, "strategy": "Bull call debit spread", "assignment_free": False}
         client = BatchClosingClient(dense=True)
