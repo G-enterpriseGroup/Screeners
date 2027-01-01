@@ -237,7 +237,8 @@ class BackgroundStore:
         state = getattr(self, "_page_checkpoint_state", None)
         if state is not None:
             other._page_checkpoint_state = self._copy_page_checkpoint_state(state)
-        other._http_gate = self._http_gate
+        if other.http is self.http:
+            other._http_gate = self._http_gate
         return other
 
     def scope_for(self, vaultkey: str) -> str:

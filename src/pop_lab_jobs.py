@@ -690,6 +690,10 @@ class ScanJob:
         if spot is not None and not spot.issues and not prepared_spot_is_current(
                 spot, symbol, stamp, bool(settings.get("allow_closing"))):
             spot = None
+        if refresh_expirations and spot is not None and spot.issues:
+            # Deep coverage retries an unusable batch member through the
+            # original individual quote path, under the same read quantum.
+            spot = None
         needed = 1 if spot is not None else 2
         # Leave an unconsumed valid/invalid batch record for the next quantum.
         if reads + needed > remaining:
