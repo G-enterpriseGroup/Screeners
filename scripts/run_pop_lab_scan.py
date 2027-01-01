@@ -8,8 +8,10 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+from queue import Empty, SimpleQueue
 import re
 import sys
+import threading
 import time
 from urllib.parse import quote, unquote
 
@@ -27,8 +29,8 @@ class MarketOnlyClient:
     is_offline = False
 
     def __init__(self, raw, *, interval=.4, clock=time.monotonic, sleep=time.sleep,
-                 guard=lambda: None, source_sink=lambda *a, **k: None):
-        self.raw, self.interval, self.clock, self.sleep = raw, max(.35, float(interval)), clock, sleep
+                 guard=lambda: None, source_sink=lambda *a, **k: None, prepaced=False):
+        self.raw, self.interval, self.clock, self.sleep = raw, 0 if prepaced else max(.35, float(interval)), clock, sleep
         self.previous = None
         self.guard = guard
         self.source_sink = source_sink
@@ -90,6 +92,127 @@ class FrozenMarketClient:
 
     def __getattr__(self, name):
         raise BackgroundError("Recorded comparison forbids market, account, preview and order requests.")
+
+
+class MarketReadPipeline:
+    """Overlap bounded market reads under one aggregate request pace.
+
+    Each network thread owns its broker session. Only the parent consumes
+    responses, publishes receipts, checks ownership and updates scan state.
+    """
+
+    class Proxy:
+        def __init__(self, owner, raw_quotes):
+            self.owner, self.raw_quotes = owner, raw_quotes
+
+        def __getattr__(self, name):
+            if name == "_get" and self.raw_quotes:
+                return lambda *a, **k: self.owner.call(name, *a, **k)
+            raise AttributeError(name)
+
+        def get_quote(self, *args, **kwargs):
+            return self.owner.call("get_quote", *args, **kwargs)
+
+        def get_option_expirations(self, *args, **kwargs):
+            return self.owner.call("get_option_expirations", *args, **kwargs)
+
+        def get_option_chain(self, *args, **kwargs):
+            return self.owner.call("get_option_chain", *args, **kwargs)
+
+    def __init__(self, factory, *, raw_quotes, guard, source_sink, expires_at,
+                 interval=.25, workers=3, previous=None):
+        if type(workers) is not int or not 1 <= workers <= 4:
+            raise ValueError("Market worker count must be from one to four")
+        self.factory, self.guard, self.source_sink = factory, guard, source_sink
+        self.expires_at, self.interval = expires_at, max(.25, float(interval))
+        self.workers, self.previous = workers, previous
+        self.stopped, self.pace = threading.Event(), threading.Lock()
+        self.local, self.records = threading.local(), SimpleQueue()
+        self.executor, self.futures = ThreadPoolExecutor(max_workers=workers), {}
+        self.client = MarketOnlyClient(self.Proxy(self, raw_quotes), guard=guard, prepaced=True)
+
+    def _network_guard(self):
+        with self.pace:
+            if self.stopped.is_set():
+                raise WorkerStop("partial", "Market pipeline stopped; saved coverage is retained.")
+            if datetime.fromisoformat(self.expires_at) <= _now():
+                raise WorkerStop("partial", "E*TRADE authorization expired; saved coverage is retained.")
+            if self.previous is not None:
+                if self.stopped.wait(max(0, self.interval-(time.monotonic()-self.previous))):
+                    raise WorkerStop("partial", "Market pipeline stopped; saved coverage is retained.")
+            if self.stopped.is_set() or datetime.fromisoformat(self.expires_at) <= _now():
+                raise WorkerStop("partial", "E*TRADE authorization expired or stopped; saved coverage is retained.")
+            self.previous = time.monotonic()
+
+    def _invoke(self, method, args, kwargs):
+        if not hasattr(self.local, "client"):
+            self.local.client = MarketOnlyClient(self.factory(), guard=self._network_guard,
+                source_sink=lambda *a, **k: self.records.put((a, k)), prepaced=True)
+        try:
+            return getattr(self.local.client, method)(*args, **kwargs)
+        except WorkerStop:
+            self.stopped.set()
+            raise
+
+    @staticmethod
+    def _key(method, args, kwargs):
+        return method, json.dumps([args, kwargs], sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+    def _submit(self, method, args, kwargs):
+        key = self._key(method, args, kwargs)
+        if key not in self.futures:
+            self.futures[key] = self.executor.submit(self._invoke, method, args, kwargs)
+        return key, self.futures[key]
+
+    def drain(self):
+        failure = None
+        while True:
+            try:
+                args, kwargs = self.records.get_nowait()
+            except Empty:
+                break
+            try:
+                self.source_sink(*args, **kwargs)
+            except (Exception, WorkerStop) as exc:
+                failure = failure or exc
+        if failure is not None:
+            raise failure
+
+    def call(self, method, *args, **kwargs):
+        self.guard()
+        key, future = self._submit(method, args, kwargs)
+        try:
+            while not future.done():
+                self.stopped.wait(.05) if not self.stopped.is_set() else time.sleep(.05)
+                self.guard()
+                self.drain()
+            return future.result()
+        finally:
+            self.futures.pop(key, None)
+            self.drain()
+
+    def prefetch(self, job):
+        self.guard()
+        with job._connect() as connection:
+            if job._meta(connection, "source_frozen"):
+                return
+            units = connection.execute("""SELECT units.symbol,units.expiry FROM units
+                JOIN symbols ON symbols.symbol=units.symbol
+                WHERE units.status='PENDING' AND symbols.header IS NOT NULL
+                ORDER BY units.turn,units.symbol,units.expiry LIMIT ?""", (self.workers*2,)).fetchall()
+        for symbol, expiry in units:
+            if len(self.futures) >= self.workers*2:
+                break
+            day = datetime.fromisoformat(expiry)
+            self._submit("get_option_chain", (symbol, day.year, day.month, day.day),
+                         {"no_of_strikes": None, "chain_type": "CALLPUT"})
+        self.drain()
+
+    def close(self):
+        self.stopped.set()
+        self.executor.shutdown(wait=True, cancel_futures=True)
+        self.futures.clear()
+        self.drain()
 
 
 class ScanLog:
@@ -190,12 +313,14 @@ class CheckpointPipeline:
 
 def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=None,
             client_factory=ETradeClient, clock=time.monotonic, checkpoint_seconds=None,
-            handoff_seconds=None, overlap_checkpoints=False):
+            handoff_seconds=None, overlap_checkpoints=False, model_workers=0):
     """Save default progress after 5–15 active minutes, adapting to upload cost.
 
     The possible crash-replay window also includes an in-flight publication.
     Explicit numeric checkpoint intervals retain the fixed-cadence behavior.
     """
+    if type(model_workers) is not int or not 0 <= model_workers <= 8:
+        raise ValueError("Model worker count must be an integer from zero to eight")
     directory = Path(output_dir)
     directory.mkdir(parents=True, exist_ok=True)
     manifest = store.get_manifest(job_id)
@@ -258,6 +383,8 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=None,
     adaptive_checkpoints = checkpoint_seconds is None
     checkpoint_interval = 300 if adaptive_checkpoints else checkpoint_seconds
     pipeline = None
+    models = None
+    market = None
     publication_started = None
     live_saved = started-30
     control_checked = started-10
@@ -281,9 +408,8 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=None,
             if current.get("cancel_requested"):
                 raise WorkerStop("cancelled", "Cancellation requested; saved coverage is retained.")
     final_status, error, phase = "failed", "", "source restore"
-    def record_source(*args, **kwargs):
+    def flush_sources():
         nonlocal manifest, phase
-        recorder.record(*args, **kwargs)
         # Reserve half the spool for the next bounded response, independently
         # of the larger SQLite checkpoint cadence.
         if recorder.spool_size >= recorder.spool_limit//2 or recorder.pending_count >= 5000:
@@ -293,6 +419,9 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=None,
             except BackgroundError as exc:
                 raise WorkerStop("partial", "Raw source cache publication failed: " + str(exc)) from None
             phase = previous_phase
+    def record_source(*args, **kwargs):
+        recorder.record(*args, **kwargs)
+        flush_sources()
     try:
         if not recorded and datetime.fromisoformat(request["expires_at"]) <= _now():
             raise BackgroundError("E*TRADE authorization expired; reconnect and submit a new scan.")
@@ -338,6 +467,19 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=None,
                 job.set_paused(False)
                 if manifest.get("promotion"):
                     job = start_job(manifest.get("resolved_symbols", request["symbols"]), settings, previous=job)
+        if model_workers and settings.get("scan_depth", "Deep") == "Deep":
+            from src.pop_lab_parallel import ParallelModels
+            models = ParallelModels(job, workers=model_workers)
+            log.event("MODEL WORKERS", workers=model_workers,
+                      full_coverage=settings.get("search_mode", "Deep") == "Deep")
+            if not recorded:
+                market = MarketReadPipeline(lambda: client_factory(credentials["consumer_key"], credentials["consumer_secret"],
+                    credentials["oauth_token"], credentials["oauth_token_secret"], request["environment"]),
+                    raw_quotes=callable(getattr(raw, "_get", None)), guard=guard,
+                    source_sink=recorder.record, expires_at=request["expires_at"],
+                    interval=float(os.environ.get("POP_LAB_MIN_REQUEST_INTERVAL_SECONDS", ".25")),
+                    previous=client.previous)
+                client = market.client
         while True:
             phase = "scan"
             guard()
@@ -349,7 +491,21 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=None,
                     if adaptive_checkpoints:
                         checkpoint_interval = max(300, min(900, 2*max(0, saved-publication_started)))
                     print("P.O.P worker: verified checkpoint published; modeling continues", flush=True)
-            summary = job.advance(client, max_reads=0 if recorded else 3, max_models=256 if settings.get("scan_depth") == "Quick" else 2000, seconds=1.2)
+            if models is not None:
+                models.collect()
+                models.submit_ready()
+                if market is not None:
+                    market.prefetch(job)
+                summary = job.advance(client, max_reads=0 if recorded else 3,
+                    max_models=0, seconds=1.2, source_only=True)
+                if market is not None:
+                    market.drain()
+                    flush_sources()
+                models.submit_ready()
+                if models.pending and not summary["pending"] and summary["prepared"] == summary["requested"]:
+                    time.sleep(.25)
+            else:
+                summary = job.advance(client, max_reads=0 if recorded else 3, max_models=256 if settings.get("scan_depth") == "Quick" else 2000, seconds=1.2)
             log.event("SCAN", **{key: summary.get(key) for key in
                       ("state", "requested", "prepared", "quick_checked", "done", "n", "limited", "deferred",
                        "attempted", "evaluated", "qualified", "failed", "tickers_failed", "activity")})
@@ -394,6 +550,22 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=None,
         error = "Worker failed (" + type(exc).__name__ + "); the last verified checkpoint remains available."
         log.event("FAILED", phase=phase, reason=error, frames=_failure_frames(exc.__traceback__))
     finally:
+        if market is not None:
+            try:
+                market.close()
+            except WorkerStop as exc:
+                final_status = "partial" if final_status == "complete" else final_status
+                error = (error+" " if error else "")+log.clean(str(exc))
+            except BackgroundError as exc:
+                final_status = "partial" if final_status == "complete" else final_status
+                error = (error+" " if error else "")+"Market receipt publication failed: "+log.clean(str(exc))
+        if models is not None:
+            try:
+                models.close()
+            except Exception as exc:
+                final_status = "partial" if final_status == "complete" else final_status
+                error = (error+" " if error else "")+"Model worker stopped ("+type(exc).__name__+"); committed parent coverage is retained."
+                log.event("MODEL WORKER FAILED", error_type=type(exc).__name__)
         log.event("FINISH", status=final_status, error=error)
         cache_updates = {}
         if pipeline is not None:
@@ -455,9 +627,10 @@ def run_job(store, job_id, *, output_dir="pop-output", budget_seconds=None,
     return manifest
 
 
-def run_continuous_job(store, job_id):
+def run_continuous_job(store, job_id, *, model_workers=0):
     """Continue one logical scan across hosted runner windows without a total deadline."""
-    manifest = run_job(store, job_id, handoff_seconds=5.5 * 3600, overlap_checkpoints=True)
+    options = {"model_workers": model_workers} if model_workers else {}
+    manifest = run_job(store, job_id, handoff_seconds=5.5 * 3600, overlap_checkpoints=True, **options)
     if (manifest.get("status") == "partial" and not manifest.get("publication_failed")
             and manifest.get("checkpoint") and not manifest.get("cancel_requested")
             and manifest.get("error") == "Runner handoff; continuing the saved scan in a fresh worker."):
@@ -480,7 +653,8 @@ def main():
         if config is None:
             raise BackgroundError("Configure the dedicated P.O.P Actions secrets first.")
         manifest = run_continuous_job(BackgroundStore(config, rate_wait=True, bulk_checkpoint_reads=True,
-            page_checkpoint_writes=True, batch_checkpoint_writes=True), args.job_id)
+            page_checkpoint_writes=True, batch_checkpoint_writes=True), args.job_id,
+            model_workers=min(4, max(1, os.cpu_count() or 1)))
         print("P.O.P background scan: " + manifest["status"] + ". See sanitized scan.log.txt artifact.")
         return 1 if manifest["status"] == "failed" or manifest.get("publication_failed") else 0
     except Exception as exc:
