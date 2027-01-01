@@ -64,6 +64,7 @@ from src.vertical_options import (
     vertical_limit_bounds,
 )
 from src.vertical_options_store import VerticalResultStore, filterable_verticals_html, indicative_fill_score
+from src.vertical_fragment_delivery import install_vertical_fragment_delivery
 from src.risk_sizing_ui_v9 import _select_true_cash
 
 
@@ -3602,6 +3603,7 @@ def _render_vertical_scan_continuation(client, touch_session) -> None:
 
 def render_vertical_options(client, touch_session, *, vault_key: str = "default") -> None:
     """Render without blocking on optional browser preference storage."""
+    install_vertical_fragment_delivery()
     st.html(_VERTICAL_OPTIONS_CSS)
     install_native_switch_theme("vo_smart_fill")
     _restore_scan_memory(vault_key)
