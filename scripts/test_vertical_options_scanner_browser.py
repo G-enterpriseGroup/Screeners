@@ -2110,15 +2110,20 @@ def test() -> None:
             wait.until(lambda _: any(event["event"] == "fixture-render"
                                      and event.get("pid") == server.pid
                                      for event in events(event_path)))
-            wait.until(ready_scanner_form)
-            ticker = active_ticker(driver)
-            ticker.send_keys(SELECT_ALL, "a")
-            ticker.send_keys("SPY", Keys.TAB)
+            def edit_restarted_ticker(value):
+                def edit(_):
+                    if not ready_scanner_form(_):
+                        return False
+                    try:
+                        active_ticker(driver).send_keys(SELECT_ALL, "a", Keys.NULL, value, Keys.TAB)
+                        return True
+                    except StaleElementReferenceException:
+                        return False
+                wait.until(edit)
+            edit_restarted_ticker("SPY")
             wait.until(lambda _: "CALL WALL $110.00" in driver.find_element(By.TAG_NAME, "body").text)
             assert not driver.find_elements(By.CSS_SELECTOR, 'input[aria-label="Target Breakeven"]')
-            ticker = active_ticker(driver)
-            ticker.send_keys(SELECT_ALL, "a")
-            ticker.send_keys("QQQ", Keys.TAB)
+            edit_restarted_ticker("QQQ")
             wait.until(lambda _: "LAST $92.00" in driver.find_element(By.TAG_NAME, "body").text)
             assert not driver.find_elements(By.CSS_SELECTOR, 'input[aria-label="Target Breakeven"]')
             assert len([item for item in events(event_path) if item["event"] == "chain"]) == chain_before_restart
