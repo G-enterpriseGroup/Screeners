@@ -2606,7 +2606,18 @@ def test() -> None:
             """)
             assert ink == {"color": "rgb(251, 139, 30)", "background": "rgb(5, 5, 5)",
                            "count": 3}, ink
-            driver.find_element(By.XPATH, '//button[contains(., "SCAN ALL LOADED TICKERS")]').click()
+            def loaded_batch_ready(_):
+                if not ready_scanner_form(_):
+                    return False
+                try:
+                    if active_ticker(driver).get_attribute("value") != "MSFT":
+                        return False
+                    return next((button for button in driver.find_elements(
+                        By.CSS_SELECTOR, ".st-key-vo_batch_scan button"
+                    ) if button.is_displayed() and button.is_enabled()), False)
+                except (StaleElementReferenceException, NoSuchElementException):
+                    return False
+            wait.until(loaded_batch_ready).click()
             wait.until(lambda _: "BATCH COMPLETE // 3 SCANNED // 0 FAILED" in
                        driver.find_element(By.TAG_NAME, "body").text)
             assert {item["symbol"] for item in events(event_path)
