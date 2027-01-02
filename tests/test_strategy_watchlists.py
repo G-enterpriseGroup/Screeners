@@ -120,7 +120,7 @@ ui.render_strategies(Client(),vault_key='test')
 '''
         app = AppTest.from_string(script).run()
         app.selectbox(key='strategy_source').set_value('E*TRADE holdings').run()
-        self.assertEqual([tab.label for tab in app.tabs], ['SMA'])
+        self.assertEqual([tab.label for tab in app.tabs], ['SMA', 'Cash Secured P Income'])
         self.assertEqual(app.multiselect(key='strategy_account_picker').value,['one'])
         self.assertIn('S&P 500 Companies', app.selectbox(key='strategy_source').options)
         app.multiselect(key='strategy_account_picker').set_value([]).run()
@@ -148,6 +148,78 @@ ui.render_strategies(Client(),vault_key='test')
         self.assertIn('~1m 00s',text)
         self.assertIn('paused',pop._scan_timing({**summary,'state':'PAUSED'}))
         self.assertIn('0m 00s',pop._scan_timing({**summary,'state':'COMPLETE','finished_at':start+60}))
+
+
+class IncomeTests(unittest.TestCase):
+    def test_targets_and_quote_guard(self):
+        from datetime import date
+        from unittest.mock import Mock
+        from src.strategy_csp import put_quote, expirations
+
+        feed = Mock()
+        feed.get_option_expirations.return_value = {"ExpirationDate": [
+            dict(year=2027, month=1, day=8), dict(year=2029, month=1, day=19)]}
+        puts = [dict(strikePrice=95, openInterest=120, bid=1.15, ask=1.25),
+                dict(strikePrice=90, openInterest=500, bid=.5, ask=.55),
+                dict(strikePrice=94, openInterest=900, optionMultiplier=10)]
+        feed.get_option_chain.return_value = {"OptionChainResponse": {
+            "OptionPair": [{"Put": p} for p in puts]}}
+        row = {"Ticker": "XYZ", "GEX spot": 100, "Put wall": 96, "Max OI": 90}
+
+        def quote(mode="Put wall"):
+            today = date(2027, 1, 2)
+            return put_quote(feed, row, mode, expirations(feed, "XYZ", today), today)
+
+        self.assertEqual(quote()["Gross / contract"], 115)
+        self.assertEqual(quote()["Expiry"], "2029-01-19")
+        self.assertEqual(quote("Max OI")["Put strike"], 90)
+        self.assertEqual(quote()["Below spot %"], 5)
+        row["Put wall"] = 94
+        self.assertEqual(quote()["Put strike"], 90)
+        row["Put wall"] = 89
+        self.assertNotIn("Recommended put", quote())
+        row["Put wall"] = None
+        self.assertNotIn("Recommended put", quote())
+        self.assertEqual(quote()["Basis"], "Expiry OI")
+        row["Put wall"] = 90
+        puts[1]["bid"] = 1
+        self.assertNotIn("Gross / contract", quote())
+        puts[1]["bid"] = 0
+        self.assertEqual(quote()["Status"], "No qualifying put")
+
+    @patch("src.strategy_csp.market", return_value=("30 High", "25 Fear"))
+    @patch("src.strategy_csp.gex_ui._results", return_value={"SPY": {
+        "maxDte": 45, "spot": 650, "putWall": {"strike": 625}, "maxPutOi": {"strike": 610}}})
+    @patch("src.strategy_csp.put_quote", return_value={"Gross / contract": 120})
+    @patch("src.strategy_csp.expirations", return_value=[datetime(2029, 1, 19).date()])
+    def test_link_custom_and_cache(self, dates, quote, results, market):
+        app = AppTest.from_string("""
+from src.strategies_ui import render_strategies
+render_strategies(None, vault_key="fixture")
+""")
+        app.session_state["strategy_view"] = "Cash Secured P Income"
+        app.session_state["_gex_state"] = {"tickers": ["SPY"]}
+        app.run()
+        self.assertEqual(app.dataframe[0].value.iloc[0]["Put wall"], 625)
+        app.text_input[0].input("Income")
+        app.text_area[0].input("spy, QQQ spy")
+        app.button[1].click().run()
+        self.assertEqual(list(app.dataframe[0].value["Ticker"]), ["SPY", "QQQ"])
+        self.assertEqual(app.session_state["_gex_state"], {"tickers": ["SPY"]})
+        app.button[-1].click().run()
+        self.assertIn("Gross / contract", app.dataframe[0].value)
+        expiry = app.selectbox(key="csp_expiry")
+        self.assertEqual(len(expiry.options), 2)
+        expiry.set_value(dates.return_value[0]).run()
+        self.assertNotIn("Gross / contract", app.dataframe[0].value)
+        app.button[-1].click().run()
+        self.assertEqual(quote.call_args.args[-1], dates.return_value[0])
+        app.selectbox(key="csp_target").set_value("Max OI").run()
+        self.assertNotIn("Gross / contract", app.dataframe[0].value)
+        app.selectbox(key="csp_edit").set_value("Income").run()
+        next(b for b in app.button if b.label == "Delete list").click().run()
+        self.assertEqual(app.selectbox(key="csp_list").value, "GEX")
+        self.assertFalse(app.exception)
 
 
 if __name__ == '__main__':
